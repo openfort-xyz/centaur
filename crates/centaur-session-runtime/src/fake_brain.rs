@@ -5,7 +5,7 @@
 //! without a brain process.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{Arc, Mutex},
 };
@@ -33,7 +33,7 @@ pub(crate) struct RecordedRequest {
 #[derive(Clone, Debug)]
 pub(crate) struct RecordedEventRequest {
     pub thread_key: String,
-    pub query: String,
+    pub query: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -235,14 +235,9 @@ async fn interrupt(
 async fn events(
     State(state): State<SharedState>,
     Path(thread_key): Path<String>,
-    Query(query): Query<std::collections::HashMap<String, String>>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let mut state = state.lock().unwrap();
-    let query = query
-        .iter()
-        .map(|(key, value)| format!("{key}={value}"))
-        .collect::<Vec<_>>()
-        .join("&");
     state
         .event_requests
         .push(RecordedEventRequest { thread_key, query });

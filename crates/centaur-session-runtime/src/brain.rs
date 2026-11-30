@@ -254,17 +254,14 @@ impl BrainClient {
         after_event_id: i64,
         execution_id: Option<&str>,
     ) -> Result<reqwest::Response, BrainError> {
-        let mut url = format!(
-            "{}?after_event_id={after_event_id}",
-            self.thread_url(thread_key, "events")
-        );
-        if let Some(execution_id) = execution_id {
-            url.push_str("&execution_id=");
-            url.push_str(&urlencoding::encode(execution_id));
-        }
-        let response = self
+        let mut request = self
             .event_streams
-            .get(url)
+            .get(self.thread_url(thread_key, "events"))
+            .query(&[("after_event_id", after_event_id)]);
+        if let Some(execution_id) = execution_id {
+            request = request.query(&[("execution_id", execution_id)]);
+        }
+        let response = request
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .header(
                 reqwest::header::AUTHORIZATION,
@@ -728,9 +725,9 @@ mod tests {
 
         let requests = brain.recorded_event_requests();
         assert_eq!(requests[0].thread_key, thread_key().as_str());
-        assert!(requests[0].query.contains("after_event_id=0"));
-        assert!(requests[0].query.contains("execution_id=exe_running"));
-        assert!(!requests[1].query.contains("execution_id="));
+        assert_eq!(requests[0].query["after_event_id"], "0");
+        assert_eq!(requests[0].query["execution_id"], "exe_running");
+        assert!(!requests[1].query.contains_key("execution_id"));
     }
 
     #[tokio::test]
@@ -774,9 +771,10 @@ mod tests {
         ];
         brain.set_event_frames(frames.clone());
         let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
+        let execution_id = "exe_a &other=✓#";
 
         let bytes = client
-            .events_bytes(&thread_key(), 7, Some("exe_a"))
+            .events_bytes(&thread_key(), 7, Some(execution_id))
             .await
             .unwrap()
             .collect::<Vec<_>>()
@@ -788,6 +786,12 @@ mod tests {
                 all
             });
         assert_eq!(String::from_utf8(bytes).unwrap(), frames.concat());
+
+        let requests = brain.recorded_event_requests();
+        let query = &requests[0].query;
+        assert_eq!(query.len(), 2);
+        assert_eq!(query["after_event_id"], "7");
+        assert_eq!(query["execution_id"], execution_id);
     }
 
     #[tokio::test]
