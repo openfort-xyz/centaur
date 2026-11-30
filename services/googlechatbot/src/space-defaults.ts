@@ -13,7 +13,7 @@
  *
  * Fields are independent. Precedence (in index.ts): per-thread override, then
  * space default, then deployment default. Setting `harness` restarts a thread
- * onto it like `--claude`/`--codex`; `reasoning` applies to Codex, Nanocodex, Claude Code, and Pi.
+ * onto it like `--claude`/`--codex`; `reasoning` applies to Codex, Nanocode, Claude Code, and Pi.
  * A space persona applies when the session is created.
  */
 

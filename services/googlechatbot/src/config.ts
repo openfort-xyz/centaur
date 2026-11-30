@@ -17,7 +17,7 @@ const EnvSchema = z.object({
   GOOGLE_SERVICE_ACCOUNT_JSON: z.string().optional(),
 
   // Harness for new threads when no explicit harness flag is given.
-  // (HarnessType wire value: codex | amp | claudecode | nanocodex | hermes).
+  // (HarnessType wire value: codex | amp | claudecode | nanocode | hermes | pi | omp).
   CENTAUR_PI_MODEL: z.string().optional(),
   CENTAUR_OMP_MODEL: z.string().optional(),
   GOOGLECHATBOT_ENABLED_HARNESSES: z.string().optional().transform(parseEnabledHarnesses),
@@ -134,7 +134,7 @@ const EnvSchema = z.object({
   // sandboxes actually run instead of the repo-baked default.
   CLAUDE_MODEL: z.string().optional(),
   CODEX_MODEL: z.string().optional(),
-  // Deployment default effort for the Codex-family harnesses (Nanocodex shares
+  // Deployment default effort for the Codex-family harnesses (Nanocode shares
   // Codex's policy), so the response footer names the effort that actually runs.
   CODEX_MODEL_REASONING_EFFORT: z.string().optional(),
 

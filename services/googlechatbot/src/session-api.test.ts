@@ -109,18 +109,18 @@ describe('createSession', () => {
   })
 
   test('surfaces the harness api-rs actually persisted', async () => {
-    stubFetch({ status: 'idle', harness_type: 'nanocodex' })
+    stubFetch({ status: 'idle', harness_type: 'nanocode' })
     const result = await createSession(
       loadConfig({}),
       'chat:spaces:AAAA:threads:T1',
       undefined,
       'codex'
     )
-    expect(result.harnessType).toBe('nanocodex')
+    expect(result.harnessType).toBe('nanocode')
   })
 
   test('surfaces the model a persona pins', async () => {
-    stubFetch({ status: 'idle', harness_type: 'claude', persona_model: 'claude-opus-5-5' })
+    stubFetch({ status: 'idle', harness_type: 'claudecode', persona_model: 'claude-opus-5-5' })
     const result = await createSession(loadConfig({}), 'chat:spaces:AAAA:threads:T1')
     expect(result.personaModel).toBe('claude-opus-5-5')
   })
@@ -133,7 +133,7 @@ describe('createSession', () => {
         ? new Response(JSON.stringify({
             code: 'harness_conflict',
             existing_harness: 'codex',
-            requested_harness: 'nanocodex'
+            requested_harness: 'nanocode'
           }), { status: 409 })
         : new Response(JSON.stringify({ status: 'idle', harness_type: 'codex' }), { status: 200 })
     }) as unknown as typeof fetch
@@ -142,10 +142,10 @@ describe('createSession', () => {
       loadConfig({}),
       'chat:spaces:AAAA:threads:T1',
       undefined,
-      'nanocodex'
+      'nanocode'
     )
 
-    expect(requests.map(request => request.harness_type)).toEqual(['nanocodex', 'codex'])
+    expect(requests.map(request => request.harness_type)).toEqual(['nanocode', 'codex'])
     expect(result.harnessType).toBe('codex')
   })
 
@@ -157,12 +157,12 @@ describe('createSession', () => {
         return new Response(JSON.stringify({
           code: 'harness_conflict',
           existing_harness: 'codex',
-          requested_harness: 'nanocodex'
+          requested_harness: 'nanocode'
         }), { status: 409 })
       }
       return new Response(JSON.stringify({
         status: 'idle',
-        harness_type: requests.length === 2 ? 'codex' : 'nanocodex'
+        harness_type: requests.length === 2 ? 'codex' : 'nanocode'
       }), { status: 200 })
     }) as unknown as typeof fetch
 
@@ -170,14 +170,14 @@ describe('createSession', () => {
       loadConfig({}),
       'chat:spaces:AAAA:threads:T1',
       undefined,
-      'nanocodex',
+      'nanocode',
       undefined,
       { restartOnHarnessConflict: true }
     )
 
-    expect(requests.map(request => request.harness_type)).toEqual(['nanocodex', 'codex', 'nanocodex'])
+    expect(requests.map(request => request.harness_type)).toEqual(['nanocode', 'codex', 'nanocode'])
     expect(requests[2]?.on_harness_conflict).toBe('restart')
-    expect(result.harnessType).toBe('nanocodex')
+    expect(result.harnessType).toBe('nanocode')
   })
 
   test('omits requester fields that are not available', async () => {

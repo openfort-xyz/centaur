@@ -1894,9 +1894,9 @@ async function renderTurn(
   // config); show that instead of dropping the model entirely.
   const effectiveModel =
     personaModel ?? resolvedModel ?? defaultModelForHarness(effectiveHarnessType, harnessDefaultModels(config))
-  // Codex/Nanocodex run an effort level even when this turn asked for none;
-  // show the one the harness actually applies (Nanocodex folds Minimal into
-  // Low). Undefined for the Claude/Amp harnesses, which drop the segment.
+  // Codex/Nanocode run an effort level even when this turn asked for none;
+  // show the one the harness actually applies. Undefined for the Amp harness,
+  // which drops the segment.
   const effectiveReasoning = effectiveReasoningForHarness(
     effectiveHarnessType,
     turnReasoning,
@@ -2628,9 +2628,9 @@ function harnessDefaultModels(config: AppConfig): Record<string, string> {
     ...(config.CENTAUR_PI_MODEL ? { pi: config.CENTAUR_PI_MODEL } : {}),
     ...(config.CENTAUR_OMP_MODEL ? { omp: config.CENTAUR_OMP_MODEL } : {}),
     ...(config.CLAUDE_MODEL ? { claudecode: config.CLAUDE_MODEL } : {}),
-    // Nanocodex runs off the same CODEX_MODEL deployment override as Codex.
+    // Nanocode runs off the same CODEX_MODEL deployment override as Codex.
     ...(config.CODEX_MODEL
-      ? { codex: config.CODEX_MODEL, nanocodex: config.CODEX_MODEL }
+      ? { codex: config.CODEX_MODEL, nanocode: config.CODEX_MODEL }
       : {})
   }
 }
@@ -2638,7 +2638,7 @@ function harnessDefaultModels(config: AppConfig): Record<string, string> {
 /** Deployment default effort per harness, mirroring harnessDefaultModels. */
 function harnessDefaultReasoning(config: AppConfig): Record<string, string> {
   const effort = config.CODEX_MODEL_REASONING_EFFORT
-  return effort ? { codex: effort, nanocodex: effort } : {}
+  return effort ? { codex: effort, nanocode: effort } : {}
 }
 
 /** Human-readable conversation name for the api-rs session principal. */
