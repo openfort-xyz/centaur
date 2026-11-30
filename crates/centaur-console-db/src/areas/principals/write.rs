@@ -35,7 +35,6 @@ struct PrincipalDraft {
     slack_email: Option<String>,
     console_user_id: Option<i64>,
     sandbox_repo_cache: Option<String>,
-    sandbox_api_server_enabled: bool,
     sandbox_observability_enabled: Option<bool>,
     sandbox_sessions_read_enabled: Option<bool>,
     sandbox_workflows_read_enabled: Option<bool>,
@@ -59,7 +58,6 @@ impl PrincipalDraft {
             slack_email: None,
             console_user_id: None,
             sandbox_repo_cache: Some("all".to_owned()),
-            sandbox_api_server_enabled: true,
             sandbox_observability_enabled: Some(true),
             sandbox_sessions_read_enabled: Some(false),
             sandbox_workflows_read_enabled: Some(false),
@@ -83,7 +81,6 @@ impl PrincipalDraft {
             slack_email: row.slack_email.clone(),
             console_user_id: row.console_user_id,
             sandbox_repo_cache: Some(row.sandbox_repo_cache.clone()),
-            sandbox_api_server_enabled: row.sandbox_api_server_enabled,
             sandbox_observability_enabled: Some(row.sandbox_observability_enabled),
             sandbox_sessions_read_enabled: Some(row.sandbox_sessions_read_enabled),
             sandbox_workflows_read_enabled: Some(row.sandbox_workflows_read_enabled),
@@ -316,7 +313,7 @@ async fn validate_principal(conn: &mut PgConnection, draft: &PrincipalDraft) -> 
 }
 
 /// The principal columns a write binds, in bind order.
-const PRINCIPAL_WRITE_COLUMNS: [&str; 14] = [
+const PRINCIPAL_WRITE_COLUMNS: [&str; 13] = [
     "name",
     "kind",
     "labels",
@@ -326,7 +323,6 @@ const PRINCIPAL_WRITE_COLUMNS: [&str; 14] = [
     "slack_email",
     "console_user_id",
     "sandbox_repo_cache",
-    "sandbox_api_server_enabled",
     "sandbox_observability_enabled",
     "sandbox_sessions_read_enabled",
     "sandbox_workflows_read_enabled",
@@ -365,7 +361,6 @@ async fn persist_principal_row(
         .bind(&draft.slack_email)
         .bind(draft.console_user_id)
         .bind(&draft.sandbox_repo_cache)
-        .bind(draft.sandbox_api_server_enabled)
         .bind(draft.sandbox_observability_enabled)
         .bind(draft.sandbox_sessions_read_enabled)
         .bind(draft.sandbox_workflows_read_enabled)
@@ -445,13 +440,21 @@ pub async fn create_principal(
     write: &PrincipalWrite,
     created_by: i64,
 ) -> Result<super::PrincipalView> {
-    let draft = PrincipalDraft::new(write.foreign_id.clone(), created_by);
     let mut tx = pool.begin().await?;
-    let row = persist_principal(&mut tx, draft, write, true).await?;
+    let row = create_principal_in_tx(&mut tx, write, created_by).await?;
     tx.commit().await?;
     load_principal_view(pool, row.id)
         .await?
         .ok_or_else(|| PrincipalError::Internal("principal vanished after create".to_owned()))
+}
+
+pub(crate) async fn create_principal_in_tx(
+    conn: &mut PgConnection,
+    write: &PrincipalWrite,
+    created_by: i64,
+) -> Result<PrincipalRow> {
+    let draft = PrincipalDraft::new(write.foreign_id.clone(), created_by);
+    persist_principal(conn, draft, write, true).await
 }
 
 pub async fn upsert_principal(
@@ -506,22 +509,26 @@ async fn upsert_principal_once(
 
 pub async fn delete_principal(pool: &PgPool, view: &super::PrincipalView) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let id = view.row.id;
+    delete_principal_in_tx(&mut tx, view.row.id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn delete_principal_in_tx(conn: &mut PgConnection, id: i64) -> Result<()> {
     sqlx::query("DELETE FROM grants WHERE principal_id = $1")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     sqlx::query("DELETE FROM principal_roles WHERE principal_id = $1")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     sqlx::query("DELETE FROM slack_channel_permissions WHERE principal_id = $1")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-    crate::google_chat_permissions::delete_owner(&mut tx, Grantee::Principal(id)).await?;
-    model::delete::<model::Principal, _>(&mut *tx, id).await?;
-    tx.commit().await?;
+    crate::google_chat_permissions::delete_owner(conn, Grantee::Principal(id)).await?;
+    model::delete::<model::Principal, _>(conn, id).await?;
     Ok(())
 }
 
@@ -1268,7 +1275,6 @@ mod tests {
             slack_email: None,
             console_user_id: None,
             sandbox_repo_cache: "all".to_owned(),
-            sandbox_api_server_enabled: true,
             sandbox_observability_enabled: true,
             sandbox_sessions_read_enabled: false,
             sandbox_workflows_read_enabled: false,

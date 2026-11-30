@@ -71,18 +71,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ahash"
-version = "0.8.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
-dependencies = [
- "cfg-if",
- "once_cell",
- "version_check",
- "zerocopy",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -485,20 +473,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bm25"
-version = "2.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1cbd8ffdfb7b4c2ff038726178a780a94f90525ed0ad264c0afaa75dd8c18a64"
-dependencies = [
- "cached",
- "deunicode",
- "fxhash",
- "rust-stemmers",
- "stop-words",
- "unicode-segmentation",
-]
-
-[[package]]
 name = "brotli"
 version = "9.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -565,39 +539,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cached"
-version = "0.56.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "801927ee168e17809ab8901d9f01f700cd7d8d6a6527997fee44e4b0327a253c"
-dependencies = [
- "ahash",
- "cached_proc_macro",
- "cached_proc_macro_types",
- "hashbrown 0.15.5",
- "once_cell",
- "thiserror 2.0.21",
- "web-time",
-]
-
-[[package]]
-name = "cached_proc_macro"
-version = "0.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9225bdcf4e4a9a4c08bf16607908eb2fbf746828d5e0b5e019726dbf6571f201"
-dependencies = [
- "darling 0.20.11",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "cached_proc_macro_types"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ade8366b8bd5ba243f0a58f036cc0ca8a2f069cff1a2351ef1cac6b083e16fc0"
-
-[[package]]
 name = "castaway"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -628,6 +569,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bcrypt",
+ "centaur-codemode-protocol",
  "centaur-console-db",
  "centaur-iron-control",
  "centaur-iron-proxy",
@@ -677,11 +619,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "centaur-brain"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "axum",
+ "base64 0.23.1",
+ "centaur-codemode-protocol",
+ "clap",
+ "futures-util",
+ "harness-server",
+ "nanocode",
+ "nanocode-executor",
+ "nanocode-store-sql",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "urlencoding",
+ "uuid",
+]
+
+[[package]]
 name = "centaur-codemode"
 version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
+ "centaur-codemode-protocol",
  "clap",
  "eyre",
  "flate2",
@@ -692,7 +661,7 @@ dependencies = [
  "opentelemetry_sdk",
  "oxc",
  "reqwest",
- "rquickjs 0.14.0",
+ "rquickjs",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -703,6 +672,17 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "centaur-codemode-protocol"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "jsonwebtoken",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -817,6 +797,7 @@ version = "0.1.0"
 dependencies = [
  "active-record-encryption",
  "axum",
+ "centaur-codemode-protocol",
  "centaur-console-db",
  "chrono",
  "crc32fast",
@@ -829,6 +810,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "sqlx",
+ "subtle",
  "tokio",
  "tower",
  "tracing",
@@ -918,6 +900,9 @@ name = "centaur-session-runtime"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "bytes",
+ "centaur-codemode-protocol",
  "centaur-console-db",
  "centaur-iron-control",
  "centaur-sandbox-core",
@@ -926,6 +911,7 @@ dependencies = [
  "centaur-session-sqlx",
  "centaur-telemetry",
  "dashmap",
+ "eventsource-stream",
  "futures-util",
  "hex",
  "reqwest",
@@ -938,6 +924,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "urlencoding",
  "uuid",
 ]
 
@@ -1035,12 +1022,6 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
-
-[[package]]
-name = "cfg_aliases"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd16c4719339c4530435d38e511904438d07cce7950afa3718a84ac36c10e89e"
 
 [[package]]
 name = "cfg_aliases"
@@ -1167,12 +1148,6 @@ checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
  "thiserror 2.0.21",
 ]
-
-[[package]]
-name = "color_quant"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 
 [[package]]
 name = "colorchoice"
@@ -1667,12 +1642,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "deunicode"
-version = "1.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abd57806937c9cc163efc8ea3910e00a62e2aeb0b8119f1793a978088f8f6b04"
-
-[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1708,6 +1677,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "djs-core"
+version = "0.0.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "djs-libm",
+]
+
+[[package]]
+name = "djs-embed"
+version = "0.1.1"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "djs-core",
+ "djs-prelude",
+]
+
+[[package]]
+name = "djs-libm"
+version = "0.0.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+
+[[package]]
+name = "djs-prelude"
+version = "0.0.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "djs-core",
+]
+
+[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1721,12 +1720,6 @@ name = "dotenvy"
 version = "0.15.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
-
-[[package]]
-name = "downcast-rs"
-version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "dunce"
@@ -2158,15 +2151,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fxhash"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c31b6d751ae2c7f11320402d34e41349dd1016f8d5d45e48c4312bc8625af50c"
-dependencies = [
- "byteorder",
-]
-
-[[package]]
 name = "garde"
 version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2265,16 +2249,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gif"
-version = "0.14.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
-dependencies = [
- "color_quant",
- "weezl",
-]
-
-[[package]]
 name = "granit-parser"
 version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2282,6 +2256,16 @@ checksum = "05f05586d4d4df3d47123207826c40b252728b438a1a07bad3c01ee6bea401df"
 dependencies = [
  "arraydeque",
  "smallvec",
+]
+
+[[package]]
+name = "graviola"
+version = "0.4.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc0377ccc5ef095424121430046e475cf06658e23475b1af526655cfad0b86b2"
+dependencies = [
+ "cfg-if",
+ "getrandom 0.4.3",
 ]
 
 [[package]]
@@ -2304,7 +2288,6 @@ dependencies = [
  "clap",
  "image",
  "libc",
- "nanocodex",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
@@ -2752,8 +2735,6 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
- "color_quant",
- "gif",
  "image-webp",
  "moxcms",
  "num-traits",
@@ -3040,9 +3021,11 @@ dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
  "js-sys",
+ "pem 3.0.6",
  "serde",
  "serde_json",
  "signature",
+ "simple_asn1",
  "zeroize",
 ]
 
@@ -3102,7 +3085,7 @@ dependencies = [
  "jsonpath-rust",
  "k8s-openapi",
  "kube-core",
- "pem",
+ "pem 4.0.0",
  "percent-encoding",
  "rustls",
  "rustls-platform-verifier",
@@ -3131,7 +3114,7 @@ dependencies = [
  "jiff",
  "json-patch",
  "k8s-openapi",
- "schemars 1.2.3",
+ "schemars",
  "serde",
  "serde-value",
  "serde_json",
@@ -3451,146 +3434,943 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
-name = "nanocodex"
-version = "0.1.1"
-source = "git+https://github.com/gakonst/nanocodex?rev=bf022728c6d36501bdb1c380c7092743db3d5dae#bf022728c6d36501bdb1c380c7092743db3d5dae"
+name = "nanocode"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
 dependencies = [
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "getrandom 0.3.4",
- "iana-time-zone",
- "image",
- "js-sys",
- "nanocodex-core",
- "nanocodex-macros",
- "nanocodex-mcp",
- "nanocodex-service",
- "nanocodex-tools",
- "reqwest",
- "schemars 0.8.22",
+ "nanocode-agent",
+ "nanocode-agent-config",
+ "nanocode-agent-core",
+ "nanocode-agent-host",
+ "nanocode-backend-antigravity",
+ "nanocode-backend-claude",
+ "nanocode-backend-codex",
+ "nanocode-code-mode",
+ "nanocode-durability",
+ "nanocode-platform",
+ "nanocode-process-contracts",
+ "nanocode-store-jsonl",
+ "nanocode-subagents",
+ "nanocode-tool-host",
+ "nanocode-tool-runtime",
+ "nanocode-tools",
+ "nanocode-turnlog",
+]
+
+[[package]]
+name = "nanocode-agent"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-agent-config",
+ "nanocode-agent-core",
+ "nanocode-code-mode",
+ "nanocode-digest",
+ "nanocode-durability",
+ "nanocode-platform",
+ "nanocode-subagents",
+ "nanocode-sync",
+ "nanocode-tool-contracts",
+ "nanocode-tool-host",
+ "nanocode-trace",
+ "nanocode-turnlog",
  "serde",
  "serde_json",
- "sha1 0.11.0",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
- "tower",
- "tracing",
- "url",
- "uuid",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-time",
 ]
 
 [[package]]
-name = "nanocodex-core"
-version = "0.1.1"
-source = "git+https://github.com/gakonst/nanocodex?rev=bf022728c6d36501bdb1c380c7092743db3d5dae#bf022728c6d36501bdb1c380c7092743db3d5dae"
+name = "nanocode-agent-config"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
 dependencies = [
+ "nanocode-agent-core",
+ "nanocode-durability",
+ "nanocode-process-contracts",
+ "nanocode-sync",
+ "nanocode-tool-contracts",
+ "nanocode-tool-host",
+]
+
+[[package]]
+name = "nanocode-agent-core"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-agent-types",
+ "nanocode-hedge",
+ "nanocode-home",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-tool-contracts",
+ "nanocode-types",
  "serde",
  "serde_json",
- "smallvec",
- "thiserror 2.0.21",
- "tokio",
- "web-time",
 ]
 
 [[package]]
-name = "nanocodex-macros"
-version = "0.1.1"
-source = "git+https://github.com/gakonst/nanocodex?rev=bf022728c6d36501bdb1c380c7092743db3d5dae#bf022728c6d36501bdb1c380c7092743db3d5dae"
+name = "nanocode-agent-host"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
 dependencies = [
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
+ "nanocode-agent",
+ "nanocode-agent-core",
+ "nanocode-durability",
+ "nanocode-executor",
+ "nanocode-home",
+ "nanocode-platform",
+ "nanocode-process",
+ "nanocode-process-contracts",
+ "nanocode-store-jsonl",
+ "nanocode-sync",
+ "nanocode-tool-contracts",
+ "nanocode-tool-host",
+ "nanocode-tool-runtime",
+ "nanocode-trace",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
-name = "nanocodex-mcp"
-version = "0.1.1"
-source = "git+https://github.com/gakonst/nanocodex?rev=bf022728c6d36501bdb1c380c7092743db3d5dae#bf022728c6d36501bdb1c380c7092743db3d5dae"
+name = "nanocode-agent-types"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
 dependencies = [
- "async-trait",
- "bm25",
- "http",
- "nanocodex-core",
- "nanocodex-tools",
- "reqwest",
- "rmcp",
+ "nanocode-tool-contracts",
+ "nanocode-types-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-audio"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-digest",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-trace",
+]
+
+[[package]]
+name = "nanocode-backend-antigravity"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-agent-config",
+ "nanocode-agent-core",
+ "nanocode-backend-antigravity-client",
+ "nanocode-backend-antigravity-tools",
+ "nanocode-durability",
+ "nanocode-home",
+ "nanocode-platform",
+ "nanocode-process-contracts",
+ "nanocode-sync",
+ "nanocode-tool-contracts",
+ "nanocode-tool-host",
+ "nanocode-tools",
+ "nanocode-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-backend-antigravity-client"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-google-auth",
+ "nanocode-home",
+ "nanocode-http",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-tls",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-backend-antigravity-tools"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-platform",
+ "nanocode-process-contracts",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-backend-claude"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-agent-config",
+ "nanocode-agent-core",
+ "nanocode-backend-claude-client",
+ "nanocode-backend-claude-tools",
+ "nanocode-code-mode",
+ "nanocode-durability",
+ "nanocode-executor",
+ "nanocode-home",
+ "nanocode-http",
+ "nanocode-image",
+ "nanocode-io",
+ "nanocode-platform",
+ "nanocode-process",
+ "nanocode-process-contracts",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tool-contracts",
+ "nanocode-tool-host",
+ "nanocode-tools",
+ "nanocode-trace",
+ "nanocode-types",
+ "nanocode-url",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-backend-claude-client"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "memchr",
+ "nanocode-agent-types",
+ "nanocode-bytes",
+ "nanocode-digest",
+ "nanocode-executor",
+ "nanocode-home",
+ "nanocode-http",
+ "nanocode-io",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tls",
+ "nanocode-trace",
+ "nanocode-types-core",
+ "nanocode-url",
+ "serde",
+ "serde_json",
+ "unicode-normalization 0.1.25",
+]
+
+[[package]]
+name = "nanocode-backend-claude-tools"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-home",
+ "nanocode-image",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tools",
+ "nanocode-types-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-backend-codex"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-agent-config",
+ "nanocode-agent-core",
+ "nanocode-backend-codex-client",
+ "nanocode-code-mode",
+ "nanocode-digest",
+ "nanocode-durability",
+ "nanocode-executor",
+ "nanocode-home",
+ "nanocode-http",
+ "nanocode-image",
+ "nanocode-io",
+ "nanocode-platform",
+ "nanocode-process",
+ "nanocode-process-contracts",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tls",
+ "nanocode-tool-host",
+ "nanocode-tools",
+ "nanocode-trace",
+ "nanocode-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-backend-codex-client"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "memchr",
+ "nanocode-agent-types",
+ "nanocode-audio",
+ "nanocode-bytes",
+ "nanocode-compression",
+ "nanocode-digest",
+ "nanocode-executor",
+ "nanocode-hedge",
+ "nanocode-home",
+ "nanocode-http",
+ "nanocode-image",
+ "nanocode-io",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tls",
+ "nanocode-trace",
+ "nanocode-types",
+ "nanocode-url",
+ "nanocode-websocket",
+ "nanocode-zstd",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-board"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-board-fold",
+ "nanocode-cost-fold",
+ "nanocode-digest",
+ "nanocode-durability-core",
+ "nanocode-partitions",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-turnlog",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-board-fold"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-durability-core",
+ "nanocode-machine",
+ "nanocode-schema",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-bytes"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-sys",
+]
+
+[[package]]
+name = "nanocode-code-mode"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-audio",
+ "nanocode-code-mode-engine",
+ "nanocode-digest",
+ "nanocode-image",
+ "nanocode-platform",
+ "nanocode-process-contracts",
+ "nanocode-sync",
+ "nanocode-tool-contracts",
+ "nanocode-tools",
+ "nanocode-trace",
+ "nanocode-types-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-code-mode-engine"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "djs-embed",
+ "nanocode-digest",
+ "nanocode-executor",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tool-contracts",
+ "nanocode-trace",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-compression"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-sys",
+]
+
+[[package]]
+name = "nanocode-cost-fold"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-agent-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-digest"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-sys",
+]
+
+[[package]]
+name = "nanocode-dispatch"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-board-fold",
+]
+
+[[package]]
+name = "nanocode-dispatcher"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-board",
+ "nanocode-dispatch",
+ "nanocode-platform",
+]
+
+[[package]]
+name = "nanocode-durability"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-agent-core",
+ "nanocode-durability-core",
+ "nanocode-executor",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-trace",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-durability-core"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-digest",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-executor"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-io",
+ "nanocode-sys",
+]
+
+[[package]]
+name = "nanocode-gif"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+
+[[package]]
+name = "nanocode-google-auth"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "graviola",
+ "nanocode-digest",
+ "nanocode-http",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-url",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-hedge"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-platform",
+ "nanocode-sync",
+ "serde",
+]
+
+[[package]]
+name = "nanocode-home"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-digest",
+ "nanocode-platform",
+ "nanocode-sys",
+ "serde",
+]
+
+[[package]]
+name = "nanocode-http"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-bytes",
+ "nanocode-compression",
+ "nanocode-executor",
+ "nanocode-io",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tls",
+ "nanocode-url",
+ "nanocode-zstd",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-image"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "memchr",
+ "nanocode-compression",
+ "nanocode-digest",
+ "nanocode-gif",
+ "nanocode-jpeg",
+ "nanocode-platform",
+ "nanocode-png",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-trace",
+ "nanocode-types-core",
+ "nanocode-webp",
+]
+
+[[package]]
+name = "nanocode-io"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-sys",
+]
+
+[[package]]
+name = "nanocode-jpeg"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-sys",
+]
+
+[[package]]
+name = "nanocode-machine"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-trace",
+]
+
+[[package]]
+name = "nanocode-macro-support"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+
+[[package]]
+name = "nanocode-mcp"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "memchr",
+ "nanocode-digest",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-trace",
+ "nanocode-url",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-mcp-http"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-executor",
+ "nanocode-http",
+ "nanocode-io",
+ "nanocode-mcp",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-tls",
+ "nanocode-trace",
+ "nanocode-url",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-mcp-tools"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-digest",
+ "nanocode-executor",
+ "nanocode-home",
+ "nanocode-http",
+ "nanocode-io",
+ "nanocode-mcp",
+ "nanocode-mcp-http",
+ "nanocode-platform",
+ "nanocode-process",
+ "nanocode-sync",
+ "nanocode-tls",
+ "nanocode-tool-provider",
+ "nanocode-tools",
+ "nanocode-trace",
+ "nanocode-turnlog",
+ "nanocode-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-partitions"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+
+[[package]]
+name = "nanocode-platform"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-digest",
+ "nanocode-executor",
+ "nanocode-sys",
+ "rustls-pki-types",
+ "serde",
+]
+
+[[package]]
+name = "nanocode-png"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-compression",
+]
+
+[[package]]
+name = "nanocode-process"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-executor",
+ "nanocode-home",
+ "nanocode-io",
+ "nanocode-platform",
+ "nanocode-process-contracts",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-trace",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-process-contracts"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-home",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-schema"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "memchr",
+ "nanocode-sys",
+ "nanocode-url",
+ "serde",
+ "serde_json",
+ "unicode-normalization 0.1.25",
+]
+
+[[package]]
+name = "nanocode-store-jsonl"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-digest",
+ "nanocode-durability-core",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-trace",
+ "nanocode-zstd",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-store-sql"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-digest",
+ "nanocode-durability-core",
+ "nanocode-executor",
+ "nanocode-io",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tls",
+ "nanocode-zstd",
  "rustls",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
 ]
 
 [[package]]
-name = "nanocodex-service"
-version = "0.1.1"
-source = "git+https://github.com/gakonst/nanocodex?rev=bf022728c6d36501bdb1c380c7092743db3d5dae#bf022728c6d36501bdb1c380c7092743db3d5dae"
+name = "nanocode-subagents"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
 dependencies = [
- "base64 0.22.1",
- "futures-util",
- "http",
- "js-sys",
- "nanocodex-core",
- "reqwest",
+ "nanocode-agent-core",
+ "nanocode-board",
+ "nanocode-dispatch",
+ "nanocode-dispatcher",
+ "nanocode-durability-core",
+ "nanocode-platform",
+ "nanocode-schema",
+ "nanocode-sync",
+ "nanocode-tool-contracts",
+ "nanocode-trace",
+ "nanocode-turnlog",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-sync"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-executor",
+ "nanocode-io",
+ "nanocode-platform",
+ "nanocode-sys",
+ "serde",
+]
+
+[[package]]
+name = "nanocode-sys"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "djs-libm",
+]
+
+[[package]]
+name = "nanocode-tls"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "graviola",
+ "nanocode-io",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-trace",
  "rustls",
- "serde",
- "serde_json",
- "smallvec",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "tower",
- "tracing",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-time",
+ "rustls-platform-verifier",
 ]
 
 [[package]]
-name = "nanocodex-tools"
-version = "0.1.1"
-source = "git+https://github.com/gakonst/nanocodex?rev=bf022728c6d36501bdb1c380c7092743db3d5dae#bf022728c6d36501bdb1c380c7092743db3d5dae"
+name = "nanocode-tool-contracts"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
 dependencies = [
- "async-trait",
- "base64 0.22.1",
- "futures-util",
- "image",
- "js-sys",
- "nanocodex-core",
- "nix 0.30.1",
- "portable-pty",
- "rand 0.9.5",
- "reqwest",
- "rquickjs 0.12.2",
- "schemars 0.8.22",
+ "nanocode-types-core",
  "serde",
  "serde_json",
- "sha1 0.11.0",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "wasm-bindgen",
- "wasm-bindgen-futures",
 ]
 
 [[package]]
-name = "nix"
-version = "0.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab2156c4fce2f8df6c499cc1c763e4394b7482525bf2a9701c9d79d215f519e4"
+name = "nanocode-tool-host"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
 dependencies = [
- "bitflags 2.13.2",
- "cfg-if",
- "cfg_aliases 0.1.1",
- "libc",
+ "nanocode-code-mode",
+ "nanocode-digest",
+ "nanocode-durability-core",
+ "nanocode-home",
+ "nanocode-http",
+ "nanocode-image",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-tool-contracts",
+ "nanocode-tool-provider",
+ "nanocode-tools",
+ "nanocode-trace",
+ "nanocode-turnlog",
+ "nanocode-types",
+ "nanocode-types-core",
+ "serde",
+ "serde_json",
 ]
+
+[[package]]
+name = "nanocode-tool-provider"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-home",
+ "nanocode-tool-contracts",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-tool-runtime"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-code-mode",
+ "nanocode-durability-core",
+ "nanocode-executor",
+ "nanocode-home",
+ "nanocode-http",
+ "nanocode-io",
+ "nanocode-mcp-tools",
+ "nanocode-platform",
+ "nanocode-process",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tls",
+ "nanocode-tool-host",
+ "nanocode-tool-provider",
+ "nanocode-tools",
+ "nanocode-trace",
+ "nanocode-url",
+ "nanocode-websocket",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-tools"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-tool-contracts",
+ "nanocode-tools-macros",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-tools-macros"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-macro-support",
+]
+
+[[package]]
+name = "nanocode-trace"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-sys",
+]
+
+[[package]]
+name = "nanocode-turnlog"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-compression",
+ "nanocode-durability-core",
+ "nanocode-partitions",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-types"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-trace",
+ "nanocode-types-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-types-core"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-sys",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-url"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+
+[[package]]
+name = "nanocode-webp"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-sys",
+]
+
+[[package]]
+name = "nanocode-websocket"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
+dependencies = [
+ "nanocode-digest",
+ "nanocode-executor",
+ "nanocode-http",
+ "nanocode-io",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tls",
+]
+
+[[package]]
+name = "nanocode-zstd"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
 
 [[package]]
 name = "nix"
@@ -3600,19 +4380,7 @@ checksum = "71e2746dc3a24dd78b3cfcb7be93368c6de9963d30f43a6a73998a9cf4b17b46"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
- "cfg_aliases 0.2.2",
- "libc",
-]
-
-[[package]]
-name = "nix"
-version = "0.30.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74523f3a35e05aba87a1d978330aef40f67b0304ac79c1c00b294c9830543db6"
-dependencies = [
- "bitflags 2.13.2",
- "cfg-if",
- "cfg_aliases 0.2.2",
+ "cfg_aliases",
  "libc",
 ]
 
@@ -3624,7 +4392,7 @@ checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
- "cfg_aliases 0.2.2",
+ "cfg_aliases",
  "libc",
  "memoffset",
 ]
@@ -3658,6 +4426,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "num-bigint"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
 ]
 
 [[package]]
@@ -4025,7 +4803,7 @@ checksum = "c336b5de230f15686a2b6d3e8661d305ef3af9645efc1cf15ef5e7763fc38274"
 dependencies = [
  "itoa",
  "memchr",
- "num-bigint",
+ "num-bigint 0.5.1",
  "num-traits",
  "oxc_ast",
  "oxc_data_structures",
@@ -4078,7 +4856,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cow-utils",
  "memchr",
- "num-bigint",
+ "num-bigint 0.5.1",
  "num-traits",
  "oxc_allocator",
  "oxc_ast",
@@ -4376,6 +5154,16 @@ dependencies = [
 
 [[package]]
 name = "pem"
+version = "3.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
+dependencies = [
+ "base64 0.22.1",
+ "serde_core",
+]
+
+[[package]]
+name = "pem"
 version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
@@ -4644,27 +5432,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "portable-pty"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4a596a2b3d2752d94f51fac2d4a96737b8705dddd311a32b9af47211f08671e"
-dependencies = [
- "anyhow",
- "bitflags 1.3.2",
- "downcast-rs",
- "filedescriptor",
- "lazy_static",
- "libc",
- "log",
- "nix 0.28.0",
- "serial2",
- "shared_library",
- "shell-words",
- "winapi",
- "winreg",
-]
-
-[[package]]
 name = "postcard"
 version = "1.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4712,35 +5479,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "proc-macro-crate"
-version = "3.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
-dependencies = [
- "toml_edit",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "process-wrap"
-version = "9.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f95f6259ebd0640685b7cd26d635861f39208df0f89b2b61ff5cf76310fa54f6"
-dependencies = [
- "futures",
- "indexmap",
- "nix 0.31.3",
- "tokio",
- "tracing",
- "windows",
 ]
 
 [[package]]
@@ -4810,7 +5554,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
 dependencies = [
  "bytes",
- "cfg_aliases 0.2.2",
+ "cfg_aliases",
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",
@@ -4852,7 +5596,7 @@ version = "0.5.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016"
 dependencies = [
- "cfg_aliases 0.2.2",
+ "cfg_aliases",
  "libc",
  "once_cell",
  "socket2",
@@ -5238,29 +5982,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rmcp"
-version = "1.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d1f571c72940a19d9532fe52dbea8bc9912bf1d766c2970bb824056b86f3f59"
-dependencies = [
- "async-trait",
- "chrono",
- "futures",
- "http",
- "pin-project-lite",
- "process-wrap",
- "reqwest",
- "serde",
- "serde_json",
- "sse-stream",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
 name = "ropey"
 version = "1.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5281,31 +6002,11 @@ dependencies = [
 
 [[package]]
 name = "rquickjs"
-version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e04e4eedfb060b503b5f0a2644abb890b0b3620d3fb674f9455f230014964e4"
-dependencies = [
- "rquickjs-core 0.12.2",
-]
-
-[[package]]
-name = "rquickjs"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0a22bf72f515cc4189dd7c63d016f6de92a11eee98ddf7dd64794198f6eb34e"
 dependencies = [
- "rquickjs-core 0.14.0",
-]
-
-[[package]]
-name = "rquickjs-core"
-version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16e4f499ac5b943d97ee6dbc44f23c2c10426f420f7d2f1793d6318911b6608c"
-dependencies = [
- "hashbrown 0.17.1",
- "relative-path",
- "rquickjs-sys 0.12.2",
+ "rquickjs-core",
 ]
 
 [[package]]
@@ -5317,16 +6018,7 @@ dependencies = [
  "async-lock",
  "hashbrown 0.17.1",
  "relative-path",
- "rquickjs-sys 0.14.0",
-]
-
-[[package]]
-name = "rquickjs-sys"
-version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a13ac243b86a74120814ef7e9e30ad5a2c1199b7b9963b1cf7c84e4cdc1cad99"
-dependencies = [
- "cc",
+ "rquickjs-sys",
 ]
 
 [[package]]
@@ -5357,16 +6049,6 @@ dependencies = [
  "spki",
  "subtle",
  "zeroize",
-]
-
-[[package]]
-name = "rust-stemmers"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e46a2036019fdb888131db7a4c847a1063a7493f971ed94ea82c67eada63ca54"
-dependencies = [
- "serde",
- "serde_derive",
 ]
 
 [[package]]
@@ -5506,39 +6188,15 @@ dependencies = [
 
 [[package]]
 name = "schemars"
-version = "0.8.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fbf2ae1b8bc8e02df939598064d22402220cd5bbcca1c76f7d6a310974d5615"
-dependencies = [
- "dyn-clone",
- "schemars_derive 0.8.22",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "schemars"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e"
 dependencies = [
  "dyn-clone",
  "ref-cast",
- "schemars_derive 1.2.3",
+ "schemars_derive",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "schemars_derive"
-version = "0.8.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32e265784ad618884abaea0600a9adf15393368d840e0222d101a072f3f7534d"
-dependencies = [
- "proc-macro2",
- "quote",
- "serde_derive_internals 0.29.1",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -5549,7 +6207,7 @@ checksum = "e1c3a92094fa7d61aa124645844facb6b554dfc797136d0f5fd1f890e2bffc69"
 dependencies = [
  "proc-macro2",
  "quote",
- "serde_derive_internals 0.30.0",
+ "serde_derive_internals",
  "syn 3.0.10",
 ]
 
@@ -5688,17 +6346,6 @@ dependencies = [
 
 [[package]]
 name = "serde_derive_internals"
-version = "0.29.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18d26a20a969b9e3fdf2fc2d9f21eda6c40e2de84c9408bb5d3b05d499aae711"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "serde_derive_internals"
 version = "0.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f852137cce035d6a4df67ccce505ff6b3e9fd3a10e3e52b24dc71e650bb1a9bd"
@@ -5767,17 +6414,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serial2"
-version = "0.2.39"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c924c7ef58d1fb741cfecb65b9b38a9e049841edd1e419544089f0cbb5a127e7"
-dependencies = [
- "cfg-if",
- "libc",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5834,16 +6470,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
 dependencies = [
  "lazy_static",
-]
-
-[[package]]
-name = "shared_library"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a9e7e0f2bfae24d8a5b5a66c5b257a83c7412304311512a0c054cd5e619da11"
-dependencies = [
- "lazy_static",
- "libc",
 ]
 
 [[package]]
@@ -5920,6 +6546,18 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "simple_asn1"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d585997b0ac10be3c5ee635f1bab02d512760d14b7c468801ac8a01d9ae5f1d"
+dependencies = [
+ "num-bigint 0.4.8",
+ "num-traits",
+ "thiserror 2.0.21",
+ "time",
+]
 
 [[package]]
 name = "siphasher"
@@ -6194,19 +6832,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sse-stream"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c25ac7aff0abd1dbc474536e40416e1102c7dd9bfba0b9861c6d357f835dcfb4"
-dependencies = [
- "bytes",
- "futures-util",
- "http-body",
- "http-body-util",
- "pin-project-lite",
-]
-
-[[package]]
 name = "ssh-cipher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6288,15 +6913,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
-name = "stop-words"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "645a3d441ccf4bf47f2e4b7681461986681a6eeea9937d4c3bc9febd61d17c71"
-dependencies = [
- "serde_json",
-]
-
-[[package]]
 name = "str_indices"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6309,7 +6925,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7b4df3d392d81bd458a8a621b8bffbd2302a12ffe288a9d931670948749463b1"
 dependencies = [
  "unicode-bidi",
- "unicode-normalization",
+ "unicode-normalization 0.1.26",
  "unicode-properties",
 ]
 
@@ -6653,11 +7269,7 @@ checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
 dependencies = [
  "futures-util",
  "log",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
  "tokio",
- "tokio-rustls",
  "tungstenite",
 ]
 
@@ -6697,18 +7309,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
 dependencies = [
  "serde_core",
-]
-
-[[package]]
-name = "toml_edit"
-version = "0.25.19+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd43688c4858d7264ae1cf9a9f874a67c3feb74a883b1cd7bebd6a4ea8307218"
-dependencies = [
- "indexmap",
- "toml_datetime",
- "toml_parser",
- "winnow 1.0.5",
 ]
 
 [[package]]
@@ -6916,8 +7516,6 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.10.3",
- "rustls",
- "rustls-pki-types",
  "sha1 0.11.0",
  "thiserror 2.0.21",
 ]
@@ -6957,6 +7555,11 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.25"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=553d76ee73be6044fe27a8198c6f50d2e54fa202#553d76ee73be6044fe27a8198c6f50d2e54fa202"
 
 [[package]]
 name = "unicode-normalization"
@@ -7266,12 +7869,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "weezl"
-version = "0.1.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
-
-[[package]]
 name = "wezterm-bidi"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7385,27 +7982,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
-name = "windows"
-version = "0.62.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580"
-dependencies = [
- "windows-collections",
- "windows-core 0.62.2",
- "windows-future",
- "windows-numerics",
-]
-
-[[package]]
-name = "windows-collections"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23b2d95af1a8a14a3c7367e1ed4fc9c20e0a26e79551b1454d72583c97cc6610"
-dependencies = [
- "windows-core 0.62.2",
-]
-
-[[package]]
 name = "windows-core"
 version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7429,17 +8005,6 @@ dependencies = [
  "windows-link 0.100.0",
  "windows-result 0.100.0",
  "windows-strings 0.100.0",
-]
-
-[[package]]
-name = "windows-future"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
-dependencies = [
- "windows-core 0.62.2",
- "windows-link 0.2.1",
- "windows-threading",
 ]
 
 [[package]]
@@ -7497,16 +8062,6 @@ name = "windows-link"
 version = "0.100.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
-
-[[package]]
-name = "windows-numerics"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
-dependencies = [
- "windows-core 0.62.2",
- "windows-link 0.2.1",
-]
 
 [[package]]
 name = "windows-result"
@@ -7600,15 +8155,6 @@ dependencies = [
  "windows_x86_64_gnu 0.52.6",
  "windows_x86_64_gnullvm 0.52.6",
  "windows_x86_64_msvc 0.52.6",
-]
-
-[[package]]
-name = "windows-threading"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
-dependencies = [
- "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -7715,18 +8261,6 @@ name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
-dependencies = [
- "memchr",
-]
-
-[[package]]
-name = "winreg"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80d0f4e272c85def139476380b12f9ac60926689dd2e01d4923222f40580869d"
-dependencies = [
- "winapi",
-]
 
 [[package]]
 name = "wit-bindgen"

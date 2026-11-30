@@ -35,7 +35,7 @@ build:
       just _build-all-sequential
     else
       pids=()
-      for recipe in _build-api-rs _build-company-context _build-proxy-sync _build-codemode _build-token-broker _build-iron-proxy _build-slackbotv2 _build-linearbot _build-discordbot _build-githubbot _build-teamsbot _build-googlechatbot _build-agent; do
+      for recipe in _build-api-rs _build-company-context _build-proxy-sync _build-codemode _build-token-broker _build-brain _build-iron-proxy _build-slackbotv2 _build-linearbot _build-discordbot _build-githubbot _build-teamsbot _build-googlechatbot _build-agent; do
         just "$recipe" &
         pids+=("$!")
       done
@@ -52,6 +52,7 @@ _build-all-sequential:
     just _build-proxy-sync
     just _build-codemode
     just _build-token-broker
+    just _build-brain
     just _build-iron-proxy
     just _build-slackbotv2
     just _build-linearbot
@@ -70,6 +71,7 @@ build-one service:
       proxy-sync) just _build-proxy-sync ;;
       codemode) just _build-codemode ;;
       token-broker) just _build-token-broker ;;
+      brain) just _build-brain ;;
       iron-proxy) just _build-iron-proxy ;;
       slackbotv2) just _build-slackbotv2 ;;
       linearbot) just _build-linearbot ;;
@@ -96,6 +98,9 @@ _build-codemode:
 
 _build-token-broker:
     {{docker_build}} -t centaur-token-broker:latest -f services/token-broker/Dockerfile .
+
+_build-brain:
+    {{docker_build}} -t centaur-brain:latest -f services/brain/Dockerfile .
 
 _build-iron-proxy:
     {{docker_build}} -t centaur-iron-proxy:latest -f services/iron-proxy/Dockerfile .
@@ -131,7 +136,7 @@ _build-workflow-python:
 _push-registry:
     #!/usr/bin/env bash
     set -euo pipefail
-    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-token-broker centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-googlechatbot centaur-agent; do
+    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-token-broker centaur-brain centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-googlechatbot centaur-agent; do
       target="{{registry}}/library/${img}:latest"
       echo "pushing ${img}:latest -> ${target}..."
       docker tag "${img}:latest" "${target}"
@@ -144,13 +149,33 @@ _push-registry:
 _import-k3s:
     #!/usr/bin/env bash
     set -euo pipefail
-    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-token-broker centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-googlechatbot centaur-agent; do
+    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-token-broker centaur-brain centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-googlechatbot centaur-agent; do
       echo "importing ${img}:latest into k3s containerd..."
       docker save "${img}:latest" | {{k3s_ctr}} images import -
     done
 
 bootstrap-secrets *args:
     contrib/scripts/bootstrap-k8s-secrets.sh --namespace {{namespace}} {{args}}
+
+# Create the Code Mode Secret (turn-token keypair and the iron-proxy/proxy-sync
+# sync token) if missing; see the Code Mode executor values in contrib/chart/values.yaml.
+bootstrap-codemode-secret name="centaur-codemode":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if kubectl -n {{namespace}} get secret {{name}} >/dev/null 2>&1; then
+      echo "secret {{name}} already exists"; exit 0
+    fi
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+    openssl genpkey -algorithm ed25519 -out "$work/signing.pem" 2>/dev/null
+    openssl pkey -in "$work/signing.pem" -pubout -out "$work/public.pem"
+    (umask 077; openssl rand -hex 32 | tr -d '\n' > "$work/sync-token")
+    kubectl create namespace {{namespace}} --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+    kubectl -n {{namespace}} create secret generic {{name}} \
+      --from-file=token-signing-key="$work/signing.pem" \
+      --from-file=token-public-key="$work/public.pem" \
+      --from-file=sync-token="$work/sync-token" >/dev/null
+    echo "created secret {{name}}"
 
 deploy:
     #!/usr/bin/env bash
@@ -166,6 +191,7 @@ deploy:
           --set proxySync.image.repository=ghcr.io/paradigmxyz/centaur/centaur-proxy-sync
           --set codemode.image.repository=ghcr.io/paradigmxyz/centaur/centaur-codemode
           --set tokenBroker.image.repository=ghcr.io/paradigmxyz/centaur/centaur-token-broker
+          --set brain.image.repository=ghcr.io/paradigmxyz/centaur/centaur-brain
           --set ironProxy.image.repository=ghcr.io/paradigmxyz/centaur/centaur-iron-proxy
           --set slackbotv2.image.repository=ghcr.io/paradigmxyz/centaur/centaur-slackbotv2
           --set linearbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-linearbot

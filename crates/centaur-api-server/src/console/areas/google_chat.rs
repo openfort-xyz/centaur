@@ -88,7 +88,7 @@ async fn require_google_dm(
     binding: Option<Extension<SandboxContext>>,
 ) -> Result<(), ConsoleError> {
     if let Some(Extension(binding)) = binding {
-        let principal = match binding.proxy.principal_id {
+        let principal = match binding.principal_id() {
             Some(id) => centaur_console_db::find_principal(pool, id).await?,
             None => None,
         };
