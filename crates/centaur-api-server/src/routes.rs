@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    convert::Infallible,
     convert::TryFrom,
     env,
     sync::{Arc, RwLock},
@@ -332,6 +331,11 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
                 (Method::PUT, Capability::SlackExternalTeamsWrite),
             ],
         )
+        .methods(
+            "/api/slack/bots",
+            get(get_active_slack_bots),
+            [(Method::GET, Capability::SlackBotsRead)],
+        )
         .merge_guarded(slack_proxy_router(), Capability::SlackProxy)
         .methods(
             "/api/workflows/schedules",
@@ -562,6 +566,7 @@ fn session_thread_key_from_path(path: &str) -> Option<ThreadKey> {
 
 async fn create_or_get_session(
     State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     api_client: Option<Extension<ApiClientContext>>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<CreateSessionRequest>,
@@ -573,8 +578,14 @@ async fn create_or_get_session(
         Some(OnHarnessConflict::Restart) => HarnessConflictPolicy::Restart,
         Some(OnHarnessConflict::Reject) | None => HarnessConflictPolicy::Reject,
     };
+    let target = SessionTarget::from_thread_key(&thread_key);
     let outcome = match api_client {
         Some(Extension(client)) => {
+            if matches!(target, SessionTarget::SlackBot { .. }) {
+                return Err(ApiError::Forbidden(
+                    "named Slack bot sessions may only be created by Slack ingress".to_owned(),
+                ));
+            }
             let bound = match runtime.session(&thread_key).await {
                 Ok(session) => session.iron_control_principal,
                 Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => None,
@@ -599,17 +610,39 @@ async fn create_or_get_session(
                 "principal is accepted only from API clients".to_owned(),
             ));
         }
-        None => {
-            runtime
-                .create_or_get_admitted_session(
-                    &thread_key,
-                    &harness_type,
-                    request.persona_id.as_deref(),
-                    request.metadata,
-                    on_harness_conflict,
-                )
-                .await?
-        }
+        None => match target
+            .admit(&state, &caller, &thread_key, request.metadata.as_ref())
+            .await?
+        {
+            Some(admitted) => {
+                if harness_type != centaur_session_core::HarnessType::Nanocode {
+                    return Err(ApiError::BadRequest(
+                        "named Slack bots only support the nanocode harness".to_owned(),
+                    ));
+                }
+                runtime
+                    .create_or_get_session_with_principal(
+                        &thread_key,
+                        &harness_type,
+                        None,
+                        request.metadata,
+                        on_harness_conflict,
+                        Some(admitted.principal_foreign_id()),
+                    )
+                    .await?
+            }
+            None => {
+                runtime
+                    .create_or_get_admitted_session(
+                        &thread_key,
+                        &harness_type,
+                        request.persona_id.as_deref(),
+                        request.metadata,
+                        on_harness_conflict,
+                    )
+                    .await?
+            }
+        },
     };
     let persona_model = runtime.persona_model(&outcome.session).map(str::to_owned);
     Ok(Json(CreateSessionResponse {
@@ -628,6 +661,7 @@ async fn get_session_context(
     let runtime = state.runtime()?;
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     authorize_principal_session_read(&runtime, &caller, &thread_key).await?;
+    SessionTarget::from_thread_key(&thread_key).admit_read(&caller)?;
     let destination = thread_key.chat_destination();
     let platform = destination
         .as_ref()
@@ -737,10 +771,12 @@ async fn get_session_context(
 
 async fn append_messages(
     State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<AppendMessagesRequest>,
 ) -> Result<Json<AppendMessagesResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+    SessionTarget::from_thread_key(&thread_key).admit_ingress_only(&caller)?;
     let outcome = state
         .runtime()?
         .append_messages_with_forwarding(
@@ -772,6 +808,9 @@ async fn execute_session(
         }
         None => sanitize_execute_metadata(caller.class(), request.metadata),
     };
+    SessionTarget::from_thread_key(&thread_key)
+        .admit(&state, &caller, &thread_key, metadata.as_ref())
+        .await?;
     let execution = runtime
         .enqueue_session_execution(
             &thread_key,
@@ -809,6 +848,136 @@ async fn admit_api_client_execution(
     let attached = client.principals(&state.console_db()?).await?;
     select_principal(&attached, None, Some(bound))?;
     Ok(())
+}
+
+async fn get_active_slack_bots(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let pool = match state.console_db() {
+        Ok(pool) => pool,
+        Err(_) => return Ok(Json(serde_json::json!({ "bots": [] }))),
+    };
+    let bots = centaur_console_db::areas::bots::list_active_slack_bots(&pool)
+        .await
+        .map_err(|error| {
+            ApiError::Internal(format!("failed to load active Slack bots: {error}"))
+        })?;
+    Ok(Json(serde_json::json!({ "bots": bots })))
+}
+
+enum SessionTarget<'a> {
+    Default,
+    SlackBot { slug: &'a str },
+}
+
+struct AdmittedBotCaller {
+    bot: centaur_console_db::areas::bots::BotSessionRuntime,
+}
+
+impl AdmittedBotCaller {
+    fn principal_foreign_id(&self) -> &str {
+        &self.bot.principal_foreign_id
+    }
+}
+
+impl<'a> SessionTarget<'a> {
+    fn from_thread_key(thread_key: &'a ThreadKey) -> Self {
+        match thread_key.slack_bot_slug() {
+            Some(slug) => Self::SlackBot { slug },
+            None => Self::Default,
+        }
+    }
+
+    fn admit_ingress_only(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
+        let Self::SlackBot { .. } = *self else {
+            return Ok(());
+        };
+        if caller.class() != CallerClass::Ingress || caller.identity() != "slackbot" {
+            return Err(ApiError::Forbidden(
+                "named Slack bot sessions may only be accessed by Slack ingress".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn admit(
+        &self,
+        state: &AppState,
+        caller: &AuthenticatedCaller,
+        thread_key: &ThreadKey,
+        metadata: Option<&Value>,
+    ) -> Result<Option<AdmittedBotCaller>, ApiError> {
+        let Self::SlackBot { slug } = *self else {
+            return Ok(None);
+        };
+        self.admit_ingress_only(caller)?;
+        let bot = admit_slack_bot(state, slug, thread_key, metadata).await?;
+        Ok(Some(AdmittedBotCaller { bot }))
+    }
+
+    fn admit_read(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
+        let Self::SlackBot { .. } = *self else {
+            return Ok(());
+        };
+        if matches!(caller.class(), CallerClass::ApiClient) {
+            return Err(ApiError::Forbidden(
+                "named Slack bot sessions are not accessible to API clients".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn admit_slack_bot(
+    state: &AppState,
+    bot_slug: &str,
+    thread_key: &ThreadKey,
+    metadata: Option<&Value>,
+) -> Result<centaur_console_db::areas::bots::BotSessionRuntime, ApiError> {
+    if bot_slug.is_empty() {
+        return Err(ApiError::BadRequest(
+            "bot slug must not be empty".to_owned(),
+        ));
+    }
+    let pool = state.console_db()?;
+    let bot = centaur_console_db::areas::bots::find_bot_runtime_by_slug(&pool, bot_slug)
+        .await
+        .map_err(|error| ApiError::Internal(format!("failed to load bot {bot_slug:?}: {error}")))?
+        .ok_or_else(|| ApiError::NotFound(format!("bot {bot_slug:?} not found")))?;
+    if !bot.enabled {
+        return Err(ApiError::BotAccessDenied(format!(
+            "bot {bot_slug:?} is disabled"
+        )));
+    }
+    let slack_team_id = metadata_str(metadata, "slack_team_id");
+    let slack_user_id = metadata_str(metadata, "slack_user_id");
+    let slack_channel_id = match thread_key.chat_destination() {
+        Some(ChatDestination::Slack { channel_id, .. }) => Some(channel_id),
+        _ => None,
+    };
+    let caller_roles = centaur_console_db::areas::bots::resolve_slack_caller_roles(
+        &pool,
+        slack_team_id,
+        slack_user_id,
+        slack_channel_id.as_deref(),
+    )
+    .await
+    .map_err(|error| ApiError::Internal(format!("failed to resolve caller roles: {error}")))?;
+    if !caller_roles.is_allowed(&bot.access_mode, &bot.allowed_role_ids) {
+        return Err(ApiError::BotAccessDenied(format!(
+            "caller does not have a role permitted to invoke bot {bot_slug:?}"
+        )));
+    }
+    Ok(bot)
+}
+
+fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
+    metadata?
+        .as_object()?
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
 }
 
 /// `requester_principal_foreign_id` is an identity assertion made by the
@@ -923,16 +1092,34 @@ async fn stream_events(
     Extension(caller): Extension<AuthenticatedCaller>,
     Path(raw_thread_key): Path<String>,
     Query(query): Query<EventsQuery>,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+) -> Result<Response, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let runtime = state.runtime()?;
     authorize_principal_session_read(&runtime, &caller, &thread_key).await?;
+    SessionTarget::from_thread_key(&thread_key).admit_read(&caller)?;
+    let after_event_id = query.after_event_id.unwrap_or(0);
+    // `nanocode` turns are streamed by the brain. Proxy its SSE body byte for
+    // byte: the framing is already the api-rs framing.
+    if let Some(body) = runtime
+        .stream_brain_events_bytes(&thread_key, after_event_id, query.execution_id.as_deref())
+        .await?
+    {
+        let body = body.map(|chunk| chunk.map_err(std::io::Error::other));
+        let body = if caller.class() == CallerClass::ApiClient {
+            let ended = api_client_read_access_ended(state.console_db()?, caller.clone());
+            end_body_when(body, ended).boxed()
+        } else {
+            body.boxed()
+        };
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+            .header(axum::http::header::CACHE_CONTROL, "no-cache")
+            .body(Body::from_stream(body))
+            .map_err(|error| ApiError::Internal(format!("failed to build event stream: {error}")));
+    }
     let events = runtime
-        .stream_events(
-            &thread_key,
-            query.after_event_id.unwrap_or(0),
-            query.execution_id.as_deref(),
-        )
+        .stream_events(&thread_key, after_event_id, query.execution_id.as_deref())
         .await?;
     let stream = events.map(move |result| {
         // Stream failures are server-side faults: log the details, send the
@@ -961,7 +1148,38 @@ async fn stream_events(
     } else {
         stream.boxed()
     };
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+/// `body`, ended once `ended` resolves. Used for proxied event bodies, where
+/// the last frame is the same opaque stream error a native stream sends.
+fn end_body_when<S>(
+    body: S,
+    ended: impl std::future::Future<Output = ()> + Send + 'static,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static
+where
+    S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+{
+    let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ended = {
+        let cut = cut.clone();
+        async move {
+            ended.await;
+            cut.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
+    body.take_until(ended).chain(
+        futures_util::stream::once(async move { cut.load(std::sync::atomic::Ordering::SeqCst) })
+            .filter_map(|cut| {
+                futures_util::future::ready(cut.then(|| {
+                    Ok(Bytes::from_static(
+                        b"event: session.stream_error\ndata: {\"error\":\"API client access ended; request a new token\"}\n\n",
+                    ))
+                }))
+            }),
+    )
 }
 
 async fn authorize_principal_session_read(
@@ -2038,5 +2256,35 @@ mod webhook_tests {
         )
         .unwrap_err();
         assert!(matches!(error, ApiError::Internal(_)));
+    }
+
+    #[tokio::test]
+    async fn proxied_bodies_pass_through_until_the_body_ends() {
+        let body = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from_static(
+            b"id: 1048704\nevent: session.execution_started\ndata: {}\n\n",
+        ))]);
+        let frames = end_body_when(body, std::future::pending())
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0].as_ref().unwrap(),
+            &Bytes::from_static(b"id: 1048704\nevent: session.execution_started\ndata: {}\n\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn proxied_bodies_end_with_a_stream_error_when_access_is_revoked() {
+        let body = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from_static(
+            b"id: 1048704\nevent: session.execution_started\ndata: {}\n\n",
+        ))]);
+        let frames = end_body_when(body, std::future::ready(()))
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            String::from_utf8(frames[0].as_ref().unwrap().to_vec()).unwrap(),
+            "event: session.stream_error\ndata: {\"error\":\"API client access ended; request a new token\"}\n\n"
+        );
     }
 }

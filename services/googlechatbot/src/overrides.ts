@@ -1,6 +1,6 @@
 /**
  * Inline message directives, shared in spirit with the Slack integration:
- *   --claude | --claude-code | --amp | --codex | --nanocodex | --hermes | --pi | --omp
+ *   --claude | --claude-code | --amp | --codex | --nanocode | --hermes | --pi | --omp
  *                                                           pick the harness for the thread
  *   --bedrock                                    codex via the AWS Bedrock provider
  *   --meta                                       codex via Meta AI direct
@@ -50,7 +50,7 @@ const HARNESS_FLAGS: Record<string, string> = {
   claudecode: 'claudecode',
   codex: 'codex',
   hermes: 'hermes',
-  nanocodex: 'nanocodex',
+  nanocode: 'nanocode',
   pi: 'pi',
   omp: 'omp'
 }
@@ -247,7 +247,7 @@ function stripMatch(text: string, match: RegExpExecArray): string {
 // source of the strategy's JSON-schema enums (see message-overrides-strategy),
 // so the schema the model is handed and the validation it is checked against
 // can never drift apart.
-export const STRATEGY_HARNESSES = new Set(['amp', 'claudecode', 'codex', 'hermes', 'nanocodex', 'pi', 'omp'])
+export const STRATEGY_HARNESSES = new Set(['amp', 'claudecode', 'codex', 'hermes', 'nanocode', 'pi', 'omp'])
 export const STRATEGY_PROVIDERS = new Set(['amazon-bedrock', 'openrouter', 'responses'])
 export const STRATEGY_REASONING_EFFORTS = new Set([
   'none',
@@ -348,7 +348,7 @@ export function validateStrategyOverrides(
     const normalized = reasoningRaw.toLowerCase()
     if (!STRATEGY_REASONING_EFFORTS.has(normalized)) return {}
     reasoning =
-      harnessType === undefined || harnessType === 'codex' || harnessType === 'nanocodex' || harnessType === 'pi' || harnessType === 'omp'
+      harnessType === undefined || harnessType === 'codex' || harnessType === 'nanocode' || harnessType === 'pi' || harnessType === 'omp'
         ? normalized
         : undefined
   }

@@ -29,9 +29,10 @@ export type ProviderError = { status: number; type: string; code?: string; messa
 
 /**
  * A scripted model answer, matched by a token placed in the user's message.
- * `run` first has the harness run a shell command through its shell tool.
+ * `run` first has the harness run a shell command through its shell tool;
+ * `cell` first has it run a Code Mode cell through `centaur_execute`.
  */
-export type Script = { token: string; text: string; delayMs?: number; error?: ProviderError; run?: string }
+export type Script = { token: string; text: string; delayMs?: number; error?: ProviderError; run?: string; cell?: string }
 
 export type Execution = { execution_id: string; status: string; error: string | null }
 
@@ -75,6 +76,15 @@ export type Turn = {
   request?: ModelRequest
 }
 
+/** A `nanocode` turn: it has no execution row or sandbox, only the brain's event stream. */
+export type BrainTurn = {
+  /** Text of the turn's one Slack reply. */
+  reply: string
+  execution: Execution
+  /** The api-rs `session.first_token` latency the brain reported, in milliseconds. */
+  firstTokenMs: number
+}
+
 export type SlackMessage = {
   ts: string
   text?: string
@@ -88,7 +98,8 @@ export type SlackMessage = {
 
 const slackUrl = required('E2E_SLACK_URL')
 const modelUrl = required('E2E_MODEL_URL')
-const db = new SQL(required('E2E_DATABASE_URL'))
+/** The session database, for the durable rows a turn leaves behind. */
+export const db = new SQL(required('E2E_DATABASE_URL'))
 const ironControlDb = new SQL(required('E2E_IRON_CONTROL_DATABASE_URL'))
 const apiUrl = required('E2E_API_URL')
 const apiKey = required('E2E_API_KEY')
@@ -141,6 +152,23 @@ export const model = {
    */
   runs(command: string, text = 'Ran it.', options: { delayMs?: number } = {}): Script {
     return { token: `e2e-${randomUUID().slice(0, 8)}`, text, run: command, ...options }
+  },
+  /**
+   * Scripts the model to run a Code Mode cell through `centaur_execute`
+   * (nanocode turns in the brain), then answer with `text`.
+   */
+  runsCell(code: string, text = 'Ran the cell.'): Script {
+    return { token: `e2e-${randomUUID().slice(0, 8)}`, text, cell: code }
+  },
+  /** What the model received as the output of a script's tool call, verbatim. */
+  async toolOutput(script: Script): Promise<string> {
+    for (const { body } of await modelRequests(script.token)) {
+      const outputs = (Array.isArray(body.input) ? body.input : [])
+        .filter((item: any) => String(item?.type ?? '').endsWith('_call_output'))
+        .map((item: any) => (typeof item.output === 'string' ? item.output : contentText(item.output)))
+      if (outputs.length > 0) return outputs.join('\n')
+    }
+    throw new Error(`the model received no tool output for script ${script.token}`)
   },
   /** What the harness's shell tool returned for a `runs` script's command, as the model received it. */
   async commandOutput(script: Script): Promise<string> {
@@ -425,6 +453,14 @@ export const ironControl = {
     if (!principal) throw new Error(`proxy for sandbox ${sandboxId} has no principal`)
     return { principal, requester: requester ?? null }
   },
+  /** The Console id (`prn_…`) of a Slack channel's principal. */
+  async slackChannelPrincipalId(channelId: string): Promise<string> {
+    const [row] = await ironControlDb`
+      select foreign_id as "foreignId" from principals where slack_channel_id = ${channelId}`
+    if (!row) throw new Error(`iron-control has no principal for channel ${channelId}`)
+    const { data } = await this.api.ok('GET', `/api/v1/principals/lookup/${encodeURIComponent(row.foreignId)}`)
+    return data.id
+  },
   /** The principal for a Slack user, if iron-control has one. */
   async slackUser(user: SlackUser): Promise<Principal | undefined> {
     const [row]: Principal[] = await ironControlDb`
@@ -601,6 +637,61 @@ export type ApiClient = { clientId: string; secret: string; principalId: string;
 /** A session API event, as its SSE frame named and carried it. */
 export type SessionEvent = { event: string; data: string }
 
+/** Whether an event ends its execution. */
+function isTerminalEvent(event: SessionEvent | undefined): boolean {
+  return event !== undefined && ['session.execution_completed', 'session.execution_failed', 'session.execution_cancelled'].includes(event.event)
+}
+
+/** The execution a control event names. Output lines are raw harness lines and name none. */
+function eventExecutionId(event: SessionEvent): string | undefined {
+  if (event.event === 'session.output.line') return undefined
+  try {
+    const payload = JSON.parse(event.data)
+    return typeof payload?.execution_id === 'string' ? payload.execution_id : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Reads a session's SSE event stream, returning the frames collected once
+ * `stop` sees enough of them or the stream ends.
+ */
+async function readSessionEvents(
+  threadKey: string,
+  query: Record<string, string>,
+  authorization: string,
+  stop: (events: SessionEvent[]) => boolean
+): Promise<SessionEvent[]> {
+  const params = new URLSearchParams(query)
+  const response = await fetch(`${apiUrl}/api/session/${encodeURIComponent(threadKey)}/events?${params}`, {
+    headers: { authorization: `Bearer ${authorization}` },
+    signal: AbortSignal.timeout(turnTimeoutMs)
+  })
+  if (!response.ok || !response.body) throw new Error(`event stream failed: ${response.status}`)
+  const events: SessionEvent[] = []
+  let buffer = ''
+  const decoder = new TextDecoder()
+  const reader = response.body.getReader()
+  for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+    buffer += decoder.decode(chunk.value, { stream: true })
+    let end: number
+    while ((end = buffer.indexOf('\n\n')) >= 0) {
+      const frame = buffer.slice(0, end).split('\n')
+      buffer = buffer.slice(end + 2)
+      const event = frame.find(line => line.startsWith('event:'))?.slice(6).trim()
+      if (!event) continue
+      const data = frame.filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
+      events.push({ event, data })
+      if (stop(events)) {
+        await reader.cancel()
+        return events
+      }
+    }
+  }
+  return events
+}
+
 /**
  * Machine callers of the session API: created as an operator would in the
  * console, then calling api-rs with the access token they exchange their
@@ -647,33 +738,16 @@ export const apiClients = {
       ...operatorApi(apiUrl, accessToken),
       /** A session's events for one execution, through its terminal event. */
       async events(threadKey: string, executionId: string): Promise<SessionEvent[]> {
-        const query = new URLSearchParams({ execution_id: executionId, after_event_id: '0' })
-        const response = await fetch(`${apiUrl}/api/session/${encodeURIComponent(threadKey)}/events?${query}`, {
-          headers: { authorization: `Bearer ${accessToken}` },
-          signal: AbortSignal.timeout(turnTimeoutMs)
-        })
-        if (!response.ok || !response.body) throw new Error(`event stream failed: ${response.status}`)
-        const events: SessionEvent[] = []
-        let buffer = ''
-        const decoder = new TextDecoder()
-        const reader = response.body.getReader()
-        for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
-          buffer += decoder.decode(chunk.value, { stream: true })
-          let end: number
-          while ((end = buffer.indexOf('\n\n')) >= 0) {
-            const frame = buffer.slice(0, end).split('\n')
-            buffer = buffer.slice(end + 2)
-            const event = frame.find(line => line.startsWith('event:'))?.slice(6).trim()
-            if (!event) continue
-            const data = frame.filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
-            events.push({ event, data })
-            if (['session.execution_completed', 'session.execution_failed', 'session.execution_cancelled'].includes(event)) {
-              await reader.cancel()
-              return events
-            }
-          }
+        const events = await readSessionEvents(
+          threadKey,
+          { execution_id: executionId, after_event_id: '0' },
+          accessToken,
+          events => isTerminalEvent(events.at(-1))
+        )
+        if (!events.some(isTerminalEvent)) {
+          throw new Error(`event stream ended before execution ${executionId} finished: ${JSON.stringify(events)}`)
         }
-        throw new Error(`event stream ended before execution ${executionId} finished: ${JSON.stringify(events)}`)
+        return events
       }
     }
   }
@@ -689,6 +763,8 @@ export class Thread {
   private readonly scripts: Array<string | undefined>
   private readonly dm: boolean
   private turnsSeen = 0
+  /** Brain executions an earlier nextBrainTurn already reported, so replay skips them. */
+  private readonly brainTurns = new Set<string>()
 
   constructor(
     readonly channel: Channel,
@@ -791,6 +867,74 @@ export class Thread {
     }
   }
 
+  /**
+   * Waits for the next turn of a `nanocode` thread. Those turns run in
+   * centaur-brain and leave no `session_executions` or `session_events` rows,
+   * so the turn's completion and first-token latency come from the session
+   * event stream api-rs proxies from the brain, and its reply from Slack as
+   * nextTurn reads it. A turn must produce exactly one reply.
+   */
+  async nextBrainTurn(): Promise<BrainTurn> {
+    const index = this.turnsSeen++
+    const trigger = this.triggers[index]
+    if (!trigger) throw new Error(`turn ${index + 1} was never triggered in ${this.key}`)
+
+    // The ingress creates the session after it receives the mention; the
+    // event stream of a thread with no session is a 404.
+    await eventually(`session of ${this.key}`, turnTimeoutMs, async () => {
+      const [session] = await db`select 1 as ok from sessions where thread_key = ${this.key}`
+      return session
+    })
+    // The stream is session-scoped because the turn's request id is chosen by
+    // the brain: replay the log and stop at the first terminal event of an
+    // execution no earlier call reported.
+    let events: SessionEvent[]
+    try {
+      events = await readSessionEvents(this.key, { after_event_id: '0' }, apiKey, events => {
+        const executionId = eventExecutionId(events.at(-1)!)
+        return isTerminalEvent(events.at(-1)) && executionId !== undefined && !this.brainTurns.has(executionId)
+      })
+    } catch (error) {
+      throw new Error(`the event stream of ${this.key} failed while waiting for turn ${index + 1}: ${error}`)
+    }
+    const terminal = events.at(-1)!
+    const executionId = eventExecutionId(terminal)
+    if (!isTerminalEvent(terminal) || executionId === undefined) {
+      throw new Error(`turn ${index + 1} of ${this.key} streamed no terminal event: ${JSON.stringify(terminal)}`)
+    }
+    this.brainTurns.add(executionId)
+    const turnEvents = events.filter(event => eventExecutionId(event) === executionId)
+
+    const payload = JSON.parse(terminal.data)
+    const status = terminal.event === 'session.execution_completed'
+      ? 'completed'
+      : terminal.event === 'session.execution_cancelled' ? 'cancelled' : 'failed'
+    const execution: Execution = {
+      execution_id: executionId,
+      status,
+      error: typeof payload?.error === 'string' ? payload.error : null
+    }
+    const firstToken = turnEvents.find(event => event.event === 'session.first_token')
+    const latencyMs = firstToken ? JSON.parse(firstToken.data)?.latency_ms : undefined
+    if (typeof latencyMs !== 'number') {
+      throw new Error(`turn ${index + 1} of ${this.key} recorded no first token: ${JSON.stringify(turnEvents)}`)
+    }
+
+    // A failure names the execution and the replies so far, so it can be read without the stack.
+    const seen = `execution ${JSON.stringify(execution)}`
+    let lastReplies: SlackMessage[] = []
+    const replies = await eventually(`reply to turn ${index + 1} of ${this.key}`, renderTimeoutMs, async () => {
+      lastReplies = await this.repliesTo(index)
+      return lastReplies.length > 0 && lastReplies.every(reply => !reply.streaming) ? lastReplies : undefined
+    }).catch(error => {
+      throw new Error(`${error.message}; ${seen}; replies ${JSON.stringify(lastReplies.map(({ ts, text, streaming }) => ({ ts, text, streaming })))}`)
+    })
+    if (replies.length !== 1) {
+      throw new Error(`turn ${index + 1} of ${this.key} produced ${replies.length} replies: ${JSON.stringify(replies)}`)
+    }
+    return { reply: replies[0]!.text ?? '', execution, firstTokenMs: latencyMs }
+  }
+
   async nextCancelledExecution(): Promise<Execution> {
     const index = this.turnsSeen++
     return eventually(`cancelled execution ${index + 1} of ${this.key}`, turnTimeoutMs, async () => {
@@ -862,7 +1006,8 @@ async function registerScript(script: Script): Promise<void> {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      match: script.token, text: script.text, delayMs: script.delayMs, error: script.error, run: script.run
+      match: script.token, text: script.text, delayMs: script.delayMs, error: script.error, run: script.run,
+      cell: script.cell
     })
   })
   if (!response.ok) throw new Error(`registering the model script failed: ${response.status}`)

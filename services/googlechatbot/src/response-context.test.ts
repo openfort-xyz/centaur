@@ -143,7 +143,7 @@ describe('response metadata controls', () => {
   test('reads and renders the baked Codex service tier', () => {
     const serviceTier = (codexConfig as { service_tier?: string }).service_tier
     expect(defaultServiceTierForHarness('codex')).toBe(serviceTier)
-    expect(defaultServiceTierForHarness('nanocodex')).toBeUndefined()
+    expect(defaultServiceTierForHarness('nanocode')).toBeUndefined()
     expect(
       buildResponseContextWidget({
         metadataEnabled: true,
@@ -156,21 +156,21 @@ describe('response metadata controls', () => {
 // Upstream #1178/#1179 parity: api-rs may route a Codex request onto Nanocodex,
 // so the trailer has to name the harness that actually runs and the effort it
 // applies. See SLACK_PARITY.md §8.
-describe('nanocodex harness parity', () => {
+describe('nanocode harness parity', () => {
   const bakedCodexModel = (codexConfig as { model: string }).model
   const bakedCodexEffort = (codexConfig as { model_reasoning_effort?: string })
     .model_reasoning_effort
 
-  test('nanocodex renders as a first-class harness name', () => {
-    expect(widgetText({ harnessType: 'nanocodex' })).toBe('Nanocodex')
+  test('nanocode renders as a first-class harness name', () => {
+    expect(widgetText({ harnessType: 'nanocode' })).toBe('Nanocode')
   })
 
-  test('nanocodex shares the baked Codex default model', () => {
-    expect(defaultModelForHarness('nanocodex')).toBe(bakedCodexModel)
+  test('nanocode shares the baked Codex default model', () => {
+    expect(defaultModelForHarness('nanocode')).toBe(bakedCodexModel)
   })
 
-  test('nanocodex shares the CODEX_MODEL deployment override', () => {
-    expect(defaultModelForHarness('nanocodex', { nanocodex: 'gpt-override' })).toBe(
+  test('nanocode shares the CODEX_MODEL deployment override', () => {
+    expect(defaultModelForHarness('nanocode', { nanocode: 'gpt-override' })).toBe(
       'gpt-override'
     )
   })
@@ -178,7 +178,7 @@ describe('nanocodex harness parity', () => {
   test('defaults to the baked Codex effort for both Codex-family harnesses', () => {
     expect(bakedCodexEffort).toBeTruthy()
     expect(effectiveReasoningForHarness('codex')).toBe(bakedCodexEffort)
-    expect(effectiveReasoningForHarness('nanocodex')).toBe(bakedCodexEffort)
+    expect(effectiveReasoningForHarness('nanocode')).toBe(bakedCodexEffort)
   })
 })
 
@@ -192,8 +192,8 @@ describe('effectiveReasoningForHarness', () => {
     expect(effectiveReasoningForHarness('codex', '   ', { codex: 'xhigh' })).toBe('xhigh')
   })
 
-  test('folds Minimal into Low for nanocodex, which has no Minimal level', () => {
-    expect(effectiveReasoningForHarness('nanocodex', 'minimal')).toBe('low')
+  test('preserves Minimal for both codex and nanocode', () => {
+    expect(effectiveReasoningForHarness('nanocode', 'minimal')).toBe('minimal')
     expect(effectiveReasoningForHarness('codex', 'minimal')).toBe('minimal')
   })
 
@@ -221,20 +221,21 @@ describe('reasoningForModel', () => {
     expect(reasoningForModel('codex', 'gpt-unknown', 'high')).toBeUndefined()
   })
 
-  test('validates Nanocodex minimal as its effective low effort', () => {
-    expect(reasoningForModel('nanocodex', 'gpt-5.6-terra', 'minimal')).toBe('minimal')
+  test('validates Nanocode efforts against the selected model', () => {
+    expect(reasoningForModel('nanocode', 'gpt-5.6-terra', 'low')).toBe('low')
+    expect(reasoningForModel('nanocode', 'gpt-5.6-terra', 'minimal')).toBeUndefined()
   })
 })
 
 describe('buildResponseContextWidget effort segment', () => {
   test('appends the effort after the harness, middot separated', () => {
     const widget = buildResponseContextWidget({
-      harnessType: 'nanocodex',
+      harnessType: 'nanocode',
       metadataEnabled: true,
       model: 'gpt-5.2',
       reasoning: 'xhigh'
     })
-    expect(widget?.textParagraph.text).toContain('GPT 5.2 · Nanocodex · XHigh')
+    expect(widget?.textParagraph.text).toContain('GPT 5.2 · Nanocode · XHigh')
   })
 
   test('omits the segment when no effort applies', () => {

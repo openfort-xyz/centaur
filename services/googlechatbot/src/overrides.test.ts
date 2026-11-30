@@ -15,10 +15,12 @@ describe('extractMessageOverrides', () => {
     expect(out.cleanedText).toBe('refactor this')
   })
 
-  test('recognizes --nanocodex as a harness flag', () => {
-    const out = extractMessageOverrides('--nanocodex review this')
-    expect(out.harnessType).toBe('nanocodex')
+  test('recognizes --nanocode as a harness flag and ignores removed --nanocodex', () => {
+    const out = extractMessageOverrides('--nanocode review this')
+    expect(out.harnessType).toBe('nanocode')
     expect(out.cleanedText).toBe('review this')
+    const removed = extractMessageOverrides('--nanocodex review this')
+    expect(removed.harnessType).toBeUndefined()
   })
 
   test('recognizes --hermes as a harness flag', () => {

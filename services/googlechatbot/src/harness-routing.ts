@@ -9,7 +9,10 @@ export function parseEnabledHarnesses(value: string | undefined): string[] | und
   return [...new Set(harnesses)]
 }
 
+// Unknown harnesses (for example one a thread pinned before it was removed)
+// count as disabled so callers fall back to the deployment default.
 export function isHarnessEnabled(harness: string, enabledHarnesses?: readonly string[]): boolean {
+  if (!STRATEGY_HARNESSES.has(harness)) return false
   return enabledHarnesses === undefined || enabledHarnesses.includes(harness)
 }
 

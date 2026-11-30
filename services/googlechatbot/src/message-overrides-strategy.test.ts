@@ -131,13 +131,13 @@ describe('createOpenAiMessageOverridesStrategy', () => {
     const strategy = createOpenAiMessageOverridesStrategy({
       apiKey: 'test-key',
       fetch: fakeDecisionsApi({
-        selection: 0.97, harness: 'nanocodex', provider: 'refusal', reasoning: 'high'
+        selection: 0.97, harness: 'nanocode', provider: 'refusal', reasoning: 'high'
       }) as unknown as typeof fetch,
       model: 'gpt-6-luna'
     })
-    expect(await strategy('use nanocodex with high effort')).toEqual({
-      cleanedText: 'use nanocodex with high effort',
-      harnessType: 'nanocodex',
+    expect(await strategy('use nanocode with high effort')).toEqual({
+      cleanedText: 'use nanocode with high effort',
+      harnessType: 'nanocode',
       model: undefined,
       provider: undefined,
       reasoning: 'high'
@@ -189,8 +189,8 @@ describe('createOpenAiMessageOverridesStrategy', () => {
       fetch: fetchFn as unknown as typeof fetch,
       model: 'gpt-6-luna'
     })
-    expect(await strategy('--nanocodex review this')).toMatchObject({
-      harnessType: 'nanocodex',
+    expect(await strategy('--nanocode review this')).toMatchObject({
+      harnessType: 'nanocode',
       cleanedText: 'review this'
     })
     expect(await strategy('--fable review this')).toMatchObject({
