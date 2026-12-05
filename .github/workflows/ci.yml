@@ -438,7 +438,17 @@ jobs:
             --exclude centaur-company-context \
             --exclude centaur-proxy-sync \
             --exclude centaur-token-broker \
-            --exclude centaur-console-db
+            --exclude centaur-console-db \
+            --exclude centaur-hand
+
+          # The hand's first exec probes the user's login-shell profile; the
+          # runner's profile is slow enough to break its concurrency timings.
+          (
+            export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+            export HOME="$RUNNER_TEMP/empty-home"
+            mkdir -p "$HOME"
+            cargo test --locked -p centaur-hand
+          )
 
           PGPASSWORD=postgres createdb --host localhost --username postgres session_runtime
           SESSION_RUNTIME_TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/session_runtime \
