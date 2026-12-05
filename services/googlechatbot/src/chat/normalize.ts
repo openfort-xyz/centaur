@@ -79,7 +79,7 @@ export async function normalizeChatEnvelope(
   envelope: GoogleChatEnvelope,
   botUserName?: string,
   client?: ChatAttachmentDownloader,
-  opts: { acceptFollowUpAttachments?: boolean; acceptAppSender?: boolean } = {}
+  opts: { acceptFollowUpAttachments?: boolean; acceptAppSender?: boolean; botSlug?: string } = {}
 ): Promise<NormalizedChatEvent | null> {
   if (!envelope.type) return null
   if (!envelope.space?.name) return null
@@ -91,7 +91,7 @@ export async function normalizeChatEnvelope(
   const eventTime = envelope.eventTime
 
   if (envelope.type === 'ADDED_TO_SPACE') {
-    return buildAddedToSpaceEvent(spaceName, spaceType, eventTime)
+    return buildAddedToSpaceEvent(spaceName, spaceType, eventTime, opts.botSlug)
   }
 
   if (envelope.type === 'REMOVED_FROM_SPACE') {
@@ -173,7 +173,7 @@ export async function normalizeChatEnvelope(
   }
 
   // Use the event-level thread if available, otherwise message.thread, otherwise message.name
-  const threadKey = buildThreadKey(spaceName, threadName ?? message.name)
+  const threadKey = buildThreadKey(spaceName, threadName ?? message.name, opts.botSlug)
 
   return {
     thread_key: threadKey,
@@ -402,10 +402,11 @@ function isAckOrEmpty(message: ChatListMessage): boolean {
 function buildAddedToSpaceEvent(
   spaceName: string,
   spaceType: ChatSpaceType,
-  eventTime?: string
+  eventTime?: string,
+  botSlug?: string
 ): NormalizedChatEvent {
   return {
-    thread_key: buildThreadKey(spaceName, spaceName),
+    thread_key: buildThreadKey(spaceName, spaceName, botSlug),
     message_id: `chat:${spaceName}:added_to_space`,
     space_name: spaceName,
     space_type: spaceType,
@@ -452,8 +453,9 @@ export function normalizeChatText(input: string, senderResourceName?: string): s
     .trim()
 }
 
-export function buildThreadKey(spaceName: string, resourceName: string): string {
-  return `chat:${normalizeThreadSegment(spaceName)}:${normalizeThreadSegment(resourceName)}`
+export function buildThreadKey(spaceName: string, resourceName: string, botSlug?: string): string {
+  const namespace = botSlug ? `chat:bot:${botSlug}` : 'chat'
+  return `${namespace}:${normalizeThreadSegment(spaceName)}:${normalizeThreadSegment(resourceName)}`
 }
 
 function normalizeThreadSegment(segment: string): string {

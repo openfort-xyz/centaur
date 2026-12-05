@@ -1008,7 +1008,9 @@ async function classifyWork(
   }
   // A cheap, non-persisted normalization (no attachment downloads) is enough
   // to recognize a stop; the turn path normalizes again with the client.
-  const probe = work.event ?? (work.envelope ? await normalizeChatEnvelope(work.envelope) : null)
+  const probe = work.event ?? (work.envelope
+    ? await normalizeChatEnvelope(work.envelope, undefined, undefined, { botSlug: config.GOOGLECHATBOT_BOT_SLUG })
+    : null)
   if (!probe || work.eventType === 'ADDED_TO_SPACE') return 'turn'
   if (!isChatStopCommand(normalizedEventText(probe))) return 'turn'
   if (probe.is_mention || (config.GOOGLECHATBOT_FOLLOW_UP_THREADS && isThreadReply(probe))) {
@@ -1071,6 +1073,7 @@ export async function processWorkObligation(
     if (!work.event && work.envelope) {
       work.event = await normalizeChatEnvelope(work.envelope, undefined, client, {
         acceptFollowUpAttachments: config.GOOGLECHATBOT_FOLLOW_UP_THREADS,
+        botSlug: config.GOOGLECHATBOT_BOT_SLUG,
         ...(work.appSender ? { acceptAppSender: true } : {})
       }) ?? undefined
       if (work.event && work.identityUserEmail) work.event.user_email = work.identityUserEmail

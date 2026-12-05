@@ -9,6 +9,7 @@ import {
   type ChatHistoryFetcher
 } from './normalize'
 import type { ChatListMessage, GoogleChatEnvelope } from './types'
+import { spaceIdFromThreadId } from '../space-defaults'
 
 const BOT_USER = 'users/bot-account'
 
@@ -39,6 +40,22 @@ describe('normalizeChatEnvelope', () => {
     expect(normalized!.space_type).toBe('SPACE')
     expect(normalized!.parts).toHaveLength(1)
     expect(normalized!.parts[0]).toMatchObject({ type: 'text' })
+  })
+
+  test('a named bot namespaces its thread keys and they still resolve to the space', async () => {
+    const message = await normalizeChatEnvelope(messageEnvelope(), BOT_USER, undefined, { botSlug: 'condor-test' })
+    const added = await normalizeChatEnvelope(
+      messageEnvelope({ type: 'ADDED_TO_SPACE' }), BOT_USER, undefined, { botSlug: 'condor-test' }
+    )
+    expect(message!.thread_key).toBe('chat:bot:condor-test:spaces:AAAA:spaces:AAAA:messages:M1')
+    expect(added!.thread_key).toBe('chat:bot:condor-test:spaces:AAAA:spaces:AAAA')
+    expect(spaceIdFromThreadId(message!.thread_key)).toBe('AAAA')
+    expect(spaceIdFromThreadId(added!.thread_key)).toBe('AAAA')
+  })
+
+  test('an instance without a bot slug keeps the plain chat thread keys', async () => {
+    const added = await normalizeChatEnvelope(messageEnvelope({ type: 'ADDED_TO_SPACE' }), BOT_USER)
+    expect(added!.thread_key).toBe('chat:spaces:AAAA:spaces:AAAA')
   })
 
   // The envelope's singleUserBotDm no longer reaches the session metadata (that

@@ -21,6 +21,28 @@ describe('googlechatbot config', () => {
     expect(config.GOOGLECHATBOT_ADDON_OAUTH_CLIENT_ID).toBe('123.apps.googleusercontent.com')
   })
 
+  test('a named bot runs only nanocode and leaves an unslugged instance on its configured harness', () => {
+    const bot = loadConfig({ GOOGLECHATBOT_BOT_SLUG: 'condor-test', GOOGLECHATBOT_DEFAULT_HARNESS: 'codex' })
+    expect(bot.GOOGLECHATBOT_DEFAULT_HARNESS).toBe('nanocode')
+    expect(bot.GOOGLECHATBOT_ENABLED_HARNESSES).toEqual(['nanocode'])
+    const plain = loadConfig({ GOOGLECHATBOT_DEFAULT_HARNESS: 'codex' })
+    expect(plain.GOOGLECHATBOT_BOT_SLUG).toBeUndefined()
+    expect(plain.GOOGLECHATBOT_DEFAULT_HARNESS).toBe('codex')
+    expect(plain.GOOGLECHATBOT_ENABLED_HARNESSES).toBeUndefined()
+  })
+
+  test('a named bot refuses proactivity and malformed slugs', () => {
+    expect(() => loadConfig({
+      GOOGLECHATBOT_BOT_SLUG: 'condor-test',
+      GOOGLECHATBOT_PROACTIVITY_ENABLED: 'true',
+      GOOGLECHATBOT_PROACTIVITY_SPACES: 'spaces/AAAA',
+      OPENAI_API_KEY: 'sk-test'
+    })).toThrow('GOOGLECHATBOT_PROACTIVITY_ENABLED')
+    for (const slug of ['Condor', 'condor:test', '-condor', '']) {
+      expect(() => loadConfig({ GOOGLECHATBOT_BOT_SLUG: slug })).toThrow()
+    }
+  })
+
   test('allows an explicit local-development signature opt-out', () => {
     expect(loadConfig({ GOOGLECHATBOT_REQUIRE_SIGNED_REQUESTS: 'false' })
       .GOOGLECHATBOT_REQUIRE_SIGNED_REQUESTS).toBe(false)
