@@ -300,12 +300,66 @@ codemode:
     affinity: {}
     tolerations: []
     resources: {}
+    extraEnv: {}
     ironProxy:
       replicaCount: 1
       nodeSelector: {}
       affinity: {}
       tolerations: []
       resources: {}
+
+# Hands: Linux boxes nanocode conversations check out and drive from Code Mode
+# cells. Off by default. See services/hand/README.md.
+hands:
+  enabled: false
+  image:
+    repository: centaur-hand
+    tag: latest
+  # Ready hands kept warm. A cold checkout creates one and waits for it.
+  poolSize: 2
+  # Kubernetes ResourceRequirements for the hand container and for its
+  # iron-proxy sidecar.
+  resources:
+    hand:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: "2"
+        memory: 4Gi
+    proxy:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: "1"
+        memory: 512Mi
+  # Environment for the hand container; the daemon's and proxy's own variables
+  # are refused. Placeholders only, never secrets: for GitHub, set
+  #   GITHUB_TOKEN: "GITHUB_TOKEN"
+  # and the sidecar swaps it for the principal's credential on the wire.
+  extraEnv: {}
+  # How long a thread's hand lives without use.
+  leaseSeconds: 259200
+  # Cap on warming + ready + leased hands. 0 leaves the pool unbounded.
+  maxHands: 20
+
+# Stateless Vega-Lite chart rendering service backing the `chart` Code Mode
+# connector. Off by default.
+chartRenderer:
+  enabled: false
+  replicaCount: 1
+  image:
+    repository: centaur-chart-renderer
+    tag: latest
+    pullPolicy: Always
+  port: 8080
+  maxConcurrency: 4
+  timeoutSeconds: 30
+  nodeSelector: {}
+  affinity: {}
+  tolerations: []
+  resources: {}
 
 sandbox:
   image:
@@ -544,7 +598,11 @@ brain:
     tag: latest
     pullPolicy: Always
   port: 8790
-  # Fallbacks for turns that name no model or reasoning effort.
+  # Fallbacks for turns that name no model or reasoning effort. Accepts
+  # OpenAI/Codex models, Claude models, or Gemini models via nanocode's
+  # Antigravity harness (e.g. `neon`, `gemini-4-neon`, `antigravity/<model>`).
+  # For Gemini models, supply Google credentials (e.g. `GEMINI_API_KEY`,
+  # `GOOGLE_GENAI_USE_VERTEXAI`, or `AGY_LLM_GATEWAY_URL`) via `brain.extraEnv`.
   defaultModel: luna
   defaultThinking: low
   # Optional OpenAI-compatible API base URL (the Responses API over HTTPS/SSE).

@@ -1168,7 +1168,7 @@ mod tests {
                 "exp": expires_at,
                 "google_chat": google_chat,
             }),
-            &EncodingKey::from_secret(b"test-secret"),
+            &EncodingKey::from_secret(b"test-secret").unwrap(),
         )
         .unwrap()
     }

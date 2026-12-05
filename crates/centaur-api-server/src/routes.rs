@@ -21,8 +21,8 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose};
 use centaur_session_core::{ChatDestination, ThreadKey};
 use centaur_session_runtime::{
-    ExecuteSessionInput, HarnessConflictPolicy, SandboxRuntime, SessionPrincipalRegistrar,
-    SessionRuntime, SessionRuntimeError,
+    ExecuteSessionInput, HarnessConflictPolicy, HarnessSelection, SandboxRuntime,
+    SessionPrincipalRegistrar, SessionRuntime, SessionRuntimeError,
 };
 use centaur_session_sqlx::{PgSessionStore, SessionStoreError};
 use centaur_telemetry::{
@@ -51,6 +51,7 @@ use crate::{
     auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability},
     console_session::ConsoleSessionConfig,
     google_chat_proxy::google_chat_proxy_router,
+    hands::{create_hand_lease, touch_hand_lease},
     mcp::{mcp_enabled, mcp_get, mcp_post, mcp_protected_resource_metadata},
     slack_external_teams::{get_slack_external_team_ids, replace_slack_external_team_ids},
     slack_proxy::slack_proxy_router,
@@ -78,6 +79,10 @@ pub struct AppState {
     console_write_db: Option<PgPool>,
     /// Rust-issued Console sessions, when the console API layer is enabled.
     console_session: Option<ConsoleSessionConfig>,
+    /// Whether the hands lease routes should exist. The hand pool arrives
+    /// with the rest of the runtime, so routes can be mounted before it is
+    /// ready.
+    hands_enabled: bool,
 }
 
 #[derive(Clone)]
@@ -85,6 +90,7 @@ struct AppRuntimeState {
     runtime: SessionRuntime,
     workflows: Option<WorkflowRuntime>,
     pool: Option<PgPool>,
+    hands: Option<crate::hands::HandsRuntime>,
 }
 
 impl AppState {
@@ -96,7 +102,23 @@ impl AppState {
             console_db: None,
             console_write_db: None,
             console_session: None,
+            hands_enabled: false,
         }
+    }
+
+    /// Mount the hand lease routes. They answer once the runtime, with its
+    /// hand pool, is marked ready.
+    pub fn with_hands_enabled(mut self, enabled: bool) -> Self {
+        self.hands_enabled = enabled;
+        self
+    }
+
+    pub(crate) fn hands_enabled(&self) -> bool {
+        self.hands_enabled
+    }
+
+    pub(crate) fn hands(&self) -> Option<crate::hands::HandsRuntime> {
+        self.initialized()?.hands
     }
 
     /// Enables the browser-facing Console layer. Mounted only when configured.
@@ -163,7 +185,7 @@ impl AppState {
         auth: ApiAuthConfig,
     ) -> Self {
         let state = Self::unready(auth);
-        state.mark_ready(runtime, workflows, pool);
+        state.mark_ready(runtime, workflows, pool, None);
         state
     }
 
@@ -172,6 +194,7 @@ impl AppState {
         runtime: SessionRuntime,
         workflows: Option<WorkflowRuntime>,
         pool: Option<PgPool>,
+        hands: Option<crate::hands::HandsRuntime>,
     ) {
         let mut initialized = self
             .initialized
@@ -181,6 +204,7 @@ impl AppState {
             runtime,
             workflows,
             pool,
+            hands,
         });
     }
 
@@ -378,6 +402,13 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/api/webhooks/{slug}", any(invoke_workflow_webhook))
         .merge(protected);
+    if state.hands_enabled() {
+        // Hands authenticate with the turn token itself, not the Console or
+        // ingress API keys, so these routes deliberately bypass GuardedRoutes.
+        app = app
+            .route("/api/hands/leases", post(create_hand_lease))
+            .route("/api/hands/leases/{lease_id}/touch", post(touch_hand_lease));
+    }
     if state.console_session().is_some() {
         app = app
             .merge(crate::console::router(state.clone()))
@@ -572,13 +603,16 @@ async fn create_or_get_session(
     Json(request): Json<CreateSessionRequest>,
 ) -> Result<Json<CreateSessionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
-    let harness_type = request.harness_type;
+    let harness =
+        HarnessSelection::from_request(request.harness_type, request.default_harness_type);
     let runtime = state.runtime()?;
     let on_harness_conflict = match request.on_harness_conflict {
         Some(OnHarnessConflict::Restart) => HarnessConflictPolicy::Restart,
         Some(OnHarnessConflict::Reject) | None => HarnessConflictPolicy::Reject,
     };
     let target = SessionTarget::from_thread_key(&thread_key);
+    let mut bot_model: Option<String> = None;
+    let mut bot_thinking_level: Option<String> = None;
     let outcome = match api_client {
         Some(Extension(client)) => {
             if matches!(target, SessionTarget::SlackBot { .. }) {
@@ -597,7 +631,7 @@ async fn create_or_get_session(
             runtime
                 .create_or_get_session_with_principal(
                     &thread_key,
-                    &harness_type,
+                    harness,
                     request.persona_id.as_deref(),
                     Some(api_client_metadata(client.client_id(), request.metadata)),
                     on_harness_conflict,
@@ -615,15 +649,17 @@ async fn create_or_get_session(
             .await?
         {
             Some(admitted) => {
-                if harness_type != centaur_session_core::HarnessType::Nanocode {
+                if *harness.harness() != centaur_session_core::HarnessType::Nanocode {
                     return Err(ApiError::BadRequest(
                         "named Slack bots only support the nanocode harness".to_owned(),
                     ));
                 }
+                bot_model = admitted.bot.model.clone();
+                bot_thinking_level = admitted.bot.thinking_level.clone();
                 runtime
                     .create_or_get_session_with_principal(
                         &thread_key,
-                        &harness_type,
+                        HarnessSelection::Explicit(centaur_session_core::HarnessType::Nanocode),
                         None,
                         request.metadata,
                         on_harness_conflict,
@@ -635,7 +671,7 @@ async fn create_or_get_session(
                 runtime
                     .create_or_get_admitted_session(
                         &thread_key,
-                        &harness_type,
+                        harness,
                         request.persona_id.as_deref(),
                         request.metadata,
                         on_harness_conflict,
@@ -644,12 +680,14 @@ async fn create_or_get_session(
             }
         },
     };
-    let persona_model = runtime.persona_model(&outcome.session).map(str::to_owned);
+    let persona_model =
+        bot_model.or_else(|| runtime.persona_model(&outcome.session).map(str::to_owned));
     Ok(Json(CreateSessionResponse {
         session: outcome.session,
         harness_switched: outcome.harness_switched,
         unavailable_requested_persona_id: outcome.unavailable_requested_persona_id,
         persona_model,
+        pinned_thinking_level: bot_thinking_level,
     }))
 }
 
@@ -1363,9 +1401,10 @@ async fn invoke_workflow_button(
 ) -> Result<Json<Value>, ApiError> {
     let feedback =
         centaur_workflows::slack_button_feedback::ButtonFeedback::from_invocation(&request);
-    let request = state.auth.verify_workflow_button(request)?;
+    let verified = state.auth.verify_workflow_button(request)?;
+    let feedback = feedback.map(|feedback| feedback.with_bot_id(verified.bot_id));
     let run = workflow_runtime(&state)?
-        .create_button_run(request, feedback)
+        .create_button_run(verified.request, feedback)
         .await?;
     Ok(Json(serde_json::to_value(run)?))
 }

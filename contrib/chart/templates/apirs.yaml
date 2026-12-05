@@ -1,4 +1,7 @@
 {{- if .Values.apiRs.enabled }}
+{{- if and .Values.hands.enabled (not .Values.brain.enabled) }}
+{{- fail "hands.enabled requires brain.enabled: only brain turns check out hands" }}
+{{- end }}
 {{- $console := include "centaur.consoleValues" . | fromYaml -}}
 {{- $companyContext := include "centaur.companyContextValues" . | fromYaml -}}
 {{- $mcpPublicUrl := default .Values.slackbotv2.mcpPublicUrl .Values.apiRs.mcpPublicUrl -}}
@@ -116,7 +119,8 @@ rules:
     verbs: ["get"]
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["create", "delete", "get"]
+    # Hands also list hand Secrets to sweep orphans.
+    verbs: ["create", "delete", "get"{{ if .Values.hands.enabled }}, "list"{{ end }}]
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
@@ -370,6 +374,24 @@ spec:
             # turn; only api-rs holds this key.
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_TOKEN_SIGNING_KEY" "key" "token-signing-key") | indent 12 }}
 {{- end }}
+{{- if .Values.hands.enabled }}
+            - name: CENTAUR_HANDS_ENABLED
+              value: "true"
+            - name: CENTAUR_HANDS_IMAGE
+              value: {{ printf "%s:%s" .Values.hands.image.repository .Values.hands.image.tag | quote }}
+            - name: CENTAUR_HANDS_POOL_SIZE
+              value: {{ .Values.hands.poolSize | quote }}
+            - name: CENTAUR_HANDS_RESOURCES
+              value: {{ toJson (.Values.hands.resources.hand | default dict) | quote }}
+            - name: CENTAUR_HANDS_RESOURCES_PROXY
+              value: {{ toJson (.Values.hands.resources.proxy | default dict) | quote }}
+            - name: CENTAUR_HANDS_EXTRA_ENV
+              value: {{ toJson (.Values.hands.extraEnv | default dict) | quote }}
+            - name: CENTAUR_HANDS_LEASE_SECONDS
+              value: {{ .Values.hands.leaseSeconds | quote }}
+            - name: CENTAUR_HANDS_MAX_HANDS
+              value: {{ .Values.hands.maxHands | quote }}
+{{- end }}
 {{- if not (hasKey .Values.apiRs.extraEnv "KUBERNETES_WORKFLOW_DIRS") }}
             - name: KUBERNETES_WORKFLOW_DIRS
               value: {{ $sandboxWorkflowDirs | quote }}
@@ -600,6 +622,13 @@ spec:
             - name: KUBERNETES_IRON_PROXY_COMPANY_CONTEXT_POD_LABEL_SELECTOR
               value: {{ printf "app.kubernetes.io/name=%s,app.kubernetes.io/instance=%s,app.kubernetes.io/component=company-context" (include "centaur.name" .) .Release.Name | quote }}
 {{- end }}
+{{- if .Values.chartRenderer.enabled }}
+            # Sandboxes call the chart-renderer API through their proxy.
+            - name: KUBERNETES_IRON_PROXY_CHART_RENDERER_URL
+              value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "chart-renderer")) .Values.chartRenderer.port | quote }}
+            - name: KUBERNETES_IRON_PROXY_CHART_RENDERER_POD_LABEL_SELECTOR
+              value: {{ printf "app.kubernetes.io/name=%s,app.kubernetes.io/instance=%s,app.kubernetes.io/component=chart-renderer" (include "centaur.name" .) .Release.Name | quote }}
+{{- end }}
             - name: FIREWALL_MANAGER_SECRET_SOURCE
               value: {{ .Values.ironProxy.secretSource | quote }}
             - name: FIREWALL_MANAGER_SECRET_TTL
@@ -648,6 +677,10 @@ spec:
 {{- if and $companyContext.enabled (not (hasKey .Values.sandbox.extraEnv "COMPANY_CONTEXT_API_URL")) }}
 {{- /* The company_context Code Mode connector and `slack search` call this query API through the proxy. */}}
 {{- $sandboxEnvList = append $sandboxEnvList (dict "name" "COMPANY_CONTEXT_API_URL" "value" (printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "company-context")) $companyContext.port)) }}
+{{- end }}
+{{- if and .Values.chartRenderer.enabled (not (hasKey .Values.sandbox.extraEnv "CHART_RENDERER_URL")) }}
+{{- /* The chart Code Mode connector calls this renderer service through the proxy. */}}
+{{- $sandboxEnvList = append $sandboxEnvList (dict "name" "CHART_RENDERER_URL" "value" (printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "chart-renderer")) .Values.chartRenderer.port)) }}
 {{- end }}
 {{- if .Values.codex.customProviders }}
 {{- $sandboxEnvList = append $sandboxEnvList (dict "name" "CODEX_CUSTOM_PROVIDERS" "value" (.Values.codex.customProviders | toJson)) }}

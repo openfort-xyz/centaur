@@ -209,7 +209,7 @@ async fn google_chat_permission_router_preserves_verified_dm_delegation_and_live
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let token=jsonwebtoken::encode(&jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),&json!({"iss":crate::auth::SANDBOX_TOKEN_ISSUER,"aud":crate::auth::SANDBOX_TOKEN_AUDIENCE,"exp":now+3600,"sub":oid("prn",dm.row.id),"proxy_id":oid("prx",proxy),"sandbox_id":unique,"console_delegate":true}),&jsonwebtoken::EncodingKey::from_secret(b"google-chat-test-only-jwt-secret")).unwrap();
+    let token=jsonwebtoken::encode(&jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),&json!({"iss":crate::auth::SANDBOX_TOKEN_ISSUER,"aud":crate::auth::SANDBOX_TOKEN_AUDIENCE,"exp":now+3600,"sub":oid("prn",dm.row.id),"proxy_id":oid("prx",proxy),"sandbox_id":unique,"console_delegate":true}),&jsonwebtoken::EncodingKey::from_secret(b"google-chat-test-only-jwt-secret").unwrap()).unwrap();
     let auth = format!("Bearer {token}");
     let (status, body) = send(
         &app,

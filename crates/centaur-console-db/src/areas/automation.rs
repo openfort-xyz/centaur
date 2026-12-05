@@ -57,10 +57,26 @@ const SCHEDULE_INVALID: &str = "is not a valid five-field cron schedule";
 const DELIVERY_UNAVAILABLE: &str = "is not available to the author";
 const NAME_TAKEN: &str = "has already been taken";
 const TIMEZONE_INVALID: &str = "must be an IANA timezone name";
+/// The harness wire values accepted by `ctx.agent_turn`
+/// (`centaur_session_core::HarnessType`).
+const HARNESS_TYPES: [&str; 7] = [
+    "codex",
+    "amp",
+    "claudecode",
+    "nanocode",
+    "hermes",
+    "pi",
+    "omp",
+];
+/// The canonical reasoning levels of Slack's `-rsn` flag
+/// (services/slackbotv2/src/overrides.ts).
+const REASONING_LEVELS: [&str; 8] = [
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
 
 const TASK_COLUMNS: &str = "id, name, prompt, author_id, principal_id, delivery_channel, \
-     cron_expression, timezone, enabled, next_run_at, last_enqueued_at, last_run_id, \
-     last_run_at, last_error, created_at, updated_at";
+     cron_expression, timezone, enabled, harness, model, reasoning, next_run_at, \
+     last_enqueued_at, last_run_id, last_run_at, last_error, created_at, updated_at";
 
 /// A `scheduled_tasks` row. Timestamps are naive UTC.
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -74,6 +90,13 @@ pub struct ScheduledTask {
     pub cron_expression: Option<String>,
     pub timezone: Option<String>,
     pub enabled: bool,
+    /// The harness the task's agent turn requests; `None` runs the default.
+    pub harness: Option<String>,
+    /// The model the task's agent turn requests; `None` runs the default.
+    pub model: Option<String>,
+    /// The reasoning level the task's agent turn requests; `None` runs the
+    /// default.
+    pub reasoning: Option<String>,
     pub next_run_at: Option<PrimitiveDateTime>,
     pub last_enqueued_at: Option<PrimitiveDateTime>,
     pub last_run_id: Option<String>,
@@ -230,6 +253,9 @@ pub struct ConsoleTaskPayload {
     pub custom_days: Vec<String>,
     pub custom_time: String,
     pub enabled: bool,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
     #[serde(with = "crate::timestamp::primitive_option")]
     pub next_run_at: Option<PrimitiveDateTime>,
     #[serde(with = "crate::timestamp::primitive_option")]
@@ -282,6 +308,9 @@ impl ConsoleTaskPayload {
             custom_days: task.custom_schedule_days(),
             custom_time: task.custom_schedule_time(),
             enabled: task.enabled,
+            harness: task.harness.clone(),
+            model: task.model.clone(),
+            reasoning: task.reasoning.clone(),
             next_run_at: task.next_run_at,
             last_enqueued_at: task.last_enqueued_at,
             last_run_id: task.last_run_id.clone(),
@@ -320,6 +349,9 @@ pub fn new_task_payload(user_oid: &str, direct_message: Option<&str>) -> NewTask
         custom_days,
         custom_time,
         enabled: true,
+        harness: None,
+        model: None,
+        reasoning: None,
         next_run_at: None,
         last_enqueued_at: None,
         last_run_id: None,
@@ -349,6 +381,9 @@ pub struct NewTaskPayload {
     pub custom_days: Vec<String>,
     pub custom_time: String,
     pub enabled: bool,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
     #[serde(with = "crate::timestamp::primitive_option")]
     pub next_run_at: Option<PrimitiveDateTime>,
     #[serde(with = "crate::timestamp::primitive_option")]
@@ -431,6 +466,9 @@ pub struct SandboxTaskPayload {
     pub timezone: Option<String>,
     pub schedule_label: String,
     pub enabled: bool,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
     #[serde(with = "crate::timestamp::primitive_option")]
     pub next_run_at: Option<PrimitiveDateTime>,
     #[serde(with = "crate::timestamp::primitive_option")]
@@ -456,6 +494,9 @@ impl From<&ScheduledTask> for SandboxTaskPayload {
             timezone: task.timezone.clone(),
             schedule_label: schedule_label(task.cron_expression.as_deref()),
             enabled: task.enabled,
+            harness: task.harness.clone(),
+            model: task.model.clone(),
+            reasoning: task.reasoning.clone(),
             next_run_at: task.next_run_at,
             last_enqueued_at: task.last_enqueued_at,
             last_run_id: task.last_run_id.clone(),
@@ -690,6 +731,9 @@ pub struct TaskDraft {
     pub enabled: Option<bool>,
     pub delivery_channel: Option<Option<String>>,
     pub cron_expression: Option<Option<String>>,
+    pub harness: Option<Option<String>>,
+    pub model: Option<Option<String>>,
+    pub reasoning: Option<Option<String>>,
 }
 
 /// Who owns the task being written.
@@ -1156,6 +1200,22 @@ async fn save_task(
             .map(|cron| cron.trim().to_owned())
             .filter(|cron| !cron.is_empty());
     }
+    // A blank harness, model, or reasoning level clears it, back to the default.
+    if let Some(harness) = draft.harness {
+        candidate.harness = harness
+            .map(|harness| harness.trim().to_ascii_lowercase())
+            .filter(|harness| !harness.is_empty());
+    }
+    if let Some(model) = draft.model {
+        candidate.model = model
+            .map(|model| model.trim().to_owned())
+            .filter(|model| !model.is_empty());
+    }
+    if let Some(reasoning) = draft.reasoning {
+        candidate.reasoning = reasoning
+            .map(|reasoning| reasoning.trim().to_ascii_lowercase())
+            .filter(|reasoning| !reasoning.is_empty());
+    }
     // `before_validation :set_channel_delivery, if: :principal`
     if let TaskOwner::Channel(principal_id) = owner {
         let channel: Option<String> =
@@ -1223,6 +1283,9 @@ async fn save_task(
                 || existing.cron_expression != candidate.cron_expression
                 || existing.timezone != candidate.timezone
                 || existing.enabled != candidate.enabled
+                || existing.harness != candidate.harness
+                || existing.model != candidate.model
+                || existing.reasoning != candidate.reasoning
                 || existing.next_run_at != candidate.next_run_at
         }
         None => true,
@@ -1246,6 +1309,9 @@ async fn save_task(
                         "cron_expression",
                         "timezone",
                         "enabled",
+                        "harness",
+                        "model",
+                        "reasoning",
                         "next_run_at",
                     ],
                 )
@@ -1257,6 +1323,9 @@ async fn save_task(
                 .bind(&candidate.cron_expression)
                 .bind(&candidate.timezone)
                 .bind(candidate.enabled)
+                .bind(&candidate.harness)
+                .bind(&candidate.model)
+                .bind(&candidate.reasoning)
                 .bind(candidate.next_run_at)
                 .bind(existing.id)
                 .fetch_one(&mut *tx)
@@ -1279,6 +1348,9 @@ async fn save_task(
                     "cron_expression",
                     "timezone",
                     "enabled",
+                    "harness",
+                    "model",
+                    "reasoning",
                     "next_run_at",
                 ],
                 TASK_COLUMNS,
@@ -1292,6 +1364,9 @@ async fn save_task(
                 .bind(&candidate.cron_expression)
                 .bind(&candidate.timezone)
                 .bind(candidate.enabled)
+                .bind(&candidate.harness)
+                .bind(&candidate.model)
+                .bind(&candidate.reasoning)
                 .bind(candidate.next_run_at)
                 .fetch_one(&mut *tx)
                 .await?
@@ -1334,6 +1409,16 @@ struct Candidate {
     timezone: Option<String>,
     #[garde(skip)]
     enabled: bool,
+    // One of `HarnessType`'s lowercase wire values.
+    #[garde(custom(task_rules::harness_included))]
+    harness: Option<String>,
+    // The model ID shape Slack's `--model` flag accepts
+    // (services/slackbotv2/src/overrides.ts).
+    #[garde(pattern(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$"))]
+    model: Option<String>,
+    // One of Slack's canonical reasoning levels.
+    #[garde(custom(task_rules::reasoning_included))]
+    reasoning: Option<String>,
     #[garde(skip)]
     next_run_at: Option<PrimitiveDateTime>,
 }
@@ -1348,6 +1433,9 @@ impl From<Option<ScheduledTask>> for Candidate {
                 cron_expression: task.cron_expression,
                 timezone: task.timezone,
                 enabled: task.enabled,
+                harness: task.harness,
+                model: task.model,
+                reasoning: task.reasoning,
                 next_run_at: task.next_run_at,
             },
             None => Self {
@@ -1357,6 +1445,9 @@ impl From<Option<ScheduledTask>> for Candidate {
                 cron_expression: None,
                 timezone: None,
                 enabled: true,
+                harness: None,
+                model: None,
+                reasoning: None,
                 next_run_at: None,
             },
         }
@@ -1365,7 +1456,11 @@ impl From<Option<ScheduledTask>> for Candidate {
 
 /// The field rules garde has no built-in for.
 mod task_rules {
-    use super::{SCHEDULE_INVALID, TIMEZONE_INVALID, cron_valid, delivery_destination_valid};
+    use super::{
+        HARNESS_TYPES, REASONING_LEVELS, SCHEDULE_INVALID, TIMEZONE_INVALID, cron_valid,
+        delivery_destination_valid,
+    };
+    use crate::validation::rules::INCLUSION_MESSAGE;
 
     pub(super) fn delivery_destination(value: &str, _: &()) -> garde::Result {
         if delivery_destination_valid(value) {
@@ -1374,6 +1469,26 @@ mod task_rules {
             Err(garde::Error::new(
                 "must be a Slack channel or user ID, a Google Chat space, or an email address",
             ))
+        }
+    }
+
+    /// The harness is one of [`HARNESS_TYPES`].
+    pub(super) fn harness_included(value: &Option<String>, _: &()) -> garde::Result {
+        match value.as_deref() {
+            Some(harness) if !HARNESS_TYPES.contains(&harness) => {
+                Err(garde::Error::new(INCLUSION_MESSAGE))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The reasoning level is one of [`REASONING_LEVELS`].
+    pub(super) fn reasoning_included(value: &Option<String>, _: &()) -> garde::Result {
+        match value.as_deref() {
+            Some(level) if !REASONING_LEVELS.contains(&level) => {
+                Err(garde::Error::new(INCLUSION_MESSAGE))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -1858,12 +1973,14 @@ fn workflow_scope(status: Option<&str>, queue: Option<&str>) -> String {
 
 /// The largest skill document, in bytes.
 pub const SKILL_MAX_DOCUMENT_BYTES: usize = 64 * 1024;
+/// The longest skill description, in characters.
+pub const SKILL_MAX_DESCRIPTION_CHARS: usize = 1024;
 /// Names a skill may not take.
 pub const SKILL_RESERVED_NAMES: [&str; 1] = ["search"];
 /// The message for a skill write based on stale content.
 pub const SKILL_STALE_MESSAGE: &str =
     "This skill changed since you opened it. Review the latest content before saving.";
-/// The error for an editor selection naming an unavailable user.
+/// The error for an editor or reader selection naming an unavailable user.
 pub const SKILL_EDITORS_UNAVAILABLE: &str = "include an unavailable user";
 
 /// A skill row with its author, as the catalog returns it.
@@ -1875,6 +1992,8 @@ pub struct Skill {
     pub description: String,
     pub content: String,
     pub visibility: String,
+    /// Whether agents see the name and description in their system prompt.
+    pub listed_in_prompt: bool,
     pub lock_version: i32,
     pub created_at: String,
     pub updated_at: String,
@@ -1901,7 +2020,7 @@ impl Skill {
     }
 }
 
-/// A user the console lists as an editor or a candidate.
+/// A user the console lists as an editor, a reader, or a candidate.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SkillUser {
     pub id: i64,
@@ -1921,9 +2040,9 @@ impl SkillUser {
 pub enum SkillsTab {
     /// The directory tab: every shared active skill.
     Directory,
-    /// The caller's own and edited skills.
+    /// The caller's own and edited skills, plus private skills it may read.
     Mine,
-    /// Shared skills plus the caller's own.
+    /// Shared skills plus the ones the caller owns, edits, or may read.
     Catalog,
 }
 
@@ -1932,7 +2051,8 @@ const SKILL_SEARCH_QUERY: &str =
     "replace(plainto_tsquery('english', ?)::text, ' & ', ' | ')::tsquery";
 
 const SKILL_COLUMNS: &str = "skills.id, skills.user_id, skills.name, skills.description, \
-     skills.content, skills.visibility, skills.lock_version, users.name AS author_name, \
+     skills.content, skills.visibility, skills.listed_in_prompt, skills.lock_version, \
+     users.name AS author_name, \
      users.email AS author_email, \
      to_char(skills.created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as created_at, \
      to_char(skills.updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at";
@@ -1946,11 +2066,28 @@ fn editable_scope(bind: &str) -> String {
     )
 }
 
-/// `Skill.catalog_visible_to(user)`: shared active skills plus the caller's.
+/// The skills the caller holds a read grant on, archived or not.
+fn read_grant(bind: &str) -> String {
+    format!("skills.id IN (SELECT skill_id FROM skill_readers WHERE user_id = {bind})")
+}
+
+/// `Skill.catalog_visible_to(user)`: shared active skills plus the ones the
+/// caller owns, edits, or may read.
 fn catalog_scope(bind: &str) -> String {
     format!(
-        "(skills.archived_at IS NULL AND (skills.visibility = 'shared' OR {editable}))",
-        editable = editable_scope(bind)
+        "(skills.archived_at IS NULL AND (skills.visibility = 'shared' OR {editable} OR {read}))",
+        editable = editable_scope(bind),
+        read = read_grant(bind)
+    )
+}
+
+/// The My Skills tab: the caller's editable skills plus the private ones
+/// shared with it for reading.
+fn mine_scope(bind: &str) -> String {
+    format!(
+        "({editable} OR (skills.archived_at IS NULL AND skills.visibility = 'private' AND {read}))",
+        editable = editable_scope(bind),
+        read = read_grant(bind)
     )
 }
 
@@ -1970,7 +2107,7 @@ pub async fn list_skills(
     query: Option<&str>,
 ) -> Result<Vec<Skill>> {
     let scope = match (tab, viewer_id) {
-        (SkillsTab::Mine, Some(viewer_id)) => editable_scope(&format!("{viewer_id}")),
+        (SkillsTab::Mine, Some(viewer_id)) => mine_scope(&format!("{viewer_id}")),
         (SkillsTab::Mine, None) => "false".to_owned(),
         // The directory tab is the shared active scope, not the wider catalog
         // scope the show action uses.
@@ -2000,6 +2137,33 @@ pub async fn list_skills(
         .fetch_all(pool)
         .await?),
     }
+}
+
+/// A skill an agent's system prompt lists.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct PromptSkill {
+    pub name: String,
+    pub description: String,
+}
+
+/// The listed skills a principal's agents may read, by name: the catalog of
+/// the principal's active linked Console user, or only the shared skills when
+/// it has none. This is the catalog the sandbox skill API serves the same
+/// principal, which refuses a principal that does not exist, so that lists
+/// nothing.
+pub async fn prompt_skills(pool: &PgPool, principal_id: i64) -> Result<Vec<PromptSkill>> {
+    // Without an active linked user, `users.id` is NULL and the catalog scope
+    // keeps only the shared skills.
+    Ok(sqlx::query_as(&format!(
+        "SELECT skills.name, skills.description FROM principals \
+         LEFT JOIN users ON users.id = principals.console_user_id AND users.status = 'active' \
+         JOIN skills ON {} AND skills.listed_in_prompt \
+         WHERE principals.id = $1 ORDER BY skills.name ASC",
+        catalog_scope("users.id")
+    ))
+    .bind(principal_id)
+    .fetch_all(pool)
+    .await?)
 }
 
 /// The skill a caller may read: by OID, or by name for the sandbox API.
@@ -2087,14 +2251,42 @@ pub async fn skill_by_id(pool: &PgPool, id: i64) -> Result<Option<Skill>> {
     find_skill(pool, "true", id).await
 }
 
+/// Which skill access list a query reads or writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillAccess {
+    /// `skill_editors`: read and update.
+    Editors,
+    /// `skill_readers`: read only.
+    Readers,
+}
+
+impl SkillAccess {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Editors => "skill_editors",
+            Self::Readers => "skill_readers",
+        }
+    }
+}
+
 /// `skill.editors.active.order(:email)`.
 pub async fn skill_editors(pool: &PgPool, skill_id: i64) -> Result<Vec<SkillUser>> {
-    Ok(sqlx::query_as(
+    skill_users(pool, SkillAccess::Editors, skill_id).await
+}
+
+/// `skill.readers.active.order(:email)`.
+pub async fn skill_readers(pool: &PgPool, skill_id: i64) -> Result<Vec<SkillUser>> {
+    skill_users(pool, SkillAccess::Readers, skill_id).await
+}
+
+async fn skill_users(pool: &PgPool, access: SkillAccess, skill_id: i64) -> Result<Vec<SkillUser>> {
+    let table = access.table();
+    Ok(sqlx::query_as(&format!(
         "SELECT users.id, users.email, users.name, users.status \
-         FROM skill_editors JOIN users ON users.id = skill_editors.user_id \
-         WHERE skill_editors.skill_id = $1 AND users.status = 'active' \
-         ORDER BY users.email ASC",
-    )
+         FROM {table} JOIN users ON users.id = {table}.user_id \
+         WHERE {table}.skill_id = $1 AND users.status = 'active' \
+         ORDER BY users.email ASC"
+    ))
     .bind(skill_id)
     .fetch_all(pool)
     .await?)
@@ -2202,6 +2394,8 @@ pub struct SkillDraft {
     pub description: Option<String>,
     pub content: Option<String>,
     pub visibility: Option<String>,
+    /// `None` keeps the stored value (unlisted, for a new skill).
+    pub listed_in_prompt: Option<bool>,
     pub lock_version: Option<i32>,
     /// Whether the body named `lock_version` (an explicit stale check).
     pub lock_version_supplied: bool,
@@ -2294,8 +2488,9 @@ pub struct SkillAttributes<'a> {
         custom(skill_rules::name_not_reserved)
     )]
     pub name: &'a str,
-    // A present description.
-    #[garde(length(chars, min = 1))]
+    // A present description of at most 1024 characters: agents' prompts list
+    // it.
+    #[garde(length(chars, min = 1, max = SKILL_MAX_DESCRIPTION_CHARS))]
     pub description: &'a str,
     // The visibility, which only the sandbox's create action writes.
     #[garde(custom(skill_rules::visibility_included))]
@@ -2397,22 +2592,24 @@ fn is_unique_violation(error: &sqlx::Error) -> bool {
     )
 }
 
-/// Save a new skill.
+/// Save a new skill with its initial editors and readers.
 pub async fn create_skill(
     pool: &PgPool,
     owner_id: i64,
     draft: SkillDraft,
     editor_oids: &[String],
+    reader_oids: &[String],
 ) -> SkillWriteResult<Skill> {
     let mut tx = begin_write(pool).await?;
-    let (editors, invalid) = resolve_editors(&mut tx, owner_id, editor_oids).await?;
+    let (editors, editors_invalid) = resolve_editors(&mut tx, owner_id, editor_oids).await?;
+    let (readers, readers_invalid) = resolve_editors(&mut tx, owner_id, reader_oids).await?;
     let (name, description, content) = merged(None, &draft);
     validated(
         &mut tx,
         None,
         &draft,
         (&name, &description, &content),
-        invalid,
+        (editors_invalid, readers_invalid),
     )
     .await?;
     let visibility = draft
@@ -2423,9 +2620,9 @@ pub async fn create_skill(
         .to_owned();
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO skills (user_id, name, description, content, visibility, shared_at, \
-             lock_version, created_at, updated_at) \
+             listed_in_prompt, lock_version, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, \
-             CASE WHEN $5 = 'shared' THEN now() ELSE NULL END, 0, now(), now()) \
+             CASE WHEN $5 = 'shared' THEN now() ELSE NULL END, $6, 0, now(), now()) \
          RETURNING id",
     )
     .bind(owner_id)
@@ -2433,28 +2630,27 @@ pub async fn create_skill(
     .bind(&description)
     .bind(&content)
     .bind(&visibility)
+    .bind(draft.listed_in_prompt.unwrap_or(false))
     .fetch_one(&mut *tx)
     .await?;
-    let sql = format!(
-        "{} ON CONFLICT DO NOTHING",
-        write::insert_sql("skill_editors", &["skill_id", "user_id"])
-    );
-    for editor in &editors {
-        sqlx::query(&sql)
-            .bind(id)
-            .bind(editor.id)
-            .execute(&mut *tx)
-            .await?;
+    for (access, users) in [
+        (SkillAccess::Editors, &editors),
+        (SkillAccess::Readers, &readers),
+    ] {
+        let sql = format!(
+            "{} ON CONFLICT DO NOTHING",
+            write::insert_sql(access.table(), &["skill_id", "user_id"])
+        );
+        for user in users {
+            sqlx::query(&sql)
+                .bind(id)
+                .bind(user.id)
+                .execute(&mut *tx)
+                .await?;
+        }
     }
     tx.commit().await?;
     skill_by_id(pool, id).await?.ok_or(SkillWriteError::Missing)
-}
-
-fn errors_with_editors(mut errors: FieldErrors, invalid: bool) -> FieldErrors {
-    if invalid {
-        errors.add("editors", SKILL_EDITORS_UNAVAILABLE);
-    }
-    errors
 }
 
 /// The attributes a skill write stores: the draft's values, or the stored
@@ -2475,15 +2671,15 @@ fn merged(skill: Option<&Skill>, draft: &SkillDraft) -> (String, String, String)
 }
 
 /// The shared skill-write guard: validate the merged attributes and refuse the
-/// write when either the validation or the editor selection failed.
+/// write when the validation or an editor or reader selection failed.
 async fn validated(
     executor: &mut PgConnection,
     skill_id: Option<i64>,
     draft: &SkillDraft,
     (name, description, content): (&str, &str, &str),
-    invalid: bool,
+    (editors_invalid, readers_invalid): (bool, bool),
 ) -> SkillWriteResult<()> {
-    let errors = validate_skill(
+    let mut errors = validate_skill(
         executor,
         skill_id,
         SkillAttributes {
@@ -2494,23 +2690,33 @@ async fn validated(
         },
     )
     .await?;
-    if !errors.is_empty() || invalid {
-        return Err(SkillWriteError::Invalid(errors_with_editors(
-            errors, invalid,
-        )));
+    if editors_invalid {
+        errors.add("editors", SKILL_EDITORS_UNAVAILABLE);
+    }
+    if readers_invalid {
+        errors.add("readers", SKILL_EDITORS_UNAVAILABLE);
+    }
+    if !errors.is_empty() {
+        return Err(SkillWriteError::Invalid(errors));
     }
     Ok(())
 }
 
-/// Updates an existing skill. `editor_oids` of `None` keeps the current editors.
+/// Updates an existing skill. `editor_oids` or `reader_oids` of `None` keeps
+/// the current editors or readers.
 pub async fn update_skill(
     pool: &PgPool,
     skill: &Skill,
     draft: SkillDraft,
     editor_oids: Option<&[String]>,
+    reader_oids: Option<&[String]>,
 ) -> SkillWriteResult<Skill> {
     let mut tx = begin_write(pool).await?;
-    let (editors, invalid) = match editor_oids {
+    let (editors, editors_invalid) = match editor_oids {
+        Some(oids) => resolve_editors(&mut tx, skill.user_id, oids).await?,
+        None => (Vec::new(), false),
+    };
+    let (readers, readers_invalid) = match reader_oids {
         Some(oids) => resolve_editors(&mut tx, skill.user_id, oids).await?,
         None => (Vec::new(), false),
     };
@@ -2520,7 +2726,7 @@ pub async fn update_skill(
         Some(skill.id),
         &draft,
         (&name, &description, &content),
-        invalid,
+        (editors_invalid, readers_invalid),
     )
     .await?;
     let expected = draft.lock_version.unwrap_or(skill.lock_version);
@@ -2532,7 +2738,7 @@ pub async fn update_skill(
     let updated = sqlx::query(
         "UPDATE skills SET name = $2, description = $3, content = $4, visibility = $5, \
              shared_at = CASE WHEN $5 = 'shared' THEN coalesce(shared_at, now()) ELSE NULL END, \
-             lock_version = lock_version + 1, updated_at = now() \
+             listed_in_prompt = $7, lock_version = lock_version + 1, updated_at = now() \
          WHERE id = $1 AND lock_version = $6",
     )
     .bind(skill.id)
@@ -2541,13 +2747,17 @@ pub async fn update_skill(
     .bind(&content)
     .bind(visibility)
     .bind(expected)
+    .bind(draft.listed_in_prompt.unwrap_or(skill.listed_in_prompt))
     .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {
         return Err(SkillWriteError::Stale);
     }
     if editor_oids.is_some() {
-        replace_skill_editors(&mut tx, skill.id, &editors).await?;
+        replace_skill_users(&mut tx, SkillAccess::Editors, skill.id, &editors).await?;
+    }
+    if reader_oids.is_some() {
+        replace_skill_users(&mut tx, SkillAccess::Readers, skill.id, &readers).await?;
     }
     tx.commit().await?;
     skill_by_id(pool, skill.id)
@@ -2555,26 +2765,31 @@ pub async fn update_skill(
         .ok_or(SkillWriteError::Missing)
 }
 
-async fn replace_skill_editors(
+async fn replace_skill_users(
     executor: &mut PgConnection,
+    access: SkillAccess,
     skill_id: i64,
-    editors: &[SkillUser],
+    users: &[SkillUser],
 ) -> Result<()> {
-    let ids: Vec<i64> = editors.iter().map(|editor| editor.id).collect();
-    sqlx::query("DELETE FROM skill_editors WHERE skill_id = $1 AND NOT (user_id = ANY($2))")
-        .bind(skill_id)
-        .bind(&ids)
-        .execute(&mut *executor)
-        .await?;
-    for editor in editors {
-        sqlx::query(
-            "INSERT INTO skill_editors (skill_id, user_id, created_at, updated_at) \
-             VALUES ($1, $2, now(), now()) ON CONFLICT DO NOTHING",
-        )
-        .bind(skill_id)
-        .bind(editor.id)
-        .execute(&mut *executor)
-        .await?;
+    let table = access.table();
+    let ids: Vec<i64> = users.iter().map(|user| user.id).collect();
+    sqlx::query(&format!(
+        "DELETE FROM {table} WHERE skill_id = $1 AND NOT (user_id = ANY($2))"
+    ))
+    .bind(skill_id)
+    .bind(&ids)
+    .execute(&mut *executor)
+    .await?;
+    let sql = format!(
+        "INSERT INTO {table} (skill_id, user_id, created_at, updated_at) \
+         VALUES ($1, $2, now(), now()) ON CONFLICT DO NOTHING"
+    );
+    for user in users {
+        sqlx::query(&sql)
+            .bind(skill_id)
+            .bind(user.id)
+            .execute(&mut *executor)
+            .await?;
     }
     Ok(())
 }
@@ -2620,11 +2835,27 @@ pub async fn archive_skill(pool: &PgPool, skill_id: i64) -> Result<()> {
 
 /// Assign an active user to the skill and touch it.
 pub async fn add_skill_editor(pool: &PgPool, skill_id: i64, user_id: i64) -> Result<()> {
+    add_skill_user(pool, SkillAccess::Editors, skill_id, user_id).await
+}
+
+/// Grant an active user read access to the skill, touching it when the grant
+/// is new.
+pub async fn add_skill_reader(pool: &PgPool, skill_id: i64, user_id: i64) -> Result<()> {
+    add_skill_user(pool, SkillAccess::Readers, skill_id, user_id).await
+}
+
+async fn add_skill_user(
+    pool: &PgPool,
+    access: SkillAccess,
+    skill_id: i64,
+    user_id: i64,
+) -> Result<()> {
     let mut tx = begin_write(pool).await?;
-    let inserted = sqlx::query(
-        "INSERT INTO skill_editors (skill_id, user_id, created_at, updated_at) \
+    let inserted = sqlx::query(&format!(
+        "INSERT INTO {} (skill_id, user_id, created_at, updated_at) \
          VALUES ($1, $2, now(), now()) ON CONFLICT DO NOTHING",
-    )
+        access.table()
+    ))
     .bind(skill_id)
     .bind(user_id)
     .execute(&mut *tx)
@@ -2638,12 +2869,29 @@ pub async fn add_skill_editor(pool: &PgPool, skill_id: i64, user_id: i64) -> Res
 
 /// Remove an editor from the skill, returning whether one was removed.
 pub async fn remove_skill_editor(pool: &PgPool, skill_id: i64, user_id: i64) -> Result<bool> {
+    remove_skill_user(pool, SkillAccess::Editors, skill_id, user_id).await
+}
+
+/// Revoke a user's read grant on the skill, returning whether one was removed.
+pub async fn remove_skill_reader(pool: &PgPool, skill_id: i64, user_id: i64) -> Result<bool> {
+    remove_skill_user(pool, SkillAccess::Readers, skill_id, user_id).await
+}
+
+async fn remove_skill_user(
+    pool: &PgPool,
+    access: SkillAccess,
+    skill_id: i64,
+    user_id: i64,
+) -> Result<bool> {
     let mut tx = begin_write(pool).await?;
-    let deleted = sqlx::query("DELETE FROM skill_editors WHERE skill_id = $1 AND user_id = $2")
-        .bind(skill_id)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
+    let deleted = sqlx::query(&format!(
+        "DELETE FROM {} WHERE skill_id = $1 AND user_id = $2",
+        access.table()
+    ))
+    .bind(skill_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
     if deleted.rows_affected() == 0 {
         return Ok(false);
     }
@@ -2663,7 +2911,7 @@ async fn touch_skill(executor: &mut PgConnection, skill_id: i64) -> Result<()> {
     Ok(())
 }
 
-/// The user behind a sandbox editor reference: an OID or an email.
+/// The user behind a sandbox editor or reader reference: an OID or an email.
 pub async fn resolve_editor_user(
     pool: &PgPool,
     reference: &str,
@@ -3524,6 +3772,9 @@ mod tests {
             cron_expression: Some("0 9 * * *".to_owned()),
             timezone: Some(DEFAULT_TIMEZONE.to_owned()),
             enabled: true,
+            harness: None,
+            model: None,
+            reasoning: None,
             next_run_at: None,
         }
     }
@@ -3534,11 +3785,23 @@ mod tests {
         let mut without_schedule = candidate();
         without_schedule.cron_expression = None;
         assert!(without_schedule.validate_fields().is_ok());
+        for harness in HARNESS_TYPES {
+            let mut with_harness = candidate();
+            with_harness.harness = Some(harness.to_owned());
+            assert!(with_harness.validate_fields().is_ok(), "{harness}");
+        }
+        for level in REASONING_LEVELS {
+            let mut with_overrides = candidate();
+            with_overrides.harness = Some("omp".to_owned());
+            with_overrides.model = Some("openai/gpt-5.2".to_owned());
+            with_overrides.reasoning = Some(level.to_owned());
+            assert!(with_overrides.validate_fields().is_ok(), "{level}");
+        }
     }
 
     #[test]
     fn invalid_task_candidates_are_rejected() {
-        let cases: [fn(&mut Candidate); 9] = [
+        let cases: [fn(&mut Candidate); 13] = [
             |candidate| candidate.name = Some(String::new()),
             |candidate| candidate.name = None,
             |candidate| candidate.prompt = String::new(),
@@ -3548,6 +3811,10 @@ mod tests {
             |candidate| candidate.cron_expression = Some("every day".to_owned()),
             |candidate| candidate.name = Some("n".repeat(101)),
             |candidate| candidate.prompt = "p".repeat(65537),
+            |candidate| candidate.harness = Some("unknown".to_owned()),
+            |candidate| candidate.model = Some("gpt 5".to_owned()),
+            |candidate| candidate.model = Some("-gpt-5".to_owned()),
+            |candidate| candidate.reasoning = Some("extreme".to_owned()),
         ];
         for invalidate in cases {
             let mut candidate = candidate();

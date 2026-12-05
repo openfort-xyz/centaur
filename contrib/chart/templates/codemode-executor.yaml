@@ -79,11 +79,19 @@ spec:
             - name: COMPANY_CONTEXT_API_URL
               value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "company-context")) $companyContext.port | quote }}
 {{- end }}
+{{- if .Values.chartRenderer.enabled }}
+            - name: CHART_RENDERER_URL
+              value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "chart-renderer")) .Values.chartRenderer.port | quote }}
+{{- end }}
             - name: HOME
               value: /tmp
             # Verifies the turn token on every request. The executor holds no
             # credential, signing key, or sync token.
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY" "key" "token-public-key") | indent 12 }}
+{{- range $name, $value := $executor.extraEnv }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+{{- end }}
           ports:
             - name: http
               containerPort: 8790
@@ -123,7 +131,8 @@ spec:
 {{- end }}
       volumes:
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 5Gi
         - name: release-ca
           secret:
             secretName: {{ include "centaur.trustedCaSecretName" . }}
@@ -262,7 +271,8 @@ spec:
                       path: ca-key.pem
 ---
 # The executor runs untrusted cells: reachable only from the brain, and it may
-# reach only the tenancy iron-proxy (DNS is allowed namespace-wide).
+# reach only the tenancy iron-proxy (and leased hand pods on :7070 when hands
+# are enabled; DNS is allowed namespace-wide).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -290,6 +300,16 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+{{- if .Values.hands.enabled }}
+    # Cells with an attached hand invoke tools directly on the hand pod.
+    - to:
+        - podSelector:
+            matchLabels:
+              centaur.ai/workload: hand
+      ports:
+        - protocol: TCP
+          port: 7070
+{{- end }}
 ---
 # The tenancy iron-proxy injects principals' credentials: reachable from the
 # executor only. It fetches tenant configuration from proxy-sync, forwards
@@ -337,6 +357,15 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $companyContext.port }}
+{{- end }}
+{{- if .Values.chartRenderer.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "chart-renderer") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.chartRenderer.port }}
 {{- end }}
 {{- if eq .Values.ironProxy.secretSource "onepassword-connect" }}
     - to:
