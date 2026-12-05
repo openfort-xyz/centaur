@@ -243,8 +243,13 @@ export async function serializeMessage(
   options?: SlackbotV2Options
 ): Promise<SlackbotV2ApiMessage> {
   const attachments: SlackbotV2ApiAttachment[] = []
+  const rawFiles = slackRawFiles(message.raw)
   for (const attachment of message.attachments) {
-    attachments.push(await serializeAttachment(attachment, options))
+    const serialized = await serializeAttachment(attachment, options)
+    if (!serialized.fileId) {
+      serialized.fileId = matchSlackRawFileId(serialized, rawFiles)
+    }
+    attachments.push(serialized)
   }
   if (attachments.length === 0) {
     for (const attachment of slackRawFileAttachments(message.raw, options)) {
@@ -296,17 +301,36 @@ function slackRawFiles(raw: unknown): JsonObject[] {
   return files
 }
 
+function matchSlackRawFileId(
+  attachment: SlackbotV2ApiAttachment,
+  rawFiles: JsonObject[]
+): string | undefined {
+  const url = attachment.fetchMetadata?.url ?? attachment.url
+  if (!url || rawFiles.length === 0) return undefined
+  for (const file of rawFiles) {
+    const dl = stringValue(file.url_private_download)
+    const priv = stringValue(file.url_private)
+    if (dl === url || priv === url) {
+      const id = stringValue(file.id)
+      if (id) return id
+    }
+  }
+  return undefined
+}
+
 function slackRawFileAttachment(
   file: JsonObject,
   raw: unknown,
   options?: SlackbotV2Options
 ): Attachment {
   const url = stringValue(file.url_private_download) ?? stringValue(file.url_private)
+  const fileId = stringValue(file.id)
   const mimeType = stringValue(file.mimetype)
   const fetchMetadata: Record<string, string> = {}
   const teamId = slackTeamId(raw)
   if (url) fetchMetadata.url = url
   if (teamId) fetchMetadata.teamId = teamId
+  if (fileId) fetchMetadata.fileId = fileId
   return {
     fetchData: url && options ? () => fetchSlackRawFile(options, url) : undefined,
     fetchMetadata: Object.keys(fetchMetadata).length > 0 ? fetchMetadata : undefined,
@@ -518,6 +542,7 @@ export async function forwardToSessionApi(
       options,
       input.threadId,
       input.harnessType,
+      input.defaultHarnessType,
       input.personaId,
       sessionRequesterMessage(input)
     ),
@@ -753,6 +778,7 @@ export async function serializeAttachment(
 ): Promise<SlackbotV2ApiAttachment> {
   const serialized: SlackbotV2ApiAttachment = {
     fetchMetadata: attachment.fetchMetadata,
+    fileId: attachment.fetchMetadata?.fileId,
     height: attachment.height,
     mimeType: attachment.mimeType,
     name: attachment.name,
@@ -853,8 +879,10 @@ type CreateSessionOutcome = {
   personaId?: string | null
   /** The unavailable persona ID replaced by the API during new-session creation. */
   unavailableRequestedPersonaId?: string
-  /** Model the persona pins for the session's harness; it overrides model and provider flags. */
+  /** Model the persona or bot pins for the session's harness; it overrides model and provider flags. */
   personaModel?: string
+  /** Thinking level (reasoning effort) pinned by the session's bot. */
+  pinnedThinkingLevel?: string
   /** The API restarted the thread onto the requested harness. */
   harnessSwitched: boolean
 }
@@ -863,19 +891,24 @@ async function createSession(
   options: SlackbotV2Options,
   threadId: string,
   harnessType?: string,
+  defaultHarnessType?: string,
   personaId?: string,
   message?: SlackbotV2ApiMessage
 ): Promise<CreateSessionOutcome> {
-  const requested = harnessType ?? options.defaultHarnessType ?? DEFAULT_HARNESS_TYPE
+  const defaultHarness = defaultHarnessType ?? options.defaultHarnessType ?? DEFAULT_HARNESS_TYPE
+  const requested = harnessType ?? defaultHarness
   if (!isHarnessEnabled(requested, options.enabledHarnesses)) {
     throw new Error(`Harness ${requested} is not enabled for this deployment`)
   }
-  // A sticky --claude/--amp/--codex selection restarts a thread
-  // pinned to another harness; the implicit default never forces a switch.
+  // An explicit harness selection overrides persona defaults and restarts a
+  // thread pinned to another harness; omitting harness_type lets the API keep
+  // an existing session's harness, else use the persona's default, else fall
+  // back to default_harness_type.
   const response = await postCreateSession(
     options,
     threadId,
-    requested,
+    harnessType,
+    defaultHarness,
     personaId,
     message,
     harnessType ? 'restart' : undefined
@@ -901,6 +934,7 @@ async function createSession(
       options,
       threadId,
       existingEnabled ? existing : requested,
+      undefined,
       personaId,
       message,
       existingEnabled ? undefined : 'restart'
@@ -920,7 +954,8 @@ async function createSession(
 async function postCreateSession(
   options: SlackbotV2Options,
   threadId: string,
-  harnessType: string,
+  harnessType: string | undefined,
+  defaultHarnessType: string | undefined,
   personaId?: string,
   message?: SlackbotV2ApiMessage,
   onHarnessConflict?: 'reject' | 'restart'
@@ -935,7 +970,7 @@ async function postCreateSession(
       ? await resolveRequesterIdentity(options, message)
       : undefined
   const body: SlackbotV2CreateSessionRequest = {
-    harness_type: harnessType,
+    ...(harnessType ? { harness_type: harnessType } : { default_harness_type: defaultHarnessType }),
     metadata: {
       source: 'slackbotv2',
       platform: 'slack',
@@ -977,12 +1012,14 @@ async function sessionOutcomeFromResponse(response: Response): Promise<CreateSes
       'unavailable_requested_persona_id'
     )
     const personaModel = rawSlackString(payload, 'persona_model')
+    const pinnedThinkingLevel = rawSlackString(payload, 'pinned_thinking_level')
     return {
       harnessSwitched: payloadIsObject && payload.harness_switched === true,
       ...(harnessType ? { harnessType } : {}),
       ...(personaId !== undefined ? { personaId } : {}),
       ...(unavailableRequestedPersonaId ? { unavailableRequestedPersonaId } : {}),
-      ...(personaModel ? { personaModel } : {})
+      ...(personaModel ? { personaModel } : {}),
+      ...(pinnedThinkingLevel ? { pinnedThinkingLevel } : {})
     }
   } catch {
     return { harnessSwitched: false }
@@ -2070,6 +2107,7 @@ function codexAttachmentInput(
       type: 'attachment',
       attachment_type: attachment.type,
       stagedAttachmentId,
+      fileId: attachment.fileId,
       name: attachment.name,
       mimeType: attachment.mimeType,
       size: attachment.size
@@ -2080,6 +2118,7 @@ function codexAttachmentInput(
       type: 'attachment',
       attachment_type: attachment.type,
       dataBase64: attachment.dataBase64,
+      fileId: attachment.fileId,
       mimeType: attachment.mimeType,
       name: attachment.name,
       size: attachment.size
@@ -2095,6 +2134,7 @@ function attachmentDescription(attachment: SlackbotV2ApiAttachment): string {
   const fields = [
     `name=${attachment.name ?? 'attachment'}`,
     `type=${attachment.type}`,
+    attachment.fileId ? `file_id=${attachment.fileId}` : undefined,
     attachment.mimeType ? `mime=${attachment.mimeType}` : undefined,
     attachment.url ? `url=${attachment.url}` : undefined,
     attachment.dataBase64Omitted ? `content=${attachment.dataBase64Omitted}` : undefined,

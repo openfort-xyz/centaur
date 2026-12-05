@@ -35,7 +35,7 @@ build:
       just _build-all-sequential
     else
       pids=()
-      for recipe in _build-api-rs _build-company-context _build-proxy-sync _build-codemode _build-token-broker _build-brain _build-iron-proxy _build-slackbotv2 _build-linearbot _build-discordbot _build-githubbot _build-teamsbot _build-googlechatbot _build-agent; do
+      for recipe in _build-api-rs _build-company-context _build-proxy-sync _build-codemode _build-hand _build-token-broker _build-brain _build-iron-proxy _build-slackbotv2 _build-linearbot _build-discordbot _build-githubbot _build-teamsbot _build-googlechatbot _build-agent; do
         just "$recipe" &
         pids+=("$!")
       done
@@ -51,6 +51,7 @@ _build-all-sequential:
     just _build-company-context
     just _build-proxy-sync
     just _build-codemode
+    just _build-hand
     just _build-token-broker
     just _build-brain
     just _build-iron-proxy
@@ -70,6 +71,8 @@ build-one service:
       company-context) just _build-company-context ;;
       proxy-sync) just _build-proxy-sync ;;
       codemode) just _build-codemode ;;
+      hand) just _build-hand ;;
+      chart-renderer) just _build-chart-renderer ;;
       token-broker) just _build-token-broker ;;
       brain) just _build-brain ;;
       iron-proxy) just _build-iron-proxy ;;
@@ -85,22 +88,28 @@ build-one service:
     esac
 
 _build-api-rs:
-    {{docker_build}} -t centaur-api-rs:latest -f services/api-rs/Dockerfile .
+    {{docker_build}} --target api-rs -t centaur-api-rs:latest -f Dockerfile.rust .
 
 _build-company-context:
-    {{docker_build}} -t centaur-company-context:latest -f services/company-context/Dockerfile .
+    {{docker_build}} --target company-context -t centaur-company-context:latest -f Dockerfile.rust .
 
 _build-proxy-sync:
-    {{docker_build}} -t centaur-proxy-sync:latest -f services/proxy-sync/Dockerfile .
+    {{docker_build}} --target proxy-sync -t centaur-proxy-sync:latest -f Dockerfile.rust .
 
 _build-codemode:
-    {{docker_build}} -t centaur-codemode:latest -f services/codemode/Dockerfile .
+    {{docker_build}} --target codemode -t centaur-codemode:latest -f Dockerfile.rust .
+
+_build-hand:
+    {{docker_build}} --target hand -t centaur-hand:latest -f Dockerfile.rust .
+
+_build-chart-renderer:
+    {{docker_build}} -t centaur-chart-renderer:latest -f services/chart-renderer/Dockerfile .
 
 _build-token-broker:
-    {{docker_build}} -t centaur-token-broker:latest -f services/token-broker/Dockerfile .
+    {{docker_build}} --target token-broker -t centaur-token-broker:latest -f Dockerfile.rust .
 
 _build-brain:
-    {{docker_build}} -t centaur-brain:latest -f services/brain/Dockerfile .
+    {{docker_build}} --target brain -t centaur-brain:latest -f Dockerfile.rust .
 
 _build-iron-proxy:
     {{docker_build}} -t centaur-iron-proxy:latest -f services/iron-proxy/Dockerfile .
@@ -136,7 +145,7 @@ _build-workflow-python:
 _push-registry:
     #!/usr/bin/env bash
     set -euo pipefail
-    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-token-broker centaur-brain centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-googlechatbot centaur-agent; do
+    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-hand centaur-token-broker centaur-brain centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-googlechatbot centaur-agent; do
       target="{{registry}}/library/${img}:latest"
       echo "pushing ${img}:latest -> ${target}..."
       docker tag "${img}:latest" "${target}"
@@ -149,7 +158,7 @@ _push-registry:
 _import-k3s:
     #!/usr/bin/env bash
     set -euo pipefail
-    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-token-broker centaur-brain centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-googlechatbot centaur-agent; do
+    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-hand centaur-token-broker centaur-brain centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-googlechatbot centaur-agent; do
       echo "importing ${img}:latest into k3s containerd..."
       docker save "${img}:latest" | {{k3s_ctr}} images import -
     done
@@ -192,6 +201,7 @@ deploy:
           --set codemode.image.repository=ghcr.io/paradigmxyz/centaur/centaur-codemode
           --set tokenBroker.image.repository=ghcr.io/paradigmxyz/centaur/centaur-token-broker
           --set brain.image.repository=ghcr.io/paradigmxyz/centaur/centaur-brain
+          --set chartRenderer.image.repository=ghcr.io/paradigmxyz/centaur/centaur-chart-renderer
           --set ironProxy.image.repository=ghcr.io/paradigmxyz/centaur/centaur-iron-proxy
           --set slackbotv2.image.repository=ghcr.io/paradigmxyz/centaur/centaur-slackbotv2
           --set linearbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-linearbot

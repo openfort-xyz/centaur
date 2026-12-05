@@ -6,6 +6,7 @@ mod console;
 mod console_session;
 mod error;
 mod google_chat_proxy;
+mod hands;
 mod mcp;
 mod routes;
 mod scheduled_tasks;
@@ -19,6 +20,7 @@ pub use centaur_session_runtime::{SandboxRuntime, SessionRuntime};
 pub use console::validate_boolean_settings;
 pub use console_session::{ConsoleSessionConfig, ConsoleSessionConfigError};
 pub use error::ApiError;
+pub use hands::HandsRuntime;
 pub use mcp::mcp_enabled;
 pub use routes::{
     AppState, build_router_with_app_state, build_router_with_runtime,
@@ -101,7 +103,7 @@ mod tests {
                     "history_channels": []
                 }
             }),
-            &EncodingKey::from_secret(b"test-secret"),
+            &EncodingKey::from_secret(b"test-secret").unwrap(),
         )
         .unwrap()
     }
@@ -206,6 +208,49 @@ mod tests {
                 r#"http_server_requests_total{method="GET",route="/healthz",status="200"}"#
             )
         );
+    }
+
+    #[tokio::test]
+    async fn hand_lease_routes_are_absent_when_hands_are_disabled() {
+        let app = build_router_with_app_state(AppState::unready(test_auth()));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/hands/leases")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn hand_lease_routes_report_503_before_the_pool_is_ready() {
+        for (method, uri) in [
+            (Method::POST, "/api/hands/leases"),
+            (Method::POST, "/api/hands/leases/hls_test/touch"),
+        ] {
+            let app = build_router_with_app_state(
+                AppState::unready(test_auth()).with_hands_enabled(true),
+            );
+            // A malformed JSON body is never read before readiness and the
+            // token are checked.
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from("{not json"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        }
     }
 
     #[tokio::test]
@@ -585,7 +630,7 @@ mod tests {
                 "iat": 1_700_000_000i64,
                 "exp": 4_102_444_800i64,
             }),
-            &EncodingKey::from_secret(b"wrong-secret"),
+            &EncodingKey::from_secret(b"wrong-secret").unwrap(),
         )
         .unwrap();
         let principal = principal_token("prn_sandbox");
@@ -642,7 +687,7 @@ mod tests {
                     "history_channels": ["C111111111"]
                 }
             }),
-            &EncodingKey::from_secret(b"test-secret"),
+            &EncodingKey::from_secret(b"test-secret").unwrap(),
         )
         .unwrap();
 
@@ -707,6 +752,7 @@ mod tests {
                 SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
                 TestSessionPrincipalRegistrar,
             ),
+            None,
             None,
             None,
         );

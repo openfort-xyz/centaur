@@ -3,7 +3,7 @@ use std::{
     env,
     future::Future,
     str::FromStr,
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
     time::Duration,
 };
 
@@ -16,8 +16,8 @@ use centaur_iron_control::{IronControlClient, IronControlError, PrincipalInput, 
 use centaur_sandbox_core::SandboxSpec;
 use centaur_session_core::{HarnessType, MessageRole, SessionMessageInput, ThreadKey};
 use centaur_session_runtime::{
-    ExecuteSessionInput, HarnessConflictPolicy, SESSION_OUTPUT_LINE_EVENT, SandboxRuntime,
-    SessionRuntime,
+    ExecuteSessionInput, HarnessConflictPolicy, HarnessSelection, SESSION_OUTPUT_LINE_EVENT,
+    SandboxRuntime, SessionRuntime,
 };
 use centaur_session_sqlx::PgSessionStore;
 use chrono::{DateTime, Utc};
@@ -38,6 +38,14 @@ use tracing::{info, warn};
 
 pub mod slack_button_feedback;
 pub mod slack_buttons;
+
+/// Resolves a named Slack bot identifier (`bot_...` OID or slug) to its
+/// decrypted Slack bot token so workflows can send or update Slack messages
+/// as a specific bot.
+#[async_trait::async_trait]
+pub trait SlackBotTokenResolver: Send + Sync {
+    async fn resolve_bot_token(&self, bot_id: &str) -> Result<String, WorkflowRuntimeError>;
+}
 
 pub const WORKFLOW_QUEUE: &str = "centaur_workflows";
 pub const WORKFLOW_SCHEDULE_QUEUE: &str = "centaur_workflow_schedules";
@@ -638,6 +646,7 @@ impl WorkflowRuntime {
         workflow_host_sandbox: WorkflowHostSandboxRuntime,
         workflow_discovery: WorkflowDiscoveryClient,
         workflow_principal_registrar: WorkflowPrincipalRegistrar,
+        slack_bot_token_resolver: Option<Arc<dyn SlackBotTokenResolver>>,
     ) -> Result<Self, WorkflowRuntimeError> {
         let client = Client::from_pool_with_options(
             store.pool().clone(),
@@ -683,10 +692,12 @@ impl WorkflowRuntime {
         let task_session_runtime = session_runtime.clone();
         let task_workflow_host_sandbox = workflow_host_sandbox.clone();
         let task_workflow_client = workflow_client.clone();
+        let task_slack_bot_token_resolver = slack_bot_token_resolver.clone();
         client.register_task(WORKFLOW_TASK, move |input: WorkflowTaskInput, ctx| {
             let session_runtime = task_session_runtime.clone();
             let workflow_host_sandbox = task_workflow_host_sandbox.clone();
             let workflow_client = task_workflow_client.clone();
+            let slack_bot_token_resolver = task_slack_bot_token_resolver.clone();
             async move {
                 run_centaur_workflow(
                     input,
@@ -694,6 +705,7 @@ impl WorkflowRuntime {
                     session_runtime,
                     workflow_host_sandbox,
                     workflow_client,
+                    slack_bot_token_resolver,
                 )
                 .await
             }
@@ -2451,14 +2463,31 @@ async fn run_centaur_workflow(
     session_runtime: SessionRuntime,
     workflow_host_sandbox: WorkflowHostSandboxRuntime,
     workflow_client: Client,
+    slack_bot_token_resolver: Option<Arc<dyn SlackBotTokenResolver>>,
 ) -> absurd::Result<WorkflowResult> {
     let mut cleanup_guard =
         WorkflowSandboxCleanupGuard::new(session_runtime.clone(), ctx.run_id().to_owned());
     let feedback = input.slack_button_feedback.take();
+    let feedback_bot_id = feedback
+        .as_ref()
+        .and_then(|feedback| feedback.bot_id().map(ToOwned::to_owned));
+    let feedback_resolver = slack_bot_token_resolver.clone();
     let result = slack_button_feedback::run(
         feedback,
         &ctx.clone(),
-        |message| send_slack_request("chat.update", message),
+        move |message| {
+            let bot_id = feedback_bot_id.clone();
+            let resolver = feedback_resolver.clone();
+            async move {
+                send_slack_request(
+                    "chat.update",
+                    message,
+                    bot_id.as_deref(),
+                    resolver.as_deref(),
+                )
+                .await
+            }
+        },
         |feedback| {
             input.slack_button_feedback = feedback;
             run_centaur_workflow_inner(
@@ -2467,6 +2496,7 @@ async fn run_centaur_workflow(
                 session_runtime,
                 workflow_host_sandbox,
                 workflow_client,
+                slack_bot_token_resolver,
             )
         },
     )
@@ -2494,6 +2524,7 @@ async fn run_centaur_workflow_inner(
     session_runtime: SessionRuntime,
     workflow_host_sandbox: WorkflowHostSandboxRuntime,
     workflow_client: Client,
+    slack_bot_token_resolver: Option<Arc<dyn SlackBotTokenResolver>>,
 ) -> absurd::Result<WorkflowResult> {
     let _heartbeat_guard = start_workflow_task_heartbeat(ctx.clone())
         .await
@@ -2587,6 +2618,7 @@ async fn run_centaur_workflow_inner(
                 session_runtime,
                 workflow_host_sandbox,
                 workflow_client,
+                slack_bot_token_resolver,
             )
             .await
             .map_err(absurd_error)?;
@@ -2665,6 +2697,7 @@ async fn run_python_workflow_host(
     session_runtime: SessionRuntime,
     workflow_host_sandbox: WorkflowHostSandboxRuntime,
     workflow_client: Client,
+    slack_bot_token_resolver: Option<Arc<dyn SlackBotTokenResolver>>,
 ) -> Result<Value, WorkflowRuntimeError> {
     run_python_workflow_host_in_sandbox(
         input,
@@ -2672,6 +2705,7 @@ async fn run_python_workflow_host(
         session_runtime,
         workflow_host_sandbox,
         workflow_client,
+        slack_bot_token_resolver,
     )
     .await
 }
@@ -2697,6 +2731,7 @@ async fn run_python_workflow_host_in_sandbox(
     session_runtime: SessionRuntime,
     sandbox: WorkflowHostSandboxRuntime,
     workflow_client: Client,
+    slack_bot_token_resolver: Option<Arc<dyn SlackBotTokenResolver>>,
 ) -> Result<Value, WorkflowRuntimeError> {
     let mut spec = sandbox.spec_for_workflow(&input.workflow_name)?;
     spec.env
@@ -2723,6 +2758,7 @@ async fn run_python_workflow_host_in_sandbox(
         ctx,
         session_runtime,
         workflow_client,
+        slack_bot_token_resolver,
         &mut stdin,
         io.stdout,
         stderr_task,
@@ -2735,11 +2771,13 @@ async fn run_python_workflow_host_in_sandbox(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_python_workflow_host_protocol<W, R>(
     input: WorkflowTaskInput,
     ctx: TaskContext,
     session_runtime: SessionRuntime,
     workflow_client: Client,
+    slack_bot_token_resolver: Option<Arc<dyn SlackBotTokenResolver>>,
     stdin: &mut W,
     stdout: R,
     stderr_task: JoinHandle<String>,
@@ -2801,6 +2839,7 @@ where
                     &session_runtime,
                     &input,
                     &workflow_client,
+                    slack_bot_token_resolver.as_deref(),
                 )
                 .await?;
                 write_host_message(stdin, &response).await?;
@@ -2975,6 +3014,7 @@ async fn handle_python_context_request(
     session_runtime: &SessionRuntime,
     input: &WorkflowTaskInput,
     workflow_client: &Client,
+    slack_bot_token_resolver: Option<&dyn SlackBotTokenResolver>,
 ) -> Result<Value, WorkflowRuntimeError> {
     let request_id = message
         .get("request_id")
@@ -3107,16 +3147,18 @@ async fn handle_python_context_request(
             Err(error) => Err(error.to_string()),
         },
         Some("ctx.update_slack") => {
-            slack_button_feedback::update(
+            update_python_slack_message(
+                message,
                 input.slack_button_feedback.as_ref(),
                 ctx,
-                &message["message"],
-                send_slack_request("chat.update", message["message"].clone()),
+                slack_bot_token_resolver,
             )
             .await
         }
         Some("ctx.post_to_slack") => {
-            match post_python_slack_message(message, ctx, &request_id).await {
+            match post_python_slack_message(message, ctx, &request_id, slack_bot_token_resolver)
+                .await
+            {
                 Ok(value) => Ok(value),
                 Err(error) => Err(error.to_string()),
             }
@@ -3310,7 +3352,10 @@ async fn run_python_agent_turn(
             )
         })
     });
-    let harness_type = parse_agent_harness(&args)?.unwrap_or_else(|| input.harness_type.clone());
+    let harness = match parse_agent_harness(&args)? {
+        Some(harness) => HarnessSelection::Explicit(harness),
+        None => HarnessSelection::Default(input.harness_type.clone()),
+    };
     let persona_id = args
         .get("persona_id")
         .or_else(|| args.get("persona"))
@@ -3379,7 +3424,7 @@ async fn run_python_agent_turn(
         session_runtime,
         AgentTurnRequest {
             thread_key,
-            harness_type,
+            harness,
             persona_id,
             principal_foreign_id,
             parts,
@@ -3763,6 +3808,13 @@ fn run_time_now_tool() -> ToolResult {
     }
 }
 
+/// Shared by `ctx.call_tool` and Slack calls, so they reuse pooled connections
+/// instead of opening one per request.
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(reqwest::Client::new)
+}
+
 async fn call_python_workflow_tool(message: &Value) -> Result<Value, WorkflowRuntimeError> {
     let tool = message
         .get("tool")
@@ -3793,7 +3845,7 @@ async fn call_python_workflow_tool(message: &Value) -> Result<Value, WorkflowRun
     let base_url = base_url.trim_end_matches('/');
     let url = format!("{base_url}/tools/{tool}/{method}");
     let args = message.get("args").cloned().unwrap_or_else(|| json!({}));
-    let request = reqwest::Client::new().post(&url).json(&args);
+    let request = http_client().post(&url).json(&args);
     let response = request.send().await?;
     let status = response.status();
     let body: Value = response.json().await.unwrap_or_else(|_| json!({}));
@@ -3826,15 +3878,81 @@ async fn post_tool_result_to_slack(
             "unfurl_links": false,
             "unfurl_media": false,
         }),
+        None,
+        None,
     )
     .await?;
     Ok(slack_post_result_from_response(channel, response))
+}
+
+fn parse_optional_bot_id(
+    value: Option<&Value>,
+    context: &str,
+) -> Result<Option<String>, WorkflowRuntimeError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(WorkflowRuntimeError::BadRequest(format!(
+                    "{context} bot_id must be a non-empty string"
+                )));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        Some(_) => Err(WorkflowRuntimeError::BadRequest(format!(
+            "{context} bot_id must be a string"
+        ))),
+    }
+}
+
+fn extract_update_slack_payload_and_bot_id(
+    message: &Value,
+) -> Result<(Value, Option<String>), WorkflowRuntimeError> {
+    let mut payload = message["message"].clone();
+    let payload_bot_id = payload
+        .as_object_mut()
+        .and_then(|object| object.remove("bot_id"));
+    let bot_id_value = match message.get("bot_id") {
+        Some(value) if !value.is_null() => Some(value),
+        _ => payload_bot_id.as_ref(),
+    };
+    let bot_id = parse_optional_bot_id(bot_id_value, "ctx.update_slack")?;
+    Ok((payload, bot_id))
+}
+
+async fn update_python_slack_message(
+    message: &Value,
+    feedback: Option<&slack_button_feedback::ButtonFeedback>,
+    ctx: &TaskContext,
+    slack_bot_token_resolver: Option<&dyn SlackBotTokenResolver>,
+) -> Result<Value, String> {
+    let (payload, explicit_bot_id) =
+        extract_update_slack_payload_and_bot_id(message).map_err(|error| error.to_string())?;
+    let effective_bot_id = explicit_bot_id.as_deref().or_else(|| {
+        feedback
+            .filter(|fb| fb.matches_message(&payload))
+            .and_then(|fb| fb.bot_id())
+    });
+    slack_button_feedback::update(
+        feedback,
+        ctx,
+        &payload,
+        send_slack_request(
+            "chat.update",
+            payload.clone(),
+            effective_bot_id,
+            slack_bot_token_resolver,
+        ),
+    )
+    .await
 }
 
 async fn post_python_slack_message(
     message: &Value,
     ctx: &TaskContext,
     request_id: &str,
+    slack_bot_token_resolver: Option<&dyn SlackBotTokenResolver>,
 ) -> Result<Value, WorkflowRuntimeError> {
     let channel = message
         .get("channel")
@@ -3846,6 +3964,11 @@ async fn post_python_slack_message(
         WorkflowRuntimeError::BadRequest("ctx.post_to_slack requires text".to_owned())
     })?;
     let args = message.get("args").cloned().unwrap_or_else(|| json!({}));
+    let bot_id_value = match args.get("bot_id") {
+        Some(value) if !value.is_null() => Some(value),
+        _ => message.get("bot_id"),
+    };
+    let bot_id = parse_optional_bot_id(bot_id_value, "ctx.post_to_slack")?;
     let client_msg_id = args
         .get("client_msg_id")
         .and_then(Value::as_str)
@@ -3854,8 +3977,14 @@ async fn post_python_slack_message(
 
     let mut payload = python_slack_message_payload(channel, text, &client_msg_id, &args);
     let secret = env::var("CENTAUR_JWT_SIGNING_SECRET").unwrap_or_default();
-    slack_buttons::sign_message(&mut payload, secret.trim().as_bytes())?;
-    let response = send_slack_request("chat.postMessage", payload).await?;
+    slack_buttons::sign_message_for_bot(&mut payload, secret.trim().as_bytes(), bot_id.as_deref())?;
+    let response = send_slack_request(
+        "chat.postMessage",
+        payload,
+        bot_id.as_deref(),
+        slack_bot_token_resolver,
+    )
+    .await?;
     serde_json::to_value(slack_post_result_from_response(channel, response))
         .map_err(WorkflowRuntimeError::from)
 }
@@ -3903,19 +4032,34 @@ fn python_slack_message_payload(
     payload
 }
 
-async fn send_slack_request(
-    method: &'static str,
-    payload: Value,
-) -> Result<Value, WorkflowRuntimeError> {
-    let token = env::var("SLACK_BOT_TOKEN")
+async fn resolve_slack_token(
+    bot_id: Option<&str>,
+    slack_bot_token_resolver: Option<&dyn SlackBotTokenResolver>,
+) -> Result<String, WorkflowRuntimeError> {
+    if let Some(bot_id) = bot_id {
+        let resolver = slack_bot_token_resolver.ok_or_else(|| {
+            WorkflowRuntimeError::BadRequest("Slack bot_id lookup is not configured".into())
+        })?;
+        return resolver.resolve_bot_token(bot_id).await;
+    }
+    env::var("SLACK_BOT_TOKEN")
         .or_else(|_| env::var("SLACK_BOT_TOKEN_OVERRIDE"))
         .map_err(|_| {
             WorkflowRuntimeError::BadRequest(
                 "SLACK_BOT_TOKEN or SLACK_BOT_TOKEN_OVERRIDE must be set".into(),
             )
-        })?;
+        })
+}
+
+async fn send_slack_request(
+    method: &'static str,
+    payload: Value,
+    bot_id: Option<&str>,
+    slack_bot_token_resolver: Option<&dyn SlackBotTokenResolver>,
+) -> Result<Value, WorkflowRuntimeError> {
+    let token = resolve_slack_token(bot_id, slack_bot_token_resolver).await?;
     let base = env::var("SLACK_API_URL").unwrap_or_else(|_| "https://slack.com/api/".into());
-    let response: Value = reqwest::Client::new()
+    let response: Value = http_client()
         .post(format!("{}/{method}", base.trim_end_matches('/')))
         .timeout(Duration::from_secs(15))
         .bearer_auth(token)
@@ -4464,7 +4608,7 @@ fn slack_post_result_from_response(channel: &str, response: Value) -> SlackPostR
 
 struct AgentTurnRequest {
     thread_key: String,
-    harness_type: HarnessType,
+    harness: HarnessSelection,
     persona_id: Option<String>,
     principal_foreign_id: Option<String>,
     parts: Vec<Value>,
@@ -4520,7 +4664,7 @@ async fn run_agent_session_turn(
 ) -> Result<AgentTurnResult, WorkflowRuntimeError> {
     let AgentTurnRequest {
         thread_key,
-        harness_type,
+        harness,
         persona_id,
         principal_foreign_id,
         parts,
@@ -4544,7 +4688,7 @@ async fn run_agent_session_turn(
     let session = session_runtime
         .create_or_get_session_with_principal(
             &thread_key,
-            &harness_type,
+            harness,
             persona_id.as_deref(),
             Some(session_metadata),
             HarnessConflictPolicy::Reject,
@@ -6314,5 +6458,100 @@ mod tests {
 
         set_execution_persona_metadata(&mut metadata, None);
         assert!(metadata.get("persona").is_none());
+    }
+
+    #[test]
+    fn parse_optional_bot_id_validates_values() {
+        assert_eq!(
+            parse_optional_bot_id(None, "ctx.post_to_slack").unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_optional_bot_id(Some(&Value::Null), "ctx.post_to_slack").unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_optional_bot_id(Some(&json!("  deploy-bot  ")), "ctx.post_to_slack").unwrap(),
+            Some("deploy-bot".to_owned())
+        );
+        assert!(matches!(
+            parse_optional_bot_id(Some(&json!("   ")), "ctx.post_to_slack"),
+            Err(WorkflowRuntimeError::BadRequest(_))
+        ));
+        assert!(matches!(
+            parse_optional_bot_id(Some(&json!(42)), "ctx.post_to_slack"),
+            Err(WorkflowRuntimeError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn python_slack_message_payload_excludes_bot_id() {
+        let payload = python_slack_message_payload(
+            "C123",
+            "hello",
+            "msg-1",
+            &json!({"bot_id": "deploy-bot", "thread_ts": "1.2"}),
+        );
+        assert_eq!(payload["channel"], json!("C123"));
+        assert_eq!(payload["thread_ts"], json!("1.2"));
+        assert!(payload.get("bot_id").is_none());
+    }
+
+    #[test]
+    fn extract_update_slack_payload_strips_bot_id_from_message() {
+        let top_level = json!({
+            "type": "ctx.update_slack",
+            "bot_id": "deploy-bot",
+            "message": {"channel": "C123", "ts": "1.2", "text": "updated"}
+        });
+        let (payload, bot_id) = extract_update_slack_payload_and_bot_id(&top_level).unwrap();
+        assert_eq!(bot_id.as_deref(), Some("deploy-bot"));
+        assert!(payload.get("bot_id").is_none());
+        assert_eq!(payload["text"], json!("updated"));
+
+        let nested = json!({
+            "type": "ctx.update_slack",
+            "message": {"channel": "C123", "ts": "1.2", "text": "updated", "bot_id": "bot_abc"}
+        });
+        let (payload, bot_id) = extract_update_slack_payload_and_bot_id(&nested).unwrap();
+        assert_eq!(bot_id.as_deref(), Some("bot_abc"));
+        assert!(payload.get("bot_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_slack_token_uses_bot_resolver_when_bot_id_is_set() {
+        struct FakeResolver;
+
+        #[async_trait::async_trait]
+        impl SlackBotTokenResolver for FakeResolver {
+            async fn resolve_bot_token(
+                &self,
+                bot_id: &str,
+            ) -> Result<String, WorkflowRuntimeError> {
+                if bot_id == "deploy-bot" {
+                    Ok("xoxb-deploy-bot".to_owned())
+                } else {
+                    Err(WorkflowRuntimeError::NotFound(format!(
+                        "bot {bot_id:?} not found"
+                    )))
+                }
+            }
+        }
+
+        let resolver = FakeResolver;
+        assert_eq!(
+            resolve_slack_token(Some("deploy-bot"), Some(&resolver))
+                .await
+                .unwrap(),
+            "xoxb-deploy-bot"
+        );
+        assert!(matches!(
+            resolve_slack_token(Some("missing"), Some(&resolver)).await,
+            Err(WorkflowRuntimeError::NotFound(_))
+        ));
+        assert!(matches!(
+            resolve_slack_token(Some("deploy-bot"), None).await,
+            Err(WorkflowRuntimeError::BadRequest(_))
+        ));
     }
 }

@@ -27,7 +27,7 @@ token can be accepted as the other. `/healthz` is unauthenticated for probes.
 | Route | Purpose |
 |-------|---------|
 | `GET /healthz` | Readiness and liveness. |
-| `POST /v1/threads/{thread_key}/turns` | Submit a turn: `{"request_id", "input_line", "steer", "tool_token", "system_prompt"}`. Idempotent by `request_id`; a different input under the same id is a 409. `steer: true` folds the turn into the running one when there is one. `tool_token` is optional; see [Code Mode](#code-mode). `system_prompt` is optional; see [System prompt](#system-prompt). |
+| `POST /v1/threads/{thread_key}/turns` | Submit a turn: `{"request_id", "input_line", "steer", "tool_token", "hands_token", "system_prompt"}`. Idempotent by `request_id`; a different input under the same id is a 409. `steer: true` folds the turn into the running one when there is one. The tokens and `system_prompt` are optional; see [Code Mode](#code-mode), [Hands](#hands), and [System prompt](#system-prompt). |
 | `GET /v1/threads/{thread_key}` | The thread's unfinished turns: `{"running", "queued"}`. |
 | `POST /v1/threads/{thread_key}/interrupt` | Cancel the running turn. |
 | `GET /v1/threads/{thread_key}/events?after_event_id=N[&execution_id=R]` | The thread's session event stream, in the same SSE format as api-rs `/api/session/{key}/events`. |
@@ -63,11 +63,15 @@ instructions are, separated by horizontal rules:
 
 1. the base prompt, `crates/centaur-brain/src/prompts/base.md`;
 2. the Code Mode tool instructions;
-3. the deployment's custom system prompt, when it is not empty.
+3. the hand tool instructions, when hands are on;
+4. the deployment's custom system prompt, when it is not empty.
 
 The custom prompt is edited on the Console's System Settings page. api-rs reads
 it for every `nanocode` turn and sends it as `system_prompt`, absent when none
-is set or it cannot be read (the turn then runs without it).
+is set or it cannot be read (the turn then runs without it). When the turn may
+call `centaur_skills`, api-rs puts a `[Console skills]` section first: the name
+and description of each Console skill marked `listed_in_prompt` that the turn's
+principal may read.
 
 A thread's first turn pins the prompt it brings, empty for none, in
 `nanocode.thread_sessions.system_prompt`, and the thread keeps that prompt for
@@ -123,6 +127,30 @@ the cell's outcome as unknown instead of running it again. Tool calls appear on
 the event stream as Codex `mcpToolCall` items (server `centaur`) with their
 arguments and result text or error.
 
+## Hands
+
+With `CENTAUR_HANDS_URL` (api-rs's base URL) set, every thread also gets the
+direct tool `centaur_hand_checkout`. It leases the thread's hand, a
+Linux machine from api-rs's warm pool bound once to the thread's principal
+(see `services/hand`), and Code Mode cells then call its tools as
+`tools.hand.<name>(...)`.
+
+api-rs sends a `hands_token` next to `tool_token` with each turn: a token for
+the `centaur-hands` audience that names the thread and its principal, so the
+Code Mode token cannot lease a hand. The brain verifies it like the Code Mode
+token, drops one that fails or names another thread, and keeps it in the
+turn's metadata. Steers get none; they use the running turn's.
+
+- Checkout calls `POST /api/hands/leases`, which returns the thread's live hand
+  or a fresh one, and keeps the lease in memory. After a restart the model
+  checks out again and gets the same hand.
+- `centaur_execute` sends `hand: {url, token}` to the executor only when the
+  thread has a lease and the running turn has a live hands token for its
+  principal. That use extends the lease (`POST /api/hands/leases/{id}/touch`)
+  at most once a minute; a `404` forgets it.
+- Checkout is an external effect, like a cell. Checking out again is always
+  safe.
+
 ## Migrations
 
 The brain owns its schema, separately from api-rs. `centaur-brain migrate`
@@ -146,17 +174,26 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
   container enables the login with that password on every start, so rotating
   it means changing the Secret and restarting the pod.
 - `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY` — required SPKI PEM Ed25519 key that
-  verifies turn tokens.
+  verifies turn tokens, including the `centaur-hands` token.
 - `CENTAUR_CODEMODE_EXECUTOR_URL` — required base URL of the Code Mode
   executor.
+- `CENTAUR_HANDS_URL` — api-rs base URL. When set, every thread gets
+  `centaur_hand_checkout` and attaches cached hand leases to `centaur_execute`
+  cells.
 - `BRAIN_DEFAULT_MODEL` — default model for turns that name none; defaults to
-  `luna`.
+  `luna`. Accepts OpenAI/Codex models, Claude models, or Gemini models via
+  nanocode's Antigravity harness (`neon`, `gemini-4-neon`, `gemini-*`,
+  `antigravity/<model>`, or `google/<model>`).
 - `BRAIN_DEFAULT_THINKING` — default reasoning effort; defaults to `low`.
-- `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` — model provider credentials. The chart
-  sets the placeholders `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` (the same
+- `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` — OpenAI and Anthropic credentials. The
+  chart sets the placeholders `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` (the same
   literal strings) unless `brain.extraEnv` overrides them: behind a proxy those
   placeholders are what iron-proxy substitutes on the wire, and a direct key can
   be supplied through `extraEnv` instead.
+- `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_GENAI_USE_VERTEXAI` /
+  `AGY_LLM_GATEWAY_URL` — Google / Antigravity credentials for Gemini models
+  (such as `neon` / `gemini-4-neon`), supplied through `brain.extraEnv`.
+  `GEMINI_BASE_URL` optionally overrides the Gemini API base URL.
 - `OPENAI_BASE_URL` — optional API base override, from `brain.openaiBaseUrl`.
   Empty uses the provider default, `https://api.openai.com/v1`, and nanocode
   calls its Responses API over HTTPS with SSE (`{base}/responses`,

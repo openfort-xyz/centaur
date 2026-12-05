@@ -4,7 +4,7 @@ use std::{convert::Infallible, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{StatusCode, header::AUTHORIZATION},
     middleware::{self, Next},
     response::{
@@ -13,7 +13,7 @@ use axum::{
     },
     routing::{get, post},
 };
-use centaur_codemode_protocol::token::{TurnTokenVerifier, bearer};
+use centaur_codemode_protocol::token::{TurnClaims, TurnTokenVerifier, bearer};
 use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 
 use crate::{
-    codemode::TurnToken,
+    codemode::{HandsToken, TurnToken},
     projector::{Entry, Projector, StreamEvent},
     sessions::SessionIds,
     worker::{Command, Page, SubmitError, ThreadRef},
@@ -29,6 +29,8 @@ use crate::{
 
 /// Re-read the log at least this often, in case a wake-up was missed.
 const TAIL_POLL: Duration = Duration::from_secs(5);
+/// Maximum turn submission body size (allows inline base64 image attachments).
+const MAX_TURN_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -36,6 +38,8 @@ pub struct AppState {
     pub sessions: SessionIds,
     /// Verifies submitted Code Mode turn tokens.
     pub verifier: TurnTokenVerifier,
+    /// Verifies submitted hands tokens.
+    pub hands_verifier: TurnTokenVerifier,
 }
 
 impl AppState {
@@ -71,7 +75,10 @@ impl AppState {
 pub fn router(state: AppState) -> Router {
     let threads = Router::new()
         .route("/v1/threads/{thread_key}", get(status))
-        .route("/v1/threads/{thread_key}/turns", post(submit))
+        .route(
+            "/v1/threads/{thread_key}/turns",
+            post(submit).layer(DefaultBodyLimit::max(MAX_TURN_BODY_BYTES)),
+        )
         .route("/v1/threads/{thread_key}/interrupt", post(interrupt))
         .route("/v1/threads/{thread_key}/events", get(events))
         // Before any body is read or stream task spawned: every thread route
@@ -120,6 +127,11 @@ struct SubmitRequest {
     /// retry of a request, which must not look like a different turn.
     #[serde(default)]
     tool_token: Option<String>,
+    /// The turn's hands token, a separate token for the lease API. The brain
+    /// verifies it with the hands audience before storing it, so only a token
+    /// minted for this thread and principal can authorize a hand.
+    #[serde(default)]
+    hands_token: Option<String>,
     /// The deployment's custom system prompt, from the Console; absent or
     /// blank when it has none. The thread's first turn pins it for life.
     #[serde(default)]
@@ -146,6 +158,7 @@ async fn submit(
         Err(failure) => return error(StatusCode::BAD_REQUEST, &failure),
     }
     let tool_token = verified_token(&state, &thread_key, request.tool_token.as_deref());
+    let hands_token = verified_hands_token(&state, &thread_key, request.hands_token.as_deref());
     // The thread's first turn pins its custom system prompt for life.
     let system_prompt = crate::prompt::custom(request.system_prompt.as_deref());
     let thread = match state
@@ -161,6 +174,7 @@ async fn submit(
         input_line: request.input_line,
         steer: request.steer,
         tool_token,
+        hands_token,
         reply,
     })
     .await;
@@ -181,30 +195,54 @@ async fn submit(
     }
 }
 
-/// The submitted token and its expiry, once verified for this thread.
+/// A submitted token's claims, once verified for this thread.
 ///
-/// A token that does not verify is dropped, not fatal: the turn still runs,
-/// only without Code Mode tools, so a key mismatch or rotation never takes
-/// every `nanocode` turn down. Nothing is stored for it.
-fn verified_token(state: &AppState, thread_key: &str, token: Option<&str>) -> Option<TurnToken> {
+/// A token that does not verify, or was minted for another thread, is
+/// dropped, not fatal: the turn still runs, only without what the token would
+/// have granted, so a key mismatch or rotation never takes every `nanocode`
+/// turn down. Nothing is stored for it.
+fn verified(
+    verifier: &TurnTokenVerifier,
+    kind: &str,
+    thread_key: &str,
+    token: Option<&str>,
+) -> Option<(String, TurnClaims)> {
     let token = token.map(str::trim).filter(|token| !token.is_empty())?;
-    let claims = match state.verifier.verify(token) {
+    let claims = match verifier.verify(token) {
         Ok(claims) => claims,
         Err(failure) => {
-            warn!(thread_key, %failure, "ignoring a Code Mode token that does not verify");
+            warn!(thread_key, %failure, "ignoring a {kind} token that does not verify");
             return None;
         }
     };
     if claims.thread_key != thread_key {
         warn!(
             thread_key,
-            "ignoring a Code Mode token minted for another thread"
+            "ignoring a {kind} token minted for another thread"
         );
         return None;
     }
+    Some((token.to_owned(), claims))
+}
+
+fn verified_token(state: &AppState, thread_key: &str, token: Option<&str>) -> Option<TurnToken> {
+    let (token, claims) = verified(&state.verifier, "Code Mode", thread_key, token)?;
     Some(TurnToken {
-        token: token.to_owned(),
+        token,
         expires_at: claims.exp,
+    })
+}
+
+fn verified_hands_token(
+    state: &AppState,
+    thread_key: &str,
+    token: Option<&str>,
+) -> Option<HandsToken> {
+    let (token, claims) = verified(&state.hands_verifier, "hands", thread_key, token)?;
+    Some(HandsToken {
+        token,
+        expires_at: claims.exp,
+        principal: claims.principal().to_owned(),
     })
 }
 
@@ -405,7 +443,9 @@ fn unavailable() -> Response {
 mod tests {
     use super::*;
     use crate::{codemode::tests::keys, worker};
-    use centaur_codemode_protocol::token::{ToolPolicy, TurnGrant, TurnTokenSigner};
+    use centaur_codemode_protocol::token::{
+        HANDS_AUDIENCE, ToolPolicy, TurnGrant, TurnTokenSigner,
+    };
 
     struct Brain {
         url: String,
@@ -415,8 +455,12 @@ mod tests {
     }
 
     /// A brain on an in-memory log, with Code Mode on the executor at
-    /// `code_mode_url`.
-    async fn brain_with(model_url: &str, code_mode_url: &str) -> Brain {
+    /// `code_mode_url` and hands when given theirs.
+    async fn brain_with(
+        model_url: &str,
+        code_mode_url: &str,
+        hands: Option<std::sync::Arc<crate::hands::Hands>>,
+    ) -> Brain {
         let (private, public) = keys::pair();
         let (commands, receiver) = mpsc::unbounded_channel();
         let code_mode = std::sync::Arc::new(
@@ -430,12 +474,15 @@ mod tests {
         );
         worker::spawn(
             worker::Config {
+                hands,
                 database_url: None,
                 default_model: "luna".into(),
                 thinking: "low".into(),
                 openai_base_url: Some(model_url.into()),
                 anthropic_base_url: Some(model_url.into()),
+                gemini_base_url: Some(model_url.into()),
                 code_mode,
+                activity_events: None,
             },
             receiver,
         )
@@ -445,6 +492,8 @@ mod tests {
             commands,
             sessions: sessions.clone(),
             verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
+            hands_verifier: TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE)
+                .unwrap(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -512,6 +561,40 @@ mod tests {
             .as_secs() as i64
     }
 
+    /// A hands token is verified for the `centaur-hands` audience and its
+    /// claims are kept with the token; an unverifiable one is dropped.
+    #[test]
+    fn a_hands_token_is_verified_and_keeps_its_claims() {
+        let (private, public) = keys::pair();
+        let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
+        let grant = TurnGrant {
+            principal: "prn_channel".into(),
+            requester: Some("prn_user".into()),
+            thread_key: "slack:T:C:1".into(),
+            execution_id: "exe_1".into(),
+            tools: ToolPolicy::default(),
+        };
+        let (token, claims) = signer.sign_for(&grant, now(), HANDS_AUDIENCE).unwrap();
+        let (commands, _receiver) = mpsc::unbounded_channel();
+        let state = AppState {
+            commands,
+            sessions: SessionIds::new(None).unwrap(),
+            verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
+            hands_verifier: TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE)
+                .unwrap(),
+        };
+        let verified = verified_hands_token(&state, "slack:T:C:1", Some(&token)).unwrap();
+        assert_eq!(verified.token, token);
+        assert_eq!(verified.expires_at, claims.exp);
+        assert_eq!(verified.principal, "prn_channel");
+        assert!(verified_hands_token(&state, "slack:T:C:1", Some("junk")).is_none());
+        assert!(verified_hands_token(&state, "slack:T:C:1", Some("  ")).is_none());
+        assert!(
+            verified_hands_token(&state, "slack:T:C:2", Some(&token)).is_none(),
+            "a token for another thread is dropped"
+        );
+    }
+
     /// A brain whose model runs one cell per turn, on a mock executor.
     async fn brain_with_cells(
         gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
@@ -532,7 +615,7 @@ mod tests {
         )
         .await;
         let (model_url, bodies) = model_server(gate).await;
-        (brain_with(&model_url, &executor).await, seen, bodies)
+        (brain_with(&model_url, &executor, None).await, seen, bodies)
     }
 
     /// A token that does not verify is dropped: the turn still runs, and its
@@ -594,6 +677,76 @@ mod tests {
         let stream = events(&brain, thread, "exe_1").await;
         assert!(stream.contains("The answer is 42."), "{stream}");
         assert_eq!(seen.lock().unwrap()[0].1, format!("Bearer {first}"));
+    }
+
+    /// With hands on, a thread's model sees `centaur_hand_checkout` alongside
+    /// the Code Mode tools (still direct-only, never nanocode's own `exec`) and
+    /// instructions that explain hands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hand_tools_and_instructions_reach_the_model_only_when_enabled() {
+        use crate::hands::tests::{Seen, fake_api};
+        let seen = Seen::default();
+        let api = fake_api(None, 404, seen.clone()).await;
+        let hands = std::sync::Arc::new(
+            crate::hands::Hands::new(&format!("http://{api}"), tokio::runtime::Handle::current())
+                .unwrap(),
+        );
+        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
+        let executor_seen = ExecutorSeen::default();
+        let executor = serve(
+            vec![(
+                "/v1/exec",
+                200,
+                json!({"ok": true, "result": 1, "logs": []}),
+            )],
+            &executor_seen,
+        )
+        .await;
+        let (model_url, bodies) = model_server(None).await;
+        let brain = brain_with(&model_url, &executor, Some(hands)).await;
+        let thread = "slack:T:C:11";
+        let (token, _) = brain.token(thread, now());
+        let (status, body) = brain.submit(thread, "exe_1", Some(&token)).await;
+        assert_eq!(status, 200, "{body}");
+        let stream = events(&brain, thread, "exe_1").await;
+        assert!(stream.contains("The answer is 42."), "{stream}");
+
+        let request = bodies.lock().unwrap()[0].to_string();
+        for name in [crate::hands::CHECKOUT, "centaur_execute"] {
+            let definition = format!("\"name\":\"{name}\"");
+            assert!(
+                request.contains(&definition),
+                "{name} is offered: {request}"
+            );
+        }
+        for name in ["exec", "wait"] {
+            let definition = format!("\"name\":\"{name}\"");
+            assert!(
+                !request.contains(&definition),
+                "{name} must not be offered: {request}"
+            );
+        }
+        assert!(request.contains("[Hands]"), "{request}");
+
+        // Without hands, the same thread gets the Code Mode tools and neither
+        // nanocode's code mode nor the hand tools.
+        let brain = brain_with(&model_url, &executor, None).await;
+        let thread = "slack:T:C:12";
+        let (token, _) = brain.token(thread, now());
+        let (status, body) = brain.submit(thread, "exe_1", Some(&token)).await;
+        assert_eq!(status, 200, "{body}");
+        let stream = events(&brain, thread, "exe_1").await;
+        assert!(stream.contains("The answer is 42."), "{stream}");
+        let request = bodies.lock().unwrap().last().cloned().unwrap().to_string();
+        assert!(
+            request.contains("\"name\":\"centaur_execute\""),
+            "{request}"
+        );
+        for name in [crate::hands::CHECKOUT, "exec"] {
+            let definition = format!("\"name\":\"{name}\"");
+            assert!(!request.contains(&definition), "{name} is off: {request}");
+        }
+        assert!(!request.contains("[Hands]"), "{request}");
     }
 
     /// A scripted OpenAI Responses endpoint: it calls `centaur_execute` once,
@@ -752,7 +905,7 @@ mod tests {
         )
         .await;
         let (model_url, bodies) = model_server(None).await;
-        let brain = brain_with(&model_url, &executor).await;
+        let brain = brain_with(&model_url, &executor, None).await;
         let thread = "slack:T:C:9";
         let (token, _) = brain.token(thread, now());
         let (status, body) = brain.submit(thread, "exe_1", Some(&token)).await;
@@ -906,7 +1059,7 @@ mod tests {
             let bodies = bodies.lock().unwrap();
             developer_texts(bodies.last().unwrap())
                 .into_iter()
-                .filter(|text| text.contains(crate::prompt::BASE.trim()))
+                .filter(|text| text.contains(&crate::prompt::base(false)))
                 .collect::<Vec<_>>()
         };
         let thread = "slack:T:C:prompt";
@@ -1055,7 +1208,7 @@ mod tests {
                 thread,
                 json!({
                     "request_id": "exe_1",
-                    "input_line": {"type": "user", "model": "terra", "message": {"content": [{"type": "text", "text": "hi"}]}},
+                    "input_line": {"type": "user", "model": "terra", "reasoning": "high", "message": {"content": [{"type": "text", "text": "hi"}]}},
                     "tool_token": token,
                     "system_prompt": "Answer like a pirate.",
                 }),
@@ -1066,9 +1219,13 @@ mod tests {
         let bodies = bodies.lock().unwrap();
         let last = bodies.last().unwrap();
         assert_eq!(last["model"], "gpt-6.1-terra", "the turn's model");
+        assert_eq!(
+            last["reasoning"]["effort"], "high",
+            "the turn's thinking level"
+        );
         let instructions = developer_texts(last)
             .into_iter()
-            .find(|text| text.contains(crate::prompt::BASE.trim()))
+            .find(|text| text.contains(&crate::prompt::base(false)))
             .unwrap();
         assert!(
             instructions.contains("Answer like a poet."),
@@ -1166,5 +1323,200 @@ mod tests {
             .unwrap();
             assert_eq!(events.status(), StatusCode::UNAUTHORIZED, "{header:?}");
         }
+    }
+
+    /// A Claude turn offers the brain's tools as direct tools. Without them
+    /// nanocode puts the agent in Code Mode and sends no tools at all, so the
+    /// model writes its `exec` calls out as text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_claude_turn_sends_the_brain_tools() {
+        use axum::{extract::State as Shared, response::IntoResponse};
+        type Bodies = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+        async fn messages(
+            Shared(bodies): Shared<Bodies>,
+            Json(body): Json<Value>,
+        ) -> impl IntoResponse {
+            bodies.lock().unwrap().push(body);
+            let events = [
+                (
+                    "message_start",
+                    json!({"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 1}}}),
+                ),
+                (
+                    "content_block_start",
+                    json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                ),
+                (
+                    "content_block_delta",
+                    json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}}),
+                ),
+                (
+                    "content_block_stop",
+                    json!({"type": "content_block_stop", "index": 0}),
+                ),
+                (
+                    "message_delta",
+                    json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 1}}),
+                ),
+                ("message_stop", json!({"type": "message_stop"})),
+            ];
+            let stream = events
+                .into_iter()
+                .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
+                .collect::<String>();
+            ([("content-type", "text/event-stream")], stream)
+        }
+        let bodies = Bodies::default();
+        let model = Router::new()
+            .route("/v1/messages", post(messages))
+            .with_state(std::sync::Arc::clone(&bodies));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, model).await });
+        let brain = brain_with(&model_url, "http://127.0.0.1:9", None).await;
+        let thread = "slack:T:C:77";
+        let (token, _) = brain.token(thread, now());
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_1",
+                    "input_line": {"type": "user", "model": "claude-opus-5-5", "message": {"content": [{"type": "text", "text": "hi"}]}},
+                    "tool_token": token,
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        tokio::time::timeout(Duration::from_secs(30), events(&brain, thread, "exe_1"))
+            .await
+            .expect("the Claude turn finishes");
+
+        let bodies = bodies.lock().unwrap();
+        let request = bodies.first().expect("the turn reaches the model");
+        let tools: Vec<&str> = request["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(tools.contains(&"centaur_execute"), "{tools:?}");
+        assert!(
+            !request["messages"]
+                .to_string()
+                .contains("upgraded to Code Mode"),
+            "{request}"
+        );
+    }
+
+    /// A `neon` / `gemini-4-neon` turn runs on nanocode's Antigravity harness
+    /// with Centaur's system instructions and only the Code Mode tools (never
+    /// local shell or filesystem tools).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn neon_turn_runs_on_antigravity_with_only_code_mode_tools() {
+        let seen_requests: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+            Default::default();
+        let captured = std::sync::Arc::clone(&seen_requests);
+        let gemini_app =
+            Router::new().fallback(move |uri: axum::http::Uri, Json(body): Json<Value>| {
+                let captured = std::sync::Arc::clone(&captured);
+                async move {
+                    captured.lock().unwrap().push((uri.to_string(), body));
+                    let chunk = json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [{"text": "Hello from Neon."}]
+                            },
+                            "finishReason": "STOP"
+                        }],
+                        "usageMetadata": {
+                            "promptTokenCount": 12,
+                            "candidatesTokenCount": 4,
+                            "totalTokenCount": 16
+                        }
+                    });
+                    let sse = format!("data: {chunk}\n\n");
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gemini_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, gemini_app).await });
+
+        let brain = brain_with(&gemini_url, "http://127.0.0.1:1", None).await;
+        let thread = "slack:T:C:neon";
+        let (token, _) = brain.token(thread, now());
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_neon",
+                    "input_line": {
+                        "type": "user",
+                        "model": "neon",
+                        "message": {"content": [{"type": "text", "text": "say hi"}]}
+                    },
+                    "tool_token": token,
+                    "system_prompt": "Always greet cheerfully.",
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+
+        let stream = events(&brain, thread, "exe_neon").await;
+        assert!(
+            stream.contains("Hello from Neon."),
+            "streamed reply missing Neon text: {stream}"
+        );
+
+        let recorded = seen_requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "expected one Gemini model call");
+        let (uri, req_body) = &recorded[0];
+        assert!(
+            uri.contains("gemini-4-neon"),
+            "expected gemini-4-neon in request URI, got {uri}"
+        );
+        let system_text: String = req_body["systemInstruction"]["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            system_text.contains(&crate::prompt::base(false)),
+            "Centaur base prompt missing from Antigravity systemInstruction"
+        );
+        assert!(
+            system_text.contains("Always greet cheerfully."),
+            "custom system prompt missing from Antigravity systemInstruction"
+        );
+        let tool_names: Vec<&str> = req_body["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["functionDeclarations"].as_array())
+            .flatten()
+            .filter_map(|d| d["name"].as_str())
+            .collect();
+        let mut expected = vec![
+            centaur_codemode_protocol::tools::EXECUTE,
+            centaur_codemode_protocol::tools::LOAD,
+            centaur_codemode_protocol::tools::SEARCH,
+        ];
+        expected.sort();
+        let mut actual = tool_names;
+        actual.sort();
+        assert_eq!(
+            actual, expected,
+            "Antigravity turn must expose only Code Mode tools"
+        );
     }
 }

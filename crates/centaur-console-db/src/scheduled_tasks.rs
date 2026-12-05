@@ -57,7 +57,8 @@ const GOOGLE_CHAT_DESTINATION_UNAVAILABLE: &str =
     "Google Chat delivery destination is no longer available to the author";
 
 const TASK_COLUMNS: &str = "id, name, prompt, author_id, principal_id, delivery_channel, \
-     cron_expression, timezone, enabled, next_run_at AT TIME ZONE 'UTC' AS next_run_at";
+     cron_expression, timezone, enabled, harness, model, reasoning, \
+     next_run_at AT TIME ZONE 'UTC' AS next_run_at";
 
 /// A workflow run to start for one occurrence of a task.
 #[derive(Clone, Debug, PartialEq)]
@@ -115,6 +116,9 @@ struct Task {
     cron_expression: Option<String>,
     timezone: String,
     enabled: bool,
+    harness: Option<String>,
+    model: Option<String>,
+    reasoning: Option<String>,
     next_run_at: Option<DateTime<Utc>>,
 }
 
@@ -289,6 +293,7 @@ async fn run_input(
 ) -> Result<std::result::Result<Value, String>> {
     let mut input = Map::new();
     input.insert("prompt".to_owned(), json!(task.prompt));
+    let mut delivery_channel = task.delivery_channel.clone();
     if let Some(principal_id) = task.principal_id {
         let row = sqlx::query("SELECT foreign_id, slack_team_id FROM principals WHERE id = $1")
             .bind(principal_id)
@@ -338,32 +343,37 @@ async fn run_input(
                 return Ok(Err(GOOGLE_CHAT_DESTINATION_UNAVAILABLE.to_owned()));
             };
             input.insert("principal".to_owned(), json!(foreign_id));
-            input.insert("channel".to_owned(), json!(channel));
             input.insert("author_email".to_owned(), json!(author_email));
-            input.insert(
-                "scheduled_task_id".to_owned(),
-                json!(oid(OID_PREFIX, task.id)),
-            );
-            input.insert("scheduled_task_name".to_owned(), json!(task.name));
-            return Ok(Ok(Value::Object(input)));
-        }
-        let identity = slack_policy(connection, author_id).await?;
-        if !author_may_deliver(connection, &task.delivery_channel, &identity).await? {
-            return Ok(Err(DESTINATION_UNAVAILABLE.to_owned()));
-        }
-        input.insert("principal".to_owned(), json!(foreign_id));
-        if let Some(slack_user_id) = identity.slack_user_id {
-            input.insert("slack_user_id".to_owned(), json!(slack_user_id));
+            delivery_channel = channel;
+        } else {
+            let identity = slack_policy(connection, author_id).await?;
+            if !author_may_deliver(connection, &task.delivery_channel, &identity).await? {
+                return Ok(Err(DESTINATION_UNAVAILABLE.to_owned()));
+            }
+            input.insert("principal".to_owned(), json!(foreign_id));
+            if let Some(slack_user_id) = identity.slack_user_id {
+                input.insert("slack_user_id".to_owned(), json!(slack_user_id));
+            }
         }
     } else {
         return Ok(Err("the task has no owner".to_owned()));
     }
-    input.insert("channel".to_owned(), json!(task.delivery_channel));
+    input.insert("channel".to_owned(), json!(delivery_channel));
     input.insert(
         "scheduled_task_id".to_owned(),
         json!(oid(OID_PREFIX, task.id)),
     );
     input.insert("scheduled_task_name".to_owned(), json!(task.name));
+    // Unset fields stay out of the input, so the deployment default applies.
+    for (key, value) in [
+        ("harness", &task.harness),
+        ("model", &task.model),
+        ("reasoning", &task.reasoning),
+    ] {
+        if let Some(value) = value {
+            input.insert(key.to_owned(), json!(value));
+        }
+    }
     Ok(Ok(Value::Object(input)))
 }
 
@@ -526,6 +536,9 @@ async fn lock_task(connection: &mut PgConnection, id: i64, lock: &str) -> Result
         cron_expression: row.try_get("cron_expression")?,
         timezone: row.try_get("timezone")?,
         enabled: row.try_get("enabled")?,
+        harness: row.try_get("harness")?,
+        model: row.try_get("model")?,
+        reasoning: row.try_get("reasoning")?,
         next_run_at: row
             .try_get::<Option<OffsetDateTime>, _>("next_run_at")?
             .map(to_chrono),

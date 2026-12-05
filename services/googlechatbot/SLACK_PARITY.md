@@ -155,6 +155,23 @@ preceding gate to pass on the same evidence identifier.
 
 ## Upstream sync windows
 
+### 2026-12-05 — 52 upstream commits, `fa63ec7f..1bd3bb19`
+
+Conflicts: scheduled tasks (#2391) met the fork's Chat delivery in
+`automation.rs`, `console_workflow.py`, the Console form, and `docs/API.md`;
+each keeps both sides. The Justfile build lists take upstream's `hand` image
+plus `googlechatbot`. SQLx: upstream `0061_hand_boxes` becomes `0065`.
+
+| Upstream change | Google Chat disposition |
+| --- | --- |
+| Scheduled tasks choose harness, model, and reasoning (#2391) | **Shared.** Chat tasks no longer return early from `run_input`, so their workflow input carries the same overrides; the Chat scheduled-task test asserts it. |
+| Bots pin model and thinking level (#2440), Slack `bot_id` for workflow methods (#2439) | **Platform-specific.** Console bots are Slack bots. |
+| Brain hands, file streaming, attachments, activity summaries, Antigravity harness (#2374, #2442, #2413, #2401, #2421) | **Shared, off.** Brain-only; the deployment does not enable `brain`. |
+| Chart renderer, `pdf`, `fetch`, `reducto` connectors (#2397, #2409, #2411, #2412) | **Shared.** Code Mode connectors; no Chat code. |
+| Read-only skill grants (#2365), oauth_token secret deletion (#2436), harness selection split (#2426) | **Shared.** No Chat code change. |
+| Rust Dockerfiles merged into `Dockerfile.rust` (#2414) | **Fork infrastructure.** googlechatbot keeps its own Bun Dockerfile; its Bun image, `hono`, `zod`, and types follow slackbotv2. |
+| jsonwebtoken 12 (#2390) | **Fork tests.** `EncodingKey::from_secret` now returns `Result`; the two Chat test call sites unwrap it. |
+
 ### 2026-11-06 — 92 upstream commits, `9c6aabde..e83dfb39`
 
 Conflicts: the Console admin paragraph in `docs/API.md` and the `centaur-console

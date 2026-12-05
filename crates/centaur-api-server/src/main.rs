@@ -6,10 +6,10 @@ use centaur_api_server::{
     spawn_scheduled_task_scheduler, spawn_slack_channel_catalog_refresh,
     warm_slack_public_channel_cache,
 };
-use centaur_session_runtime::{SessionRuntime, SystemPromptSource};
+use centaur_session_runtime::{BotBrainConfig, PromptSkill, SessionRuntime, SystemPromptSource};
 use centaur_session_sqlx::PgSessionStore;
 use centaur_telemetry::{TelemetryConfig, init_telemetry};
-use centaur_workflows::WorkflowRuntime;
+use centaur_workflows::{SlackBotTokenResolver, WorkflowRuntime, WorkflowRuntimeError};
 use clap::Parser;
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -43,7 +43,7 @@ async fn main() -> Result<(), ServerError> {
         "starting centaur api-rs server"
     );
 
-    let mut app_state = AppState::unready(api_auth);
+    let mut app_state = AppState::unready(api_auth).with_hands_enabled(args.hands_enabled());
     if let Some(pool) = args.console_db() {
         app_state = app_state.with_console_db(pool);
     }
@@ -169,11 +169,72 @@ impl SystemPromptSource for ConsoleSystemPrompt {
             .map_err(|error| error.to_string())
     }
 
-    async fn bot_system_prompt(&self, bot_slug: &str) -> Result<Option<String>, String> {
+    async fn bot_config(&self, bot_slug: &str) -> Result<Option<BotBrainConfig>, String> {
         centaur_console_db::areas::bots::find_bot_runtime_by_slug(&self.0, bot_slug)
             .await
-            .map(|bot| bot.and_then(|b| b.system_prompt))
+            .map(|bot| {
+                bot.map(|b| BotBrainConfig {
+                    system_prompt: b.system_prompt,
+                    model: b.model,
+                    thinking_level: b.thinking_level,
+                })
+            })
             .map_err(|error| error.to_string())
+    }
+
+    async fn prompt_skills(&self, principal_id: &str) -> Result<Vec<PromptSkill>, String> {
+        // The sandbox skill API refuses a principal it cannot decode.
+        let Some(principal_id) = centaur_console_db::decode_oid("prn", principal_id) else {
+            return Ok(Vec::new());
+        };
+        centaur_console_db::areas::automation::prompt_skills(&self.0, principal_id)
+            .await
+            .map(|skills| {
+                skills
+                    .into_iter()
+                    .map(|skill| PromptSkill {
+                        name: skill.name,
+                        description: skill.description,
+                    })
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// Resolves named Console Slack bots (`bot_...` OID or slug) to decrypted
+/// Slack bot tokens for workflow Slack posting/updating.
+struct ConsoleSlackBotTokenResolver(sqlx::PgPool);
+
+#[async_trait::async_trait]
+impl SlackBotTokenResolver for ConsoleSlackBotTokenResolver {
+    async fn resolve_bot_token(&self, bot_id: &str) -> Result<String, WorkflowRuntimeError> {
+        centaur_console_db::areas::bots::resolve_bot_slack_token(&self.0, bot_id)
+            .await
+            .map_err(|error| match error {
+                centaur_console_db::areas::bots::BotError::NotFound(message) => {
+                    WorkflowRuntimeError::NotFound(message)
+                }
+                centaur_console_db::areas::bots::BotError::BadRequest(message) => {
+                    WorkflowRuntimeError::BadRequest(message)
+                }
+                centaur_console_db::areas::bots::BotError::Validation(errors) => {
+                    WorkflowRuntimeError::BadRequest(format!("{errors:?}"))
+                }
+                centaur_console_db::areas::bots::BotError::Database(error) => {
+                    WorkflowRuntimeError::Internal(format!(
+                        "failed to load Slack bot {bot_id:?}: {error}"
+                    ))
+                }
+                centaur_console_db::areas::bots::BotError::Encryption(error) => {
+                    WorkflowRuntimeError::Internal(format!(
+                        "failed to decrypt Slack bot token for {bot_id:?}: {error}"
+                    ))
+                }
+                centaur_console_db::areas::bots::BotError::Internal(message) => {
+                    WorkflowRuntimeError::Internal(message)
+                }
+            })
     }
 }
 
@@ -193,11 +254,14 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     let pool = store.pool().clone();
     let codemode_token_signer = args.codemode_token_signer()?;
     let brain = args.brain_client(codemode_token_signer.clone())?;
+    let hands_signer = codemode_token_signer.clone();
     let sandbox_runtime = args.sandbox_runtime().await?;
     let iron_control = args.iron_control_runtime().await?;
+    let hands_bootstrap = iron_control.warm_pool_bootstrap_principal.clone();
     let mut runtime = SessionRuntime::new(store.clone(), sandbox_runtime, iron_control.registrar)
         .with_brain(brain)
         .with_codemode_token_signer(codemode_token_signer)
+        .with_hands_tokens(args.hands_enabled())
         .with_system_prompt_source(args.console_db().map(|pool| {
             std::sync::Arc::new(ConsoleSystemPrompt(pool)) as std::sync::Arc<dyn SystemPromptSource>
         }))
@@ -226,12 +290,17 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     let workflow_host_sandbox = args
         .workflow_host_sandbox_runtime(&iron_control.workflow_host_principal)
         .await?;
+    let slack_bot_token_resolver = args.console_db().map(|pool| {
+        std::sync::Arc::new(ConsoleSlackBotTokenResolver(pool))
+            as std::sync::Arc<dyn SlackBotTokenResolver>
+    });
     let workflows = WorkflowRuntime::new(
         store,
         runtime.clone(),
         workflow_host_sandbox,
         args.workflow_discovery_client()?,
         iron_control.workflow_principal_registrar,
+        slack_bot_token_resolver,
     )
     .await?;
     // Console stores scheduled tasks; api-rs runs them.
@@ -244,6 +313,13 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
         spawn_slack_channel_catalog_refresh(console_db);
     }
     let workflows = Some(workflows);
+
+    let hands = args
+        .hands_runtime(pool.clone(), &hands_bootstrap, hands_signer.as_deref())
+        .await?;
+    if let Some(hands) = &hands {
+        hands.spawn_background();
+    }
 
     // Adopt executions orphaned by another control plane process
     // (deploy/crash): recover finished turns from recorded sandbox output,
@@ -261,7 +337,7 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
         }
     }
 
-    app_state.mark_ready(runtime, workflows, Some(pool));
+    app_state.mark_ready(runtime, workflows, Some(pool), hands);
     info!("centaur api-rs runtime initialized");
     Ok(())
 }

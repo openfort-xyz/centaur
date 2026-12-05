@@ -20,6 +20,8 @@ export interface SkillSummary {
   name: string;
   description: string;
   visibility: SkillVisibility;
+  /** Whether agents see the name and description in their system prompt. */
+  listed_in_prompt: boolean;
   author: string;
   owner: SkillUser;
   updated_at: string | null;
@@ -33,6 +35,8 @@ export interface Skill extends Omit<SkillSummary, "viewer"> {
   checksum: string;
   created_at: string | null;
   editors: SkillUser[];
+  /** Explicit read-only grants; present for the owner only. */
+  readers?: SkillUser[];
   viewer: { owner: boolean; can_edit: boolean; can_manage: boolean; can_unshare: boolean };
 }
 
@@ -40,9 +44,12 @@ export interface SkillInput {
   name: string;
   description: string;
   instructions: string;
+  listed_in_prompt: boolean;
   lock_version?: number;
   /** Omit to keep the current editors (only owners may send it). */
   editor_ids?: string[];
+  /** Omit to keep the current readers (only owners may send it). */
+  reader_ids?: string[];
 }
 
 export function userLabel(user: SkillUser): string {

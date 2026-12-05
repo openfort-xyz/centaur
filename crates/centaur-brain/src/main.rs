@@ -1,7 +1,10 @@
 //! centaur-brain: runs agent loops for harness `nanocode` outside sandboxes.
 
+mod activity_summary;
 mod blocks;
 mod codemode;
+mod hands;
+mod http;
 mod migrate;
 mod projector;
 mod prompt;
@@ -10,9 +13,9 @@ mod sessions;
 mod translate;
 mod worker;
 
+use centaur_telemetry::{TelemetryConfig, init_telemetry};
 use clap::{Parser, Subcommand};
 use tokio::sync::mpsc;
-use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(about = "Runs Centaur agent loops outside sandboxes")]
@@ -56,20 +59,19 @@ struct ServeArgs {
     openai_base_url: Option<String>,
     #[arg(long, env = "ANTHROPIC_BASE_URL")]
     anthropic_base_url: Option<String>,
+    #[arg(long, env = "GEMINI_BASE_URL")]
+    gemini_base_url: Option<String>,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    let telemetry = init_telemetry(TelemetryConfig::from_env_with_service_name("centaur-brain"))?;
     let args = match Cli::parse().command {
         CliCommand::Serve(args) => args,
         CliCommand::Migrate(args) => {
             migrate::run(&args.database_url, args.brain_database_url.as_deref()).await?;
             tracing::info!("brain migrations applied");
+            telemetry.shutdown();
             return Ok(());
         }
     };
@@ -80,7 +82,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         setup.endpoints,
         tokio::runtime::Handle::current(),
     )?);
+    let hands = hands::from_env()?;
+    match &hands {
+        Some(_) => tracing::info!("hand tools are on"),
+        None => tracing::info!("hand tools are off"),
+    }
     let (commands, receiver) = mpsc::unbounded_channel();
+    let activity_events = if let Some(config) =
+        activity_summary::from_env(args.openai_base_url.as_deref())
+    {
+        let worker = activity_summary::BrainActivitySummaryWorker::new(config, commands.clone())?;
+        let (activity_tx, activity_rx) = mpsc::channel(activity_summary::ACTIVITY_CHANNEL_CAPACITY);
+        tokio::spawn(worker.run(activity_rx));
+        Some(activity_tx)
+    } else {
+        None
+    };
     let _worker = worker::spawn(
         worker::Config {
             database_url: args.database_url,
@@ -88,7 +105,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             thinking: args.thinking,
             openai_base_url: args.openai_base_url,
             anthropic_base_url: args.anthropic_base_url,
+            gemini_base_url: args.gemini_base_url,
             code_mode,
+            hands,
+            activity_events,
         },
         receiver,
     )?;
@@ -100,11 +120,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             commands,
             sessions,
             verifier: setup.verifier,
+            hands_verifier: setup.hands_verifier,
         }),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await?;
+    telemetry.shutdown();
     Ok(())
 }
