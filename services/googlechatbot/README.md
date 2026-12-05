@@ -240,6 +240,14 @@ the first rollout; legacy obligations are ordinary work records and are
 recovered by the new process. `RollingUpdate` is safe again once every running
 replica uses this scheme.
 
+## Named bots
+
+`GOOGLECHATBOT_BOT_SLUG` runs this instance as a Console named bot. Thread keys
+become `chat:bot:<slug>:spaces:...` and api-rs applies the bot's prompt, model,
+principal and access policy. The instance runs nanocode only and fails startup
+when proactivity is enabled. The chart renders one Deployment and Service per
+`googlechatbot.bots[]` entry.
+
 ## Harness routing
 
 `GOOGLECHATBOT_ENABLED_HARNESSES` optionally restricts routing to known,

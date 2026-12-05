@@ -16,6 +16,14 @@ const EnvSchema = z.object({
   // resource name so we skip its own messages.
   GOOGLE_SERVICE_ACCOUNT_JSON: z.string().optional(),
 
+  // Console named bot this Chat app runs as. Prefixes thread keys with
+  // `chat:bot:<slug>:` so api-rs applies the bot's prompt, model, principal
+  // and access policy. Named bots are nanocode-only and never proactive.
+  GOOGLECHATBOT_BOT_SLUG: z
+    .string()
+    .regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/, 'GOOGLECHATBOT_BOT_SLUG must be a lowercase bot slug')
+    .optional(),
+
   // Harness for new threads when no explicit harness flag is given.
   // (HarnessType wire value: codex | amp | claudecode | nanocode | hermes | pi | omp).
   CENTAUR_PI_MODEL: z.string().optional(),
@@ -211,6 +219,13 @@ export type AppConfig = z.infer<typeof EnvSchema>
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const config = EnvSchema.parse(env)
+  if (config.GOOGLECHATBOT_BOT_SLUG) {
+    if (config.GOOGLECHATBOT_PROACTIVITY_ENABLED) {
+      throw new Error('GOOGLECHATBOT_PROACTIVITY_ENABLED must be false when GOOGLECHATBOT_BOT_SLUG is set')
+    }
+    config.GOOGLECHATBOT_DEFAULT_HARNESS = 'nanocode'
+    config.GOOGLECHATBOT_ENABLED_HARNESSES = ['nanocode']
+  }
   if (!isHarnessEnabled(config.GOOGLECHATBOT_DEFAULT_HARNESS, config.GOOGLECHATBOT_ENABLED_HARNESSES)) {
     throw new Error('GOOGLECHATBOT_DEFAULT_HARNESS must be enabled in GOOGLECHATBOT_ENABLED_HARNESSES')
   }

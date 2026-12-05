@@ -213,7 +213,7 @@ async function considerMessage(
   if (botUserName && sender.name === botUserName) {
     // The app's own post (a scheduled digest, a workflow post, a reply) makes
     // it a participant in that thread, exactly as a mention does.
-    const threadKey = buildThreadKey(spaceName, message.thread?.name ?? message.name)
+    const threadKey = buildThreadKey(spaceName, message.thread?.name ?? message.name, config.GOOGLECHATBOT_BOT_SLUG)
     const sentAt = Date.parse(message.createTime)
     const join = { by: 'app_post', spaceName, spaceType, sentAt } as const
     try {
@@ -239,7 +239,7 @@ async function considerMessage(
   // Cheap durable pre-checks: a thread no proactivity applies to gets no
   // dedupe write and no obligation at all, and a message seen while a run is
   // active is that run's context, never a later unsolicited turn.
-  const threadKey = buildThreadKey(spaceName, message.thread?.name ?? message.name)
+  const threadKey = buildThreadKey(spaceName, message.thread?.name ?? message.name, config.GOOGLECHATBOT_BOT_SLUG)
   const threadState = (await state.get<GoogleChatThreadState>(threadStateKey(threadKey))) ?? {}
   if (proactiveLayers(rules, threadState, appSender ? 'app' : 'person').length === 0) {
     return record('not_eligible')

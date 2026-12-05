@@ -75,13 +75,13 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 /**
  * Extracts the Google Chat space id from a thread key of the shape
- * `chat:spaces:AAAA:spaces:AAAA:threads:BBBB` (the googlechatbot's own
- * encoding — see `google_chat_thread_context` in api-rs), or undefined for
- * any other thread key shape (Slack, DM adapter, etc.).
+ * `chat:spaces:AAAA:spaces:AAAA:threads:BBBB`, or its named-bot form
+ * `chat:bot:<slug>:spaces:AAAA:...` (the googlechatbot's own encoding — see
+ * `google_chat_thread_context` in api-rs), or undefined for any other thread
+ * key shape (Slack, DM adapter, etc.).
  */
 export function spaceIdFromThreadId(threadId: string): string | undefined {
-  if (!threadId.startsWith('chat:spaces:')) return undefined
-  return threadId.split(':')[2] || undefined
+  return /^chat:(?:bot:[a-z0-9-]+:)?spaces:([^:]+)/.exec(threadId)?.[1]
 }
 
 /** Resolves the space default for a thread, or undefined when none applies. */

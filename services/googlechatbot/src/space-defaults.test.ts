@@ -56,6 +56,11 @@ describe('spaceIdFromThreadId', () => {
     expect(spaceIdFromThreadId('chat:spaces:AAAA:spaces:AAAA:threads:BBBB')).toBe('AAAA')
   })
 
+  test('extracts the space id from a named-bot thread key', () => {
+    expect(spaceIdFromThreadId('chat:bot:condor-test:spaces:AAAA:spaces:AAAA:threads:BBBB')).toBe('AAAA')
+    expect(spaceIdFromThreadId('chat:bot::spaces:AAAA:spaces:AAAA')).toBeUndefined()
+  })
+
   test('returns undefined for a non-Google-Chat thread key', () => {
     expect(spaceIdFromThreadId('slack:C0ENG:1700000000.0001')).toBeUndefined()
     expect(spaceIdFromThreadId('chat:C123:123.456')).toBeUndefined()

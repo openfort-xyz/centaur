@@ -1,6 +1,13 @@
 {{- $ingressSourceNamespaces := default .Values.networkPolicy.ingressControllerNamespaces .Values.networkPolicy.ingressSourceNamespaces }}
 {{- $console := include "centaur.consoleValues" . | fromYaml }}
 {{- $companyContext := include "centaur.companyContextValues" . | fromYaml }}
+{{- $googlechatbotComponents := list }}
+{{- if .Values.googlechatbot.enabled }}
+{{- $googlechatbotComponents = list "googlechatbot" }}
+{{- range .Values.googlechatbot.bots }}
+{{- $googlechatbotComponents = append $googlechatbotComponents (printf "googlechatbot-bot-%s" .slug) }}
+{{- end }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -81,10 +88,10 @@ spec:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "discordbot") | nindent 14 }}
 {{- end }}
-{{- if .Values.googlechatbot.enabled }}
+{{- range $googlechatbotComponents }}
         - podSelector:
             matchLabels:
-{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "googlechatbot") | nindent 14 }}
+{{ include "centaur.componentSelectorLabels" (dict "root" $ "component" .) | nindent 14 }}
 {{- end }}
 {{- if .Values.teamsbot.enabled }}
         - podSelector:
@@ -176,10 +183,10 @@ spec:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "discordbot") | nindent 14 }}
 {{- end }}
-{{- if .Values.googlechatbot.enabled }}
+{{- range $googlechatbotComponents }}
         - podSelector:
             matchLabels:
-{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "googlechatbot") | nindent 14 }}
+{{ include "centaur.componentSelectorLabels" (dict "root" $ "component" .) | nindent 14 }}
 {{- end }}
 {{- if .Values.teamsbot.enabled }}
         - podSelector:
@@ -655,17 +662,17 @@ spec:
           port: 443
 ---
 {{- end }}
-{{- if .Values.googlechatbot.enabled }}
+{{- range $component := $googlechatbotComponents }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "centaur.componentName" (dict "root" . "component" "googlechatbot") }}
+  name: {{ include "centaur.componentName" (dict "root" $ "component" $component) }}
   labels:
-{{ include "centaur.componentLabels" (dict "root" . "component" "googlechatbot") | nindent 4 }}
+{{ include "centaur.componentLabels" (dict "root" $ "component" $component) | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
-{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "googlechatbot") | nindent 6 }}
+{{ include "centaur.componentSelectorLabels" (dict "root" $ "component" $component) | nindent 6 }}
   policyTypes:
     - Ingress
     - Egress
@@ -680,28 +687,28 @@ spec:
       ports:
         - protocol: TCP
           port: 3002
-{{- if .Values.apiRs.enabled }}
+{{- if $.Values.apiRs.enabled }}
     # Internal Google Chat operations are accepted only from api-rs. Sandboxes
     # call api-rs and are never admitted directly to this service.
     - from:
         - podSelector:
             matchLabels:
-{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "api-rs") | nindent 14 }}
+{{ include "centaur.componentSelectorLabels" (dict "root" $ "component" "api-rs") | nindent 14 }}
       ports:
         - protocol: TCP
           port: 3002
 {{- end }}
   egress:
-{{- if .Values.apiRs.enabled }}
+{{- if $.Values.apiRs.enabled }}
     - to:
         - podSelector:
             matchLabels:
-{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "api-rs") | nindent 14 }}
+{{ include "centaur.componentSelectorLabels" (dict "root" $ "component" "api-rs") | nindent 14 }}
       ports:
         - protocol: TCP
-          port: {{ .Values.apiRs.port }}
+          port: {{ $.Values.apiRs.port }}
 {{- end }}
-    {{- include "centaur.postgresEgress" . | nindent 4 }}
+    {{- include "centaur.postgresEgress" $ | nindent 4 }}
     # Google Chat REST API + OAuth2 token endpoint (direct HTTPS).
     - ports:
         - protocol: TCP

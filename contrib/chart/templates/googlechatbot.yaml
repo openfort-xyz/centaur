@@ -1,26 +1,6 @@
 {{- if .Values.googlechatbot.enabled }}
-{{- if and .Values.googlechatbot.requireSignedRequests (eq .Values.googlechatbot.ingressMode "chat_api_project") (not .Values.googlechatbot.projectNumber) }}
-{{- fail "googlechatbot chat_api_project ingress requires googlechatbot.projectNumber when signed requests are enabled" }}
-{{- end }}
-{{- if and .Values.googlechatbot.requireSignedRequests (or (eq .Values.googlechatbot.ingressMode "chat_api_url") (eq .Values.googlechatbot.ingressMode "workspace_addon")) (not .Values.googlechatbot.webhookAudience) }}
-{{- fail "googlechatbot URL-based ingress requires googlechatbot.webhookAudience when signed requests are enabled" }}
-{{- end }}
-{{- if and .Values.googlechatbot.requireSignedRequests (eq .Values.googlechatbot.ingressMode "workspace_addon") (not .Values.googlechatbot.addonServiceAccountEmail) }}
-{{- fail "googlechatbot workspace_addon ingress requires googlechatbot.addonServiceAccountEmail when signed requests are enabled" }}
-{{- end }}
-{{- range $name := tuple "GOOGLECHATBOT_REQUIRE_SIGNED_REQUESTS" "GOOGLECHATBOT_INGRESS_MODE" "GOOGLECHATBOT_PROJECT_NUMBER" "GOOGLECHATBOT_WEBHOOK_AUDIENCE" "GOOGLECHATBOT_ADDON_SERVICE_ACCOUNT_EMAIL" "GOOGLECHATBOT_ADDON_OAUTH_CLIENT_ID" "GOOGLECHATBOT_SIGNED_REQUEST_MAX_AGE_SECONDS" }}
-{{- if hasKey $.Values.googlechatbot.extraEnv $name }}
-{{- fail (printf "configure %s through the first-class googlechatbot ingress-auth values, not googlechatbot.extraEnv" $name) }}
-{{- end }}
-{{- end }}
-{{- $apiRsName := include "centaur.componentName" (dict "root" . "component" "api-rs") -}}
 {{- $proactivity := .Values.googlechatbot.proactivity -}}
 {{- $proactivityRules := and $proactivity.enabled (or $proactivity.defaultRules $proactivity.spaceRules) -}}
-{{- $googleChatBotMetricsAnnotations := dict -}}
-{{- if .Values.googlechatbot.metrics.scrapeAnnotations -}}
-{{- $googleChatBotMetricsAnnotations = dict "prometheus.io/scrape" "true" "prometheus.io/path" .Values.googlechatbot.metrics.path "prometheus.io/port" "3002" -}}
-{{- $googleChatBotMetricsAnnotations = mergeOverwrite $googleChatBotMetricsAnnotations (.Values.googlechatbot.metrics.annotations | default dict) -}}
-{{- end -}}
 {{- if $proactivityRules }}
 {{- /* The bot runs with no rules at all if any list repeats a name, so fail here. */ -}}
 {{- $ruleLists := dict "default" ($proactivity.defaultRules | default list) -}}
@@ -50,23 +30,65 @@ data:
 {{- end }}
 ---
 {{- end }}
+{{ include "centaur.googlechatbot.workload" (dict "root" . "values" .Values.googlechatbot "component" "googlechatbot" "path" "googlechatbot") }}
+{{- $slugs := dict -}}
+{{- range $bot := .Values.googlechatbot.bots }}
+{{- if hasKey $slugs $bot.slug }}{{- fail (printf "googlechatbot.bots repeats the slug %q" $bot.slug) }}{{- end }}
+{{- $_ := set $slugs $bot.slug true -}}
+{{- $v := omit (deepCopy $.Values.googlechatbot) "bots" "projectNumber" "webhookAudience" "addonServiceAccountEmail" "addonOauthClientId" "spaceDefaults" "uploadUser" "reactionReadUser" "reactionActorUser" "driveDownloadUser" "ackReaction" -}}
+{{- $_ := set $v "proactivity" (dict "enabled" false) -}}
+{{- $_ := set $v "ingress" (dict "enabled" false) -}}
+{{- $_ := set $v "stateKeyPrefix" (printf "googlechatbot-bot-%s" $bot.slug) -}}
+{{- range $key, $value := $bot }}{{- $_ := set $v $key $value -}}{{- end }}
+---
+{{ include "centaur.googlechatbot.workload" (dict "root" $ "values" $v "component" (printf "googlechatbot-bot-%s" $bot.slug) "path" (printf "googlechatbot.bots[%s]" $bot.slug)) }}
+{{- end }}
+{{- end }}
+
+{{- define "centaur.googlechatbot.workload" -}}
+{{- $root := .root -}}
+{{- $v := .values -}}
+{{- $component := .component -}}
+{{- $path := .path -}}
+{{- if and $v.requireSignedRequests (eq $v.ingressMode "chat_api_project") (not $v.projectNumber) }}
+{{- fail (printf "%s chat_api_project ingress requires %s.projectNumber when signed requests are enabled" $path $path) }}
+{{- end }}
+{{- if and $v.requireSignedRequests (or (eq $v.ingressMode "chat_api_url") (eq $v.ingressMode "workspace_addon")) (not $v.webhookAudience) }}
+{{- fail (printf "%s URL-based ingress requires %s.webhookAudience when signed requests are enabled" $path $path) }}
+{{- end }}
+{{- if and $v.requireSignedRequests (eq $v.ingressMode "workspace_addon") (not $v.addonServiceAccountEmail) }}
+{{- fail (printf "%s workspace_addon ingress requires %s.addonServiceAccountEmail when signed requests are enabled" $path $path) }}
+{{- end }}
+{{- range $name := tuple "GOOGLECHATBOT_REQUIRE_SIGNED_REQUESTS" "GOOGLECHATBOT_INGRESS_MODE" "GOOGLECHATBOT_PROJECT_NUMBER" "GOOGLECHATBOT_WEBHOOK_AUDIENCE" "GOOGLECHATBOT_ADDON_SERVICE_ACCOUNT_EMAIL" "GOOGLECHATBOT_ADDON_OAUTH_CLIENT_ID" "GOOGLECHATBOT_SIGNED_REQUEST_MAX_AGE_SECONDS" }}
+{{- if hasKey $v.extraEnv $name }}
+{{- fail (printf "configure %s through the first-class %s ingress-auth values, not %s.extraEnv" $name $path $path) }}
+{{- end }}
+{{- end }}
+{{- $apiRsName := include "centaur.componentName" (dict "root" $root "component" "api-rs") -}}
+{{- $proactivity := $v.proactivity -}}
+{{- $proactivityRules := and $proactivity.enabled (or $proactivity.defaultRules $proactivity.spaceRules) -}}
+{{- $googleChatBotMetricsAnnotations := dict -}}
+{{- if $v.metrics.scrapeAnnotations -}}
+{{- $googleChatBotMetricsAnnotations = dict "prometheus.io/scrape" "true" "prometheus.io/path" $v.metrics.path "prometheus.io/port" "3002" -}}
+{{- $googleChatBotMetricsAnnotations = mergeOverwrite $googleChatBotMetricsAnnotations ($v.metrics.annotations | default dict) -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "centaur.componentName" (dict "root" . "component" "googlechatbot") }}
+  name: {{ include "centaur.componentName" (dict "root" $root "component" $component) }}
   labels:
-{{ include "centaur.componentLabels" (dict "root" . "component" "googlechatbot") | nindent 4 }}
+{{ include "centaur.componentLabels" (dict "root" $root "component" $component) | nindent 4 }}
 spec:
-  replicas: {{ .Values.googlechatbot.replicaCount }}
+  replicas: {{ $v.replicaCount }}
   strategy:
-    type: {{ .Values.googlechatbot.updateStrategy }}
+    type: {{ $v.updateStrategy }}
   selector:
     matchLabels:
-{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "googlechatbot") | nindent 6 }}
+{{ include "centaur.componentSelectorLabels" (dict "root" $root "component" $component) | nindent 6 }}
   template:
     metadata:
       annotations:
-        checksum/infra-secrets: {{ include "centaur.infraSecretsChecksum" . }}
+        checksum/infra-secrets: {{ include "centaur.infraSecretsChecksum" $root }}
 {{- if $proactivityRules }}
         checksum/proactivity-rules: {{ dict "default" $proactivity.defaultRules "spaces" $proactivity.spaceRules | toJson | sha256sum }}
 {{- end }}
@@ -74,190 +96,194 @@ spec:
 {{ toYaml . | nindent 8 }}
 {{- end }}
       labels:
-{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "googlechatbot") | nindent 8 }}
+{{ include "centaur.componentSelectorLabels" (dict "root" $root "component" $component) | nindent 8 }}
         centaur.ai/metrics: googlechatbot
     spec:
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: {{ .Values.googlechatbot.terminationGracePeriodSeconds }}
-      {{- with .Values.global.imagePullSecrets }}
+      terminationGracePeriodSeconds: {{ $v.terminationGracePeriodSeconds }}
+      {{- with $root.Values.global.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
       {{- end }}
       containers:
         - name: googlechatbot
-          image: {{ printf "%s:%s" .Values.googlechatbot.image.repository .Values.googlechatbot.image.tag | quote }}
-          imagePullPolicy: {{ .Values.googlechatbot.image.pullPolicy }}
+          image: {{ printf "%s:%s" $v.image.repository $v.image.tag | quote }}
+          imagePullPolicy: {{ $v.image.pullPolicy }}
           env:
             - name: PORT
               value: "3002"
             - name: CENTAUR_API_URL
-              value: {{ printf "http://%s:%v" $apiRsName .Values.apiRs.port | quote }}
+              value: {{ printf "http://%s:%v" $apiRsName $root.Values.apiRs.port | quote }}
             # Default harness for new threads (per-session --claude/--codex flags
             # still override). Mirrors the other bots: driven by sandbox.harnessEngine.
             - name: GOOGLECHATBOT_DEFAULT_HARNESS
-              value: {{ .Values.sandbox.harnessEngine | quote }}
+              value: {{ $root.Values.sandbox.harnessEngine | quote }}
+{{- if $v.slug }}
+            - name: GOOGLECHATBOT_BOT_SLUG
+              value: {{ $v.slug | quote }}
+{{- end }}
             - name: GOOGLECHATBOT_THREAD_HISTORY_LIMIT
-              value: {{ .Values.googlechatbot.threadHistoryLimit | quote }}
+              value: {{ $v.threadHistoryLimit | quote }}
             - name: GOOGLECHATBOT_ATTACHMENT_AGGREGATE_MAX_BYTES
-              value: {{ .Values.googlechatbot.attachmentAggregateMaxBytes | quote }}
+              value: {{ $v.attachmentAggregateMaxBytes | quote }}
             # Service account key for the Chat REST client (JWT OAuth2) and bot identity.
             - name: GOOGLE_SERVICE_ACCOUNT_JSON
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sGOOGLE_SERVICE_ACCOUNT_JSON" .Values.secretManager.envPrefix }}
+                  name: {{ $v.serviceAccountSecretName | default (include "centaur.secretEnvName" $root) }}
+                  key: {{ $v.serviceAccountJsonKey | default (printf "%sGOOGLE_SERVICE_ACCOUNT_JSON" $root.Values.secretManager.envPrefix) }}
             # api-rs ingress bearer token. Required, like slackbotv2's: api-rs
             # authenticates every /api route, so an unset key means 401 on
             # every session call rather than a working unauthenticated bot.
             - name: GOOGLECHATBOT_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sGOOGLECHATBOT_API_KEY" .Values.secretManager.envPrefix }}
+                  name: {{ include "centaur.secretEnvName" $root }}
+                  key: {{ printf "%sGOOGLECHATBOT_API_KEY" $root.Values.secretManager.envPrefix }}
             - name: GOOGLECHATBOT_DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sDATABASE_URL" .Values.secretManager.envPrefix }}
+                  name: {{ include "centaur.secretEnvName" $root }}
+                  key: {{ printf "%sDATABASE_URL" $root.Values.secretManager.envPrefix }}
             - name: GOOGLECHATBOT_STATE_KEY_PREFIX
-              value: {{ .Values.googlechatbot.stateKeyPrefix | quote }}
+              value: {{ $v.stateKeyPrefix | quote }}
             - name: GOOGLECHATBOT_STATE_POOL_MAX
-              value: {{ .Values.googlechatbot.statePool.max | quote }}
+              value: {{ $v.statePool.max | quote }}
             - name: GOOGLECHATBOT_STATE_POOL_IDLE_TIMEOUT_MS
-              value: {{ .Values.googlechatbot.statePool.idleTimeoutMs | quote }}
+              value: {{ $v.statePool.idleTimeoutMs | quote }}
             - name: GOOGLECHATBOT_STATE_POOL_CONNECT_TIMEOUT_MS
-              value: {{ .Values.googlechatbot.statePool.connectTimeoutMs | quote }}
+              value: {{ $v.statePool.connectTimeoutMs | quote }}
             - name: GOOGLECHATBOT_STATE_CONNECT_INITIAL_DELAY_MS
-              value: {{ .Values.googlechatbot.stateConnect.initialDelayMs | quote }}
+              value: {{ $v.stateConnect.initialDelayMs | quote }}
             - name: GOOGLECHATBOT_STATE_CONNECT_MAX_DELAY_MS
-              value: {{ .Values.googlechatbot.stateConnect.maxDelayMs | quote }}
+              value: {{ $v.stateConnect.maxDelayMs | quote }}
             - name: GOOGLECHATBOT_RECOVERY_MAX_OBLIGATION_AGE_MS
-              value: {{ .Values.googlechatbot.recovery.maxObligationAgeMs | quote }}
+              value: {{ $v.recovery.maxObligationAgeMs | quote }}
             - name: GOOGLECHATBOT_RECOVERY_FAILURE_BUDGET
-              value: {{ .Values.googlechatbot.recovery.failureBudget | quote }}
+              value: {{ $v.recovery.failureBudget | quote }}
             - name: GOOGLECHATBOT_RECOVERY_SWEEP_INTERVAL_MS
-              value: {{ .Values.googlechatbot.recovery.sweepIntervalMs | quote }}
+              value: {{ $v.recovery.sweepIntervalMs | quote }}
             # Private api-rs -> googlechatbot credential. Never forwarded to a
             # workflow or sandbox; NetworkPolicy admits api-rs only.
             - name: GOOGLECHATBOT_INTERNAL_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sGOOGLECHATBOT_INTERNAL_API_KEY" .Values.secretManager.envPrefix }}
+                  name: {{ include "centaur.secretEnvName" $root }}
+                  key: {{ printf "%sGOOGLECHATBOT_INTERNAL_API_KEY" $root.Values.secretManager.envPrefix }}
             - name: CHAT_EVENTS_PATH
-              value: {{ .Values.googlechatbot.eventsPath | quote }}
+              value: {{ $v.eventsPath | quote }}
             - name: GOOGLECHATBOT_REQUIRE_SIGNED_REQUESTS
-              value: {{ .Values.googlechatbot.requireSignedRequests | quote }}
+              value: {{ $v.requireSignedRequests | quote }}
             - name: GOOGLECHATBOT_INGRESS_MODE
-              value: {{ .Values.googlechatbot.ingressMode | quote }}
+              value: {{ $v.ingressMode | quote }}
             - name: GOOGLECHATBOT_SIGNED_REQUEST_MAX_AGE_SECONDS
-              value: {{ .Values.googlechatbot.signedRequestMaxAgeSeconds | quote }}
-{{- if .Values.googlechatbot.projectNumber }}
+              value: {{ $v.signedRequestMaxAgeSeconds | quote }}
+{{- if $v.projectNumber }}
             - name: GOOGLECHATBOT_PROJECT_NUMBER
-              value: {{ .Values.googlechatbot.projectNumber | quote }}
+              value: {{ $v.projectNumber | quote }}
 {{- end }}
-{{- if .Values.googlechatbot.webhookAudience }}
+{{- if $v.webhookAudience }}
             - name: GOOGLECHATBOT_WEBHOOK_AUDIENCE
-              value: {{ .Values.googlechatbot.webhookAudience | quote }}
+              value: {{ $v.webhookAudience | quote }}
 {{- end }}
-{{- if .Values.googlechatbot.addonServiceAccountEmail }}
+{{- if $v.addonServiceAccountEmail }}
             - name: GOOGLECHATBOT_ADDON_SERVICE_ACCOUNT_EMAIL
-              value: {{ .Values.googlechatbot.addonServiceAccountEmail | quote }}
+              value: {{ $v.addonServiceAccountEmail | quote }}
 {{- end }}
-{{- if .Values.googlechatbot.addonOauthClientId }}
+{{- if $v.addonOauthClientId }}
             - name: GOOGLECHATBOT_ADDON_OAUTH_CLIENT_ID
-              value: {{ .Values.googlechatbot.addonOauthClientId | quote }}
+              value: {{ $v.addonOauthClientId | quote }}
 {{- end }}
             - name: GOOGLECHATBOT_ALLOWED_DOMAIN
-              value: {{ .Values.googlechatbot.allowedDomain | quote }}
-{{- if .Values.googlechatbot.uploadUser }}
+              value: {{ $v.allowedDomain | quote }}
+{{- if $v.uploadUser }}
             - name: GOOGLECHATBOT_UPLOAD_USER
-              value: {{ .Values.googlechatbot.uploadUser | quote }}
+              value: {{ $v.uploadUser | quote }}
 {{- end }}
-{{- if .Values.googlechatbot.reactionReadUser }}
+{{- if $v.reactionReadUser }}
             - name: GOOGLECHATBOT_REACTION_READ_USER
-              value: {{ .Values.googlechatbot.reactionReadUser | quote }}
+              value: {{ $v.reactionReadUser | quote }}
 {{- end }}
-{{- if .Values.googlechatbot.driveDownloadUser }}
+{{- if $v.driveDownloadUser }}
             - name: GOOGLECHATBOT_DRIVE_DOWNLOAD_USER
-              value: {{ .Values.googlechatbot.driveDownloadUser | quote }}
+              value: {{ $v.driveDownloadUser | quote }}
 {{- end }}
-{{- if .Values.googlechatbot.spaceDefaults }}
+{{- if $v.spaceDefaults }}
             # Per-space default harness / model / provider / reasoning, keyed by
             # Google Chat space id. Applied below an explicit per-thread flag and
             # above the deployment/baked default, and forwarded onto the harness
             # input line so it takes effect. Mirrors slackbotv2's channelDefaults.
             - name: GOOGLECHATBOT_SPACE_DEFAULTS
-              value: {{ .Values.googlechatbot.spaceDefaults | toJson | quote }}
+              value: {{ $v.spaceDefaults | toJson | quote }}
 {{- end }}
             - name: GOOGLECHATBOT_MESSAGE_OVERRIDES_STRATEGY
-              value: {{ .Values.googlechatbot.messageOverridesStrategy.mode | quote }}
+              value: {{ $v.messageOverridesStrategy.mode | quote }}
             - name: GOOGLECHATBOT_MESSAGE_OVERRIDES_MODEL
-              value: {{ .Values.googlechatbot.messageOverridesStrategy.model | quote }}
+              value: {{ $v.messageOverridesStrategy.model | quote }}
             - name: GOOGLECHATBOT_MESSAGE_OVERRIDES_OPENAI_BASE_URL
-              value: {{ .Values.googlechatbot.messageOverridesStrategy.openaiBaseUrl | quote }}
+              value: {{ $v.messageOverridesStrategy.openaiBaseUrl | quote }}
             - name: GOOGLECHATBOT_MESSAGE_OVERRIDES_TIMEOUT_MS
-              value: {{ .Values.googlechatbot.messageOverridesStrategy.timeoutMs | quote }}
+              value: {{ $v.messageOverridesStrategy.timeoutMs | quote }}
             - name: GOOGLECHATBOT_PROACTIVITY_ENABLED
-              value: {{ .Values.googlechatbot.proactivity.enabled | quote }}
-{{- if .Values.googlechatbot.proactivity.enabled }}
-{{- if not .Values.googlechatbot.proactivity.spaces }}
+              value: {{ $v.proactivity.enabled | quote }}
+{{- if $v.proactivity.enabled }}
+{{- if not $v.proactivity.spaces }}
 {{- fail "googlechatbot.proactivity.spaces must list the exact spaces when proactivity is enabled" }}
 {{- end }}
             - name: GOOGLECHATBOT_PROACTIVITY_CLASSIFIER
-              value: {{ .Values.googlechatbot.proactivity.classifier | quote }}
+              value: {{ $v.proactivity.classifier | quote }}
             - name: GOOGLECHATBOT_PROACTIVITY_MODEL
-              value: {{ .Values.googlechatbot.proactivity.model | quote }}
+              value: {{ $v.proactivity.model | quote }}
             - name: GOOGLECHATBOT_PROACTIVITY_OPENAI_BASE_URL
-              value: {{ .Values.googlechatbot.proactivity.openaiBaseUrl | quote }}
+              value: {{ $v.proactivity.openaiBaseUrl | quote }}
             - name: GOOGLECHATBOT_PROACTIVITY_SPACES
-              value: {{ join "," .Values.googlechatbot.proactivity.spaces | quote }}
+              value: {{ join "," $v.proactivity.spaces | quote }}
             - name: GOOGLECHATBOT_PROACTIVITY_TIMEOUT_MS
-              value: {{ .Values.googlechatbot.proactivity.timeoutMs | quote }}
+              value: {{ $v.proactivity.timeoutMs | quote }}
             - name: GOOGLECHATBOT_PROACTIVITY_POLL_INTERVAL_MS
-              value: {{ .Values.googlechatbot.proactivity.pollIntervalMs | quote }}
+              value: {{ $v.proactivity.pollIntervalMs | quote }}
 {{- if $proactivityRules }}
             - name: GOOGLECHATBOT_PROACTIVITY_RULES_DIR
               value: /etc/googlechatbot/proactivity-rules
 {{- end }}
 {{- end }}
-{{- if .Values.googlechatbot.reactionActorUser }}
+{{- if $v.reactionActorUser }}
             - name: GOOGLECHATBOT_REACTION_ACTOR_USER
-              value: {{ .Values.googlechatbot.reactionActorUser | quote }}
+              value: {{ $v.reactionActorUser | quote }}
             - name: GOOGLECHATBOT_ACK_REACTION
-              value: {{ .Values.googlechatbot.ackReaction | quote }}
+              value: {{ $v.ackReaction | quote }}
 {{- end }}
             - name: GOOGLECHATBOT_SHUTDOWN_DRAIN_MS
-              value: {{ .Values.googlechatbot.shutdown.drainMs | quote }}
+              value: {{ $v.shutdown.drainMs | quote }}
             - name: GOOGLECHATBOT_RESPONSE_METADATA_MODE
-              value: {{ .Values.googlechatbot.responseMetadataMode | quote }}
+              value: {{ $v.responseMetadataMode | quote }}
             - name: GOOGLECHATBOT_RESPONSE_SERVICE_TIER_ENABLED
-              value: {{ .Values.googlechatbot.responseServiceTierEnabled | quote }}
+              value: {{ $v.responseServiceTierEnabled | quote }}
             # Shared with slackbotv2: same OPENAI_API_KEY secret key, optional so
             # a deployment without it still starts (llm mode then no-ops).
             - name: OPENAI_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sOPENAI_API_KEY" .Values.secretManager.envPrefix }}
+                  name: {{ include "centaur.secretEnvName" $root }}
+                  key: {{ printf "%sOPENAI_API_KEY" $root.Values.secretManager.envPrefix }}
                   optional: true
 {{- range $name := tuple "CLAUDE_MODEL" "CODEX_MODEL" "CODEX_MODEL_REASONING_EFFORT" "CENTAUR_PI_MODEL" "CENTAUR_OMP_MODEL" }}
-{{- if and (hasKey $.Values.sandbox.extraEnv $name) (not (hasKey $.Values.googlechatbot.extraEnv $name)) }}
+{{- if and (hasKey $root.Values.sandbox.extraEnv $name) (not (hasKey $v.extraEnv $name)) }}
             # Mirror the deployer's harness default-model override
             # (sandbox.extraEnv) so the Chat Console-link line names the model
             # sandboxes actually run. googlechatbot.extraEnv wins if it sets the
             # same variable.
             - name: {{ $name }}
-              value: {{ index $.Values.sandbox.extraEnv $name | toString | quote }}
+              value: {{ index $root.Values.sandbox.extraEnv $name | toString | quote }}
 {{- end }}
 {{- end }}
-{{- range $name, $value := .Values.googlechatbot.extraEnv }}
+{{- range $name, $value := $v.extraEnv }}
             - name: {{ $name }}
               value: {{ $value | quote }}
 {{- end }}
           envFrom:
             - secretRef:
-                name: {{ include "centaur.secretEnvName" . }}
+                name: {{ include "centaur.secretEnvName" $root }}
           ports:
             - containerPort: 3002
               name: http
@@ -281,9 +307,9 @@ spec:
               port: 3002
             timeoutSeconds: 5
           securityContext:
-{{ toYaml .Values.containerSecurityContext | nindent 12 }}
+{{ toYaml $root.Values.containerSecurityContext | nindent 12 }}
           resources:
-{{ toYaml .Values.googlechatbot.resources | nindent 12 }}
+{{ toYaml $v.resources | nindent 12 }}
 {{- if $proactivityRules }}
           volumeMounts:
             - name: proactivity-rules
@@ -292,54 +318,54 @@ spec:
       volumes:
         - name: proactivity-rules
           configMap:
-            name: {{ include "centaur.componentName" (dict "root" . "component" "googlechatbot") }}-proactivity-rules
+            name: {{ include "centaur.componentName" (dict "root" $root "component" $component) }}-proactivity-rules
 {{- end }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "centaur.componentName" (dict "root" . "component" "googlechatbot") }}
+  name: {{ include "centaur.componentName" (dict "root" $root "component" $component) }}
   labels:
-{{ include "centaur.componentLabels" (dict "root" . "component" "googlechatbot") | nindent 4 }}
+{{ include "centaur.componentLabels" (dict "root" $root "component" $component) | nindent 4 }}
 spec:
   selector:
-{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "googlechatbot") | nindent 4 }}
+{{ include "centaur.componentSelectorLabels" (dict "root" $root "component" $component) | nindent 4 }}
   ports:
     - name: http
       port: 3002
       targetPort: 3002
-{{- if .Values.googlechatbot.ingress.enabled }}
+{{- if $v.ingress.enabled }}
 ---
 # Dedicated public ingress for the Google Chat webhook. Separate from the
 # slackbotv2 ingress (which owns "/") so Google Chat can POST to its own host.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: {{ include "centaur.componentName" (dict "root" . "component" "googlechatbot") }}
+  name: {{ include "centaur.componentName" (dict "root" $root "component" $component) }}
   labels:
-{{ include "centaur.componentLabels" (dict "root" . "component" "googlechatbot") | nindent 4 }}
-  {{- with .Values.googlechatbot.ingress.annotations }}
+{{ include "centaur.componentLabels" (dict "root" $root "component" $component) | nindent 4 }}
+  {{- with $v.ingress.annotations }}
   annotations:
 {{ toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  {{- with .Values.googlechatbot.ingress.className }}
+  {{- with $v.ingress.className }}
   ingressClassName: {{ . }}
   {{- end }}
   rules:
-    - {{- if .Values.googlechatbot.ingress.host }}
-      host: {{ .Values.googlechatbot.ingress.host | quote }}
+    - {{- if $v.ingress.host }}
+      host: {{ $v.ingress.host | quote }}
       {{- end }}
       http:
         paths:
-          - path: {{ .Values.googlechatbot.eventsPath | quote }}
+          - path: {{ $v.eventsPath | quote }}
             pathType: Prefix
             backend:
               service:
-                name: {{ include "centaur.componentName" (dict "root" . "component" "googlechatbot") }}
+                name: {{ include "centaur.componentName" (dict "root" $root "component" $component) }}
                 port:
                   number: 3002
-  {{- with .Values.googlechatbot.ingress.tls }}
+  {{- with $v.ingress.tls }}
   tls:
 {{ toYaml . | nindent 4 }}
   {{- end }}
