@@ -49,8 +49,9 @@ function BotDetail() {
     bot.allowed_roles.map((r) => r.id),
   );
   const [enabled, setEnabled] = useState(bot.enabled);
-  const [slackAppId, setSlackAppId] = useState(bot.slack_app_id);
-  const [slackBotUserId, setSlackBotUserId] = useState(bot.slack_bot_user_id);
+  const [slackAppId, setSlackAppId] = useState(bot.slack_app_id ?? "");
+  const [slackBotUserId, setSlackBotUserId] = useState(bot.slack_bot_user_id ?? "");
+  const isSlack = bot.platform === "slack";
   const [slackBotToken, setSlackBotToken] = useState("");
   const [slackSigningSecret, setSlackSigningSecret] = useState("");
   const [saving, setSaving] = useState(false);
@@ -124,7 +125,7 @@ function BotDetail() {
       <BackLink to="/console/bots">Bots</BackLink>
       <PageHeader
         title={bot.name}
-        subtitle={`@${bot.slug} · Principal ${bot.principal_foreign_id}`}
+        subtitle={`@${bot.slug} · ${isSlack ? "Slack" : "Google Chat"} · Principal ${bot.principal_foreign_id}`}
         actions={
           <div className="flex items-center gap-2">
             <Badge variant={bot.enabled ? "outline" : "secondary"}>
@@ -147,7 +148,7 @@ function BotDetail() {
 
       {error && <ErrorAlert>{error}</ErrorAlert>}
 
-      <Card className="p-6 space-y-4">
+      {isSlack && <Card className="p-6 space-y-4">
         <div>
           <h2 className="text-base font-semibold">Slack App</h2>
           <p className="text-sm text-muted-foreground">
@@ -199,7 +200,7 @@ function BotDetail() {
           </div>
           <div className="flex items-center justify-between gap-2">
             <a
-              href={`https://api.slack.com/apps/${encodeURIComponent(bot.slack_app_id)}`}
+              href={`https://api.slack.com/apps/${encodeURIComponent(bot.slack_app_id ?? "")}`}
               target="_blank"
               rel="noreferrer"
               className="text-xs text-primary hover:underline"
@@ -211,7 +212,7 @@ function BotDetail() {
             </Button>
           </div>
         </form>
-      </Card>
+      </Card>}
 
       <form onSubmit={onSaveSettings} className="space-y-6">
         <Card className="p-6 space-y-4">
@@ -270,7 +271,7 @@ function BotDetail() {
                     checked={accessMode === "everyone"}
                     onChange={() => setAccessMode("everyone")}
                   />
-                  Everyone in Slack
+                  Everyone in {isSlack ? "Slack" : "Google Chat"}
                 </label>
                 <label className="flex items-center gap-2 text-sm">
                   <input

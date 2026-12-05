@@ -11,11 +11,18 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useRoleList } from "@/features/roles/api";
 import { errorMessage } from "@/lib/api";
 
-import { createBot, type BotThinkingLevel } from "../api";
+import { BOT_PLATFORMS, createBot, type BotPlatform, type BotThinkingLevel } from "../api";
 import { BotModelFields } from "../bot-model-fields";
 
 function slugify(value: string): string {
@@ -48,6 +55,9 @@ function BotNew() {
   const [systemPrompt, setSystemPrompt] = useState("");
   const [model, setModel] = useState<string | null>(null);
   const [thinkingLevel, setThinkingLevel] = useState<BotThinkingLevel | null>(null);
+  const [platform, setPlatform] = useState<BotPlatform>("slack");
+  const isSlack = platform === "slack";
+  const platformLabel = isSlack ? "Slack" : "Google Chat";
   const [accessMode, setAccessMode] = useState<"everyone" | "roles">("roles");
   const [selectedRoleIds, setSelectedRoleIds] = useState<string[]>([]);
   const [slackAppId, setSlackAppId] = useState("");
@@ -77,12 +87,17 @@ function BotNew() {
         system_prompt: systemPrompt.trim() || null,
         model,
         thinking_level: thinkingLevel,
+        platform,
         access_mode: accessMode,
         allowed_role_ids: accessMode === "roles" ? selectedRoleIds : [],
-        slack_app_id: slackAppId.trim(),
-        slack_bot_user_id: slackBotUserId.trim(),
-        slack_bot_token: token,
-        slack_signing_secret: secret,
+        ...(isSlack
+          ? {
+              slack_app_id: slackAppId.trim(),
+              slack_bot_user_id: slackBotUserId.trim(),
+              slack_bot_token: token,
+              slack_signing_secret: secret,
+            }
+          : {}),
         enabled: true,
       });
       toast.success(`Bot "${bot.name}" created.`);
@@ -101,7 +116,7 @@ function BotNew() {
       <BackLink to="/console/bots">Bots</BackLink>
       <PageHeader
         title="New bot"
-        subtitle="Connects a Slack app to a dedicated principal and prompt."
+        subtitle="Connects a Slack or Google Chat app to a dedicated principal and prompt."
       />
 
       {error && <ErrorAlert>{error}</ErrorAlert>}
@@ -115,6 +130,22 @@ function BotNew() {
             </p>
           </div>
           <div className="space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="bot-platform">Platform</Label>
+              <Select value={platform} onValueChange={(value) => setPlatform(value as BotPlatform)}>
+                <SelectTrigger id="bot-platform" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {BOT_PLATFORMS.map((option) => (
+                    <SelectItem key={option.value} value={option.value}>
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
             <div className="space-y-1.5">
               <Label htmlFor="bot-name">Name</Label>
               <Input
@@ -144,7 +175,15 @@ function BotNew() {
                 }}
               />
               <p className="text-xs text-muted-foreground">
-                Used in the webhook path (<code className="font-mono">/api/webhooks/slack/bots/{slug || "slug"}</code>) and principal ID (<code className="font-mono">bot-{slug || "slug"}</code>).
+                {isSlack ? (
+                  <>
+                    Used in the webhook path (<code className="font-mono">/api/webhooks/slack/bots/{slug || "slug"}</code>) and principal ID (<code className="font-mono">bot-{slug || "slug"}</code>).
+                  </>
+                ) : (
+                  <>
+                    Must match the Google Chat bot deployment&apos;s slug. Used in thread keys (<code className="font-mono">chat:bot:{slug || "slug"}:…</code>) and principal ID (<code className="font-mono">bot-{slug || "slug"}</code>).
+                  </>
+                )}
               </p>
             </div>
 
@@ -183,7 +222,7 @@ function BotNew() {
           <div>
             <h2 className="text-base font-semibold">Who can invoke this bot</h2>
             <p className="text-sm text-muted-foreground">
-              Choose whether anyone in Slack can invoke this bot, or only principals holding one of the selected roles.
+              Choose whether anyone in {platformLabel} can invoke this bot, or only principals holding one of the selected roles.
             </p>
           </div>
           <div className="space-y-4">
@@ -195,7 +234,7 @@ function BotNew() {
                   checked={accessMode === "everyone"}
                   onChange={() => setAccessMode("everyone")}
                 />
-                Everyone in Slack
+                Everyone in {platformLabel}
               </label>
               <label className="flex items-center gap-2 text-sm">
                 <input
@@ -232,7 +271,7 @@ function BotNew() {
           </div>
         </Card>
 
-        <Card className="p-6 space-y-4">
+        {isSlack && <Card className="p-6 space-y-4">
           <div>
             <h2 className="text-base font-semibold">Slack App</h2>
             <p className="text-sm text-muted-foreground">
@@ -286,7 +325,7 @@ function BotNew() {
               />
             </div>
           </div>
-        </Card>
+        </Card>}
 
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" onClick={() => navigate("/console/bots")}>

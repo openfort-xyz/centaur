@@ -1554,6 +1554,22 @@ Returns `201`. The plaintext `token` is included **only** in this create respons
 | `GET`    | `/api/v1/api_keys/:id` | Fetch one (no token). |
 | `DELETE` | `/api/v1/api_keys/:id` | Revoke (soft delete). Returns `204`. Revoking the key used for the current request returns `422` with `"cannot revoke the API key used for this request"`. |
 
+## Bots
+
+Named bots answer on Slack or Google Chat with their own system prompt, optional pinned `model` and `thinking_level`, and a dedicated `bot-<slug>` principal that their sessions run as. Bot IDs use the `bot_` prefix; every endpoint takes the OID or the slug and requires an active admin.
+
+`platform` is `slack` (the default) or `google_chat` and cannot be changed after creation. Slack bots require `slack_app_id`, `slack_bot_user_id`, `slack_bot_token`, and `slack_signing_secret`; the token and secret are stored encrypted and never returned. Google Chat bots take no app credentials: the Chat app's service account lives in its bot deployment, which must be configured with the same slug. Slack fields sent for a Google Chat bot are ignored.
+
+`access_mode` is `everyone` or `roles`. With `roles`, a caller may invoke the bot only when a principal involved in the turn holds one of `allowed_role_ids` (role OIDs or foreign IDs): on Slack the user's `slack_dm` principal or the channel's principal, on Google Chat the verified requester's `gchat_user` principal or the space's principal.
+
+| Method | Path | Notes |
+| ------ | ---- | ----- |
+| `GET` | `/api/v1/console/bots` | List bots. |
+| `GET` | `/api/v1/console/bots/:id` | Read one bot. |
+| `POST` | `/api/v1/console/bots` | Create from `data.slug`, `data.name`, `data.platform`, and optional `data.description`, `data.system_prompt`, `data.model`, `data.thinking_level`, `data.access_mode` (default `roles`), `data.allowed_role_ids`, `data.enabled` (default `true`), plus the Slack fields for a Slack bot. |
+| `PATCH` | `/api/v1/console/bots/:id` | Update any supplied field except `slug` and `platform`. An empty Slack token or secret keeps the stored value. |
+| `DELETE` | `/api/v1/console/bots/:id` | Delete the bot and its principal. Returns `204`. |
+
 ## Scheduled Tasks
 
 Tasks run one agent prompt and deliver the result to Slack. api-rs runs them, on schedule and on demand. A task may have a five-field cron schedule in Pacific Time: each field takes numbers, `*`, ranges (`1-5`), steps on `*` or a range (`*/15`, `9-17/2`), and comma-separated lists, and the month and weekday fields also take three-letter names (`jan`, `mon-fri`). Sunday is `0` or `7`. When both day fields are restricted, a day matching either runs. Seconds, `@daily`-style shortcuts, `L`, `#`, `?`, and wrapping ranges such as `fri-mon` are rejected with `422` on `cron_expression`. Omitting `cron_expression` or sending `null` or an empty string makes it manual-only. Task IDs use the `tsk_` prefix. The `delivery_channel` can be a Slack channel ID available to the task author, or the special value `dm`, which resolves to the linked user's Slack direct message when the task is created or updated.
