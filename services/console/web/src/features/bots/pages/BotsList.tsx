@@ -74,15 +74,18 @@ const columns: Column<Bot>[] = [
       ),
   },
   {
-    id: "slack",
-    header: "Slack App",
+    id: "platform",
+    header: "Platform",
     className: "font-mono text-xs whitespace-nowrap",
-    cell: (bot) => (
-      <div>
-        <div>{bot.slack_app_id}</div>
-        <div className="text-muted-foreground">{bot.slack_bot_user_id}</div>
-      </div>
-    ),
+    cell: (bot) =>
+      bot.platform === "slack" ? (
+        <div>
+          <div>Slack · {bot.slack_app_id}</div>
+          <div className="text-muted-foreground">{bot.slack_bot_user_id}</div>
+        </div>
+      ) : (
+        <div>Google Chat</div>
+      ),
   },
   {
     id: "status",

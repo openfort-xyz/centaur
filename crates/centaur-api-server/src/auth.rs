@@ -676,12 +676,13 @@ const INGRESS_SPECS: &[IngressSpec] = &[
         platform_prefixes: &["teams:"],
         workflow_events: false,
     },
-    // Google Chat keys always include `spaces:`. Bare `chat:C…` keys belong
-    // to the legacy Slack-compatible adapter and stay out of this caller's scope.
+    // Google Chat keys always include `spaces:`, after `chat:bot:<slug>:` for a
+    // named bot. Bare `chat:C…` keys belong to the legacy Slack-compatible
+    // adapter and stay out of this caller's scope.
     IngressSpec {
         env_var: "GOOGLECHATBOT_API_KEY",
         identity: "googlechatbot",
-        platform_prefixes: &["chat:spaces:"],
+        platform_prefixes: &["chat:spaces:", "chat:bot:"],
         workflow_events: true,
     },
 ];
@@ -908,6 +909,26 @@ mod tests {
         for thread_key in ["slack:C123:1.2", "githubx:acme/repo:7"] {
             assert!(
                 !thread_key_matches_platform(githubbot.platform_prefixes, thread_key),
+                "{thread_key}"
+            );
+        }
+    }
+
+    #[test]
+    fn googlechatbot_ingress_admits_space_and_named_bot_keys_only() {
+        let googlechatbot = INGRESS_SPECS
+            .iter()
+            .find(|spec| spec.identity == "googlechatbot")
+            .expect("googlechatbot ingress spec");
+        for (thread_key, admitted) in [
+            ("chat:spaces:AAAA:spaces:AAAA:threads:T", true),
+            ("chat:bot:helper:spaces:AAAA:spaces:AAAA:threads:T", true),
+            ("chat:C123:1.2", false),
+            ("slack:bot:helper:C1:1.2", false),
+        ] {
+            assert_eq!(
+                thread_key_matches_platform(googlechatbot.platform_prefixes, thread_key),
+                admitted,
                 "{thread_key}"
             );
         }

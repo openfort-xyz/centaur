@@ -1,6 +1,7 @@
-//! Console's bots area: named Slack bots backed by Centaur brain + Code Mode,
-//! each with its own prompt, dedicated principal, encrypted Slack app
-//! credentials, and role-based invocation policy.
+//! Console's bots area: named Slack and Google Chat bots backed by Centaur
+//! brain + Code Mode, each with its own prompt, dedicated principal, and
+//! role-based invocation policy. Slack bots also carry encrypted Slack app
+//! credentials; Google Chat app credentials live in the bot deployment.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +17,9 @@ use crate::validation::rules::matches;
 use crate::{FieldErrors, Result};
 
 pub const BOT_ACCESS_MODES: &[&str] = &["everyone", "roles"];
+pub const BOT_PLATFORM_SLACK: &str = "slack";
+pub const BOT_PLATFORM_GOOGLE_CHAT: &str = "google_chat";
+pub const BOT_PLATFORMS: &[&str] = &[BOT_PLATFORM_SLACK, BOT_PLATFORM_GOOGLE_CHAT];
 pub const BOT_THINKING_LEVELS: &[&str] =
     &["none", "low", "medium", "high", "xhigh", "max", "ultra"];
 pub const BOT_SLUG_PATTERN: &str = r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$";
@@ -23,7 +27,7 @@ pub const BOT_SYSTEM_PROMPT_MAX_BYTES: usize = 32 * 1024;
 pub const BOT_MODEL_MAX_CHARS: usize = 128;
 
 const BOT_COLUMNS: &str = "id, slug, name, description, principal_id, system_prompt, \
-    model, thinking_level, \
+    model, thinking_level, platform, \
     access_mode, slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret, \
     enabled, created_by_id, created_at, updated_at";
 
@@ -78,11 +82,12 @@ pub struct BotRow {
     pub system_prompt: Option<String>,
     pub model: Option<String>,
     pub thinking_level: Option<String>,
+    pub platform: String,
     pub access_mode: String,
-    pub slack_app_id: String,
-    pub slack_bot_user_id: String,
-    pub slack_bot_token: String,
-    pub slack_signing_secret: String,
+    pub slack_app_id: Option<String>,
+    pub slack_bot_user_id: Option<String>,
+    pub slack_bot_token: Option<String>,
+    pub slack_signing_secret: Option<String>,
     pub enabled: bool,
     pub created_by_id: Option<i64>,
     pub created_at: PrimitiveDateTime,
@@ -108,10 +113,11 @@ pub struct BotPayload {
     pub system_prompt: Option<String>,
     pub model: Option<String>,
     pub thinking_level: Option<String>,
+    pub platform: String,
     pub access_mode: String,
     pub allowed_roles: Vec<BotRoleRef>,
-    pub slack_app_id: String,
-    pub slack_bot_user_id: String,
+    pub slack_app_id: Option<String>,
+    pub slack_bot_user_id: Option<String>,
     pub enabled: bool,
     #[serde(with = "crate::timestamp::primitive")]
     pub created_at: PrimitiveDateTime,
@@ -146,18 +152,21 @@ pub struct BotSessionRuntime {
     pub system_prompt: Option<String>,
     pub model: Option<String>,
     pub thinking_level: Option<String>,
+    pub platform: String,
     pub access_mode: String,
     pub allowed_role_ids: Vec<i64>,
     pub enabled: bool,
 }
 
+/// Console roles held by a bot caller: the acting user's principal and the
+/// conversation's (Slack channel or Google Chat space) principal.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SlackCallerRoles {
+pub struct BotCallerRoles {
     pub user_role_ids: Vec<i64>,
     pub channel_role_ids: Vec<i64>,
 }
 
-impl SlackCallerRoles {
+impl BotCallerRoles {
     /// Whether this caller may invoke a bot with `access_mode` and `allowed_role_ids`.
     pub fn is_allowed(&self, access_mode: &str, allowed_role_ids: &[i64]) -> bool {
         if access_mode == "everyone" {
@@ -180,6 +189,7 @@ pub struct CreateBotInput {
     pub system_prompt: Option<String>,
     pub model: Option<String>,
     pub thinking_level: Option<String>,
+    pub platform: String,
     pub access_mode: String,
     pub allowed_role_ids: Vec<i64>,
     pub slack_app_id: String,
@@ -290,6 +300,12 @@ fn validate_thinking_level(level: Option<&str>, errors: &mut FieldErrors) {
     }
 }
 
+fn validate_platform(platform: &str, errors: &mut FieldErrors) {
+    if !BOT_PLATFORMS.contains(&platform) {
+        errors.add("platform", "is not included in the list");
+    }
+}
+
 fn validate_required_field(field: &'static str, value: &str, errors: &mut FieldErrors) {
     if value.trim().is_empty() {
         errors.add(field, "can't be blank");
@@ -334,7 +350,12 @@ pub async fn resolve_bot_slack_token(pool: &PgPool, ident: &str) -> BotResult<St
     if !row.enabled {
         return Err(BotError::BadRequest(format!("bot {ident:?} is disabled")));
     }
-    let token = encryption::decrypt(&row.slack_bot_token)?;
+    let Some(encrypted_token) = row.slack_bot_token.as_deref() else {
+        return Err(BotError::BadRequest(format!(
+            "bot {ident:?} is not a Slack bot"
+        )));
+    };
+    let token = encryption::decrypt(encrypted_token)?;
     if token.trim().is_empty() {
         return Err(BotError::Internal(format!(
             "bot {ident:?} has an empty Slack bot token"
@@ -374,6 +395,7 @@ pub async fn create_bot(
     let model = clean_optional(input.model);
     let thinking_level = clean_optional(input.thinking_level).map(|s| s.to_ascii_lowercase());
     let access_mode = input.access_mode.trim().to_owned();
+    let platform = input.platform.trim().to_owned();
     let slack_app_id = input.slack_app_id.trim().to_owned();
     let slack_bot_user_id = input.slack_bot_user_id.trim().to_owned();
     let slack_bot_token = input.slack_bot_token.trim().to_owned();
@@ -386,10 +408,14 @@ pub async fn create_bot(
     validate_system_prompt(system_prompt.as_deref(), &mut errors);
     validate_model(model.as_deref(), &mut errors);
     validate_thinking_level(thinking_level.as_deref(), &mut errors);
-    validate_required_field("slack_app_id", &slack_app_id, &mut errors);
-    validate_required_field("slack_bot_user_id", &slack_bot_user_id, &mut errors);
-    validate_required_field("slack_bot_token", &slack_bot_token, &mut errors);
-    validate_required_field("slack_signing_secret", &slack_signing_secret, &mut errors);
+    validate_platform(&platform, &mut errors);
+    let is_slack = platform == BOT_PLATFORM_SLACK;
+    if is_slack {
+        validate_required_field("slack_app_id", &slack_app_id, &mut errors);
+        validate_required_field("slack_bot_user_id", &slack_bot_user_id, &mut errors);
+        validate_required_field("slack_bot_token", &slack_bot_token, &mut errors);
+        validate_required_field("slack_signing_secret", &slack_signing_secret, &mut errors);
+    }
 
     let existing_slug: Option<i64> =
         sqlx::query_scalar("SELECT id FROM public.bots WHERE slug = $1")
@@ -416,8 +442,16 @@ pub async fn create_bot(
         return Err(BotError::Validation(errors));
     }
 
-    let encrypted_token = encryption::encrypt(&slack_bot_token)?;
-    let encrypted_secret = encryption::encrypt(&slack_signing_secret)?;
+    let (slack_app_id, slack_bot_user_id, encrypted_token, encrypted_secret) = if is_slack {
+        (
+            Some(slack_app_id),
+            Some(slack_bot_user_id),
+            Some(encryption::encrypt(&slack_bot_token)?),
+            Some(encryption::encrypt(&slack_signing_secret)?),
+        )
+    } else {
+        (None, None, None, None)
+    };
 
     let principal_write = PrincipalWrite {
         foreign_id: Some(foreign_id.clone()),
@@ -437,8 +471,8 @@ pub async fn create_bot(
         "INSERT INTO public.bots (
             slug, name, description, principal_id, system_prompt, model, thinking_level,
             access_mode, slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret,
-            enabled, created_by_id, created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+            enabled, created_by_id, created_at, updated_at, platform
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
          RETURNING {BOT_COLUMNS}"
     ))
     .bind(&slug)
@@ -457,6 +491,7 @@ pub async fn create_bot(
     .bind(created_by)
     .bind(now)
     .bind(now)
+    .bind(&platform)
     .fetch_one(&mut *tx)
     .await?;
     replace_allowed_roles(&mut tx, row.id, &allowed_role_ids, now).await?;
@@ -519,19 +554,20 @@ pub async fn update_bot(
         }
         None => existing.access_mode.clone(),
     };
-    let slack_app_id = match input.slack_app_id {
+    let is_slack = existing.platform == BOT_PLATFORM_SLACK;
+    let slack_app_id = match input.slack_app_id.filter(|_| is_slack) {
         Some(value) => {
             let trimmed = value.trim().to_owned();
             validate_required_field("slack_app_id", &trimmed, &mut errors);
-            trimmed
+            Some(trimmed)
         }
         None => existing.slack_app_id.clone(),
     };
-    let slack_bot_user_id = match input.slack_bot_user_id {
+    let slack_bot_user_id = match input.slack_bot_user_id.filter(|_| is_slack) {
         Some(value) => {
             let trimmed = value.trim().to_owned();
             validate_required_field("slack_bot_user_id", &trimmed, &mut errors);
-            trimmed
+            Some(trimmed)
         }
         None => existing.slack_bot_user_id.clone(),
     };
@@ -547,11 +583,15 @@ pub async fn update_bot(
     }
 
     let slack_bot_token = match input.slack_bot_token.as_deref().map(str::trim) {
-        Some(plaintext) if !plaintext.is_empty() => encryption::encrypt(plaintext)?,
+        Some(plaintext) if is_slack && !plaintext.is_empty() => {
+            Some(encryption::encrypt(plaintext)?)
+        }
         _ => existing.slack_bot_token.clone(),
     };
     let slack_signing_secret = match input.slack_signing_secret.as_deref().map(str::trim) {
-        Some(plaintext) if !plaintext.is_empty() => encryption::encrypt(plaintext)?,
+        Some(plaintext) if is_slack && !plaintext.is_empty() => {
+            Some(encryption::encrypt(plaintext)?)
+        }
         _ => existing.slack_signing_secret.clone(),
     };
 
@@ -615,11 +655,11 @@ pub async fn delete_bot(pool: &PgPool, ident: &str) -> BotResult<()> {
     Ok(())
 }
 
-/// Active bots with decrypted Slack credentials for `slackbotv2`.
+/// Active Slack bots with decrypted Slack credentials for `slackbotv2`.
 pub async fn list_active_slack_bots(pool: &PgPool) -> Result<Vec<BotSlackRuntime>> {
     let rows: Vec<BotRow> = sqlx::query_as(&format!(
         "SELECT {BOT_COLUMNS} FROM public.bots
-         WHERE enabled = true
+         WHERE enabled = true AND platform = 'slack'
          ORDER BY id ASC"
     ))
     .fetch_all(pool)
@@ -630,10 +670,18 @@ pub async fn list_active_slack_bots(pool: &PgPool) -> Result<Vec<BotSlackRuntime
     let principals = load_principals_map(pool, &rows).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let Ok(bot_token) = encryption::decrypt(&row.slack_bot_token) else {
+        let (Some(app_id), Some(bot_user_id), Some(token), Some(secret)) = (
+            row.slack_app_id,
+            row.slack_bot_user_id,
+            row.slack_bot_token,
+            row.slack_signing_secret,
+        ) else {
             continue;
         };
-        let Ok(signing_secret) = encryption::decrypt(&row.slack_signing_secret) else {
+        let Ok(bot_token) = encryption::decrypt(&token) else {
+            continue;
+        };
+        let Ok(signing_secret) = encryption::decrypt(&secret) else {
             continue;
         };
         let principal = principals.get(&row.principal_id);
@@ -646,8 +694,8 @@ pub async fn list_active_slack_bots(pool: &PgPool) -> Result<Vec<BotSlackRuntime
             name: row.name,
             bot_token,
             signing_secret,
-            bot_user_id: row.slack_bot_user_id,
-            app_id: row.slack_app_id,
+            bot_user_id,
+            app_id,
             principal_id: PrincipalModel::oid(row.principal_id),
             principal_foreign_id,
         });
@@ -694,6 +742,7 @@ pub async fn find_bot_runtime_by_slug(
         system_prompt: row.system_prompt,
         model: row.model,
         thinking_level: row.thinking_level,
+        platform: row.platform,
         access_mode: row.access_mode,
         allowed_role_ids,
         enabled: row.enabled,
@@ -710,8 +759,8 @@ pub async fn resolve_slack_caller_roles(
     slack_team_id: Option<&str>,
     slack_user_id: Option<&str>,
     slack_channel_id: Option<&str>,
-) -> Result<SlackCallerRoles> {
-    let mut roles = SlackCallerRoles::default();
+) -> Result<BotCallerRoles> {
+    let mut roles = BotCallerRoles::default();
     let Some(team_id) = slack_team_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(roles);
     };
@@ -754,6 +803,25 @@ pub async fn resolve_slack_caller_roles(
     }
 
     Ok(roles)
+}
+
+/// Resolve the Console roles held by principals identified by `prn_...` OIDs.
+pub async fn principal_role_ids(pool: &PgPool, principal_oids: &[&str]) -> Result<Vec<i64>> {
+    let ids: Vec<i64> = principal_oids
+        .iter()
+        .filter_map(|oid| PrincipalModel::decode_oid(oid))
+        .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT role_id FROM public.principal_roles
+         WHERE principal_id = ANY($1)
+         ORDER BY role_id ASC",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?)
 }
 
 async fn validate_role_ids(
@@ -863,6 +931,7 @@ async fn hydrate_payloads(pool: &PgPool, rows: Vec<BotRow>) -> Result<Vec<BotPay
                 system_prompt: row.system_prompt,
                 model: row.model,
                 thinking_level: row.thinking_level,
+                platform: row.platform,
                 access_mode: row.access_mode,
                 allowed_roles: roles_by_bot.remove(&row.id).unwrap_or_default(),
                 slack_app_id: row.slack_app_id,
@@ -881,7 +950,7 @@ mod tests {
 
     #[test]
     fn caller_roles_allow_everyone_regardless_of_roles() {
-        let caller = SlackCallerRoles::default();
+        let caller = BotCallerRoles::default();
         assert!(caller.is_allowed("everyone", &[]));
         assert!(!caller.is_allowed("roles", &[]));
         assert!(!caller.is_allowed("roles", &[10, 20]));
@@ -889,14 +958,14 @@ mod tests {
 
     #[test]
     fn caller_roles_allow_matching_user_or_channel_role() {
-        let user_only = SlackCallerRoles {
+        let user_only = BotCallerRoles {
             user_role_ids: vec![10],
             channel_role_ids: vec![],
         };
         assert!(user_only.is_allowed("roles", &[10, 20]));
         assert!(!user_only.is_allowed("roles", &[30]));
 
-        let channel_only = SlackCallerRoles {
+        let channel_only = BotCallerRoles {
             user_role_ids: vec![],
             channel_role_ids: vec![20],
         };

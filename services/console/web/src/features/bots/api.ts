@@ -28,6 +28,13 @@ export const BOT_MODELS = [
   { value: "gemini-4-neon", label: "Gemini 4 Neon" },
 ] as const;
 
+export const BOT_PLATFORMS = [
+  { value: "slack", label: "Slack" },
+  { value: "google_chat", label: "Google Chat" },
+] as const;
+
+export type BotPlatform = (typeof BOT_PLATFORMS)[number]["value"];
+
 export interface BotRoleRef {
   id: string;
   foreign_id: string | null;
@@ -45,10 +52,11 @@ export interface Bot {
   system_prompt: string | null;
   model: string | null;
   thinking_level: BotThinkingLevel | null;
+  platform: BotPlatform;
   access_mode: "everyone" | "roles";
   allowed_roles: BotRoleRef[];
-  slack_app_id: string;
-  slack_bot_user_id: string;
+  slack_app_id: string | null;
+  slack_bot_user_id: string | null;
   enabled: boolean;
   created_at: string;
   updated_at: string;
@@ -61,12 +69,13 @@ export interface CreateBotPayload {
   system_prompt?: string | null;
   model?: string | null;
   thinking_level?: BotThinkingLevel | null;
+  platform: BotPlatform;
   access_mode: "everyone" | "roles";
   allowed_role_ids: string[];
-  slack_app_id: string;
-  slack_bot_user_id: string;
-  slack_bot_token: string;
-  slack_signing_secret: string;
+  slack_app_id?: string;
+  slack_bot_user_id?: string;
+  slack_bot_token?: string;
+  slack_signing_secret?: string;
   enabled?: boolean;
 }
 

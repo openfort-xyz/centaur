@@ -154,6 +154,13 @@ impl SessionPrincipalRegistrar for SessionRegistrar {
     }
 }
 
+/// OIDs of the principals a turn's metadata names, when they already exist.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TurnPrincipals {
+    pub requester: Option<String>,
+    pub conversation: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SessionPrincipalAdmission {
     #[default]
@@ -872,6 +879,33 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
     ) -> Result<Option<String>, SessionRuntimeError> {
         Ok(self.store.get_session_title(thread_key).await?)
+    }
+
+    /// Look up the requester and conversation principals a turn's metadata
+    /// names without creating either.
+    pub async fn existing_turn_principals(
+        &self,
+        thread_key: &ThreadKey,
+        metadata: Option<&Value>,
+    ) -> Result<TurnPrincipals, SessionRuntimeError> {
+        let requester = self
+            .iron_control
+            .register_requester(thread_key.as_str(), metadata, false)
+            .await?
+            .map(|principal| principal.id);
+        let conversation = match self
+            .iron_control
+            .register_session(thread_key.as_str(), metadata, false)
+            .await
+        {
+            Ok(principal) => Some(principal.id),
+            Err(IronControlError::SessionPrincipalNotPreapproved { .. }) => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(TurnPrincipals {
+            requester,
+            conversation,
+        })
     }
 
     /// Load the durable session for API resource authorization.
@@ -2348,7 +2382,7 @@ impl SessionRuntime {
         &self,
         thread_key: &ThreadKey,
     ) -> Result<Option<BotBrainConfig>, SessionRuntimeError> {
-        let Some(slug) = thread_key.slack_bot_slug() else {
+        let Some(slug) = thread_key.bot_slug() else {
             return Ok(None);
         };
         let Some(source) = self.system_prompts.as_ref() else {
