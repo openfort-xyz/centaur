@@ -1290,6 +1290,20 @@ googlechatbot:
     annotations: {}
   extraEnv: {}
   resources: {}
+  # Console named bots, each its own Google Chat app with a Deployment and
+  # Service named googlechatbot-bot-<slug>. Thread keys carry
+  # `chat:bot:<slug>:` so api-rs runs the bot's prompt, model, principal and
+  # access policy. Named bots run nanocode only, are never proactive, and get
+  # no Ingress or space defaults. Every other googlechatbot value is
+  # inherited; a key set here replaces it (maps such as extraEnv replace, not
+  # merge). Ingress auth fields are never inherited.
+  #   - slug: condor-test                  # Console bot slug, required
+  #     ingressMode: chat_api_url
+  #     webhookAudience: https://chat-condor-test.example.com/api/chat/events
+  #     serviceAccountJsonKey: CONDOR_TEST_GOOGLE_SERVICE_ACCOUNT_JSON  # used verbatim
+  #     serviceAccountSecretName: ""       # defaults to secretManager.existingSecretName
+  #     stateKeyPrefix: googlechatbot-bot-condor-test  # the default
+  bots: []
 
 # Microsoft Teams chat ingress. Forwards Teams Bot Framework activities to the
 # api-rs control plane (:8080) and renders session events back to Teams. Off by

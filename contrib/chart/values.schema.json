@@ -747,7 +747,35 @@
           "type": "object",
           "additionalProperties": { "type": "string" }
         },
-        "resources": { "type": "object" }
+        "resources": { "type": "object" },
+        "bots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["slug"],
+            "properties": {
+              "slug": { "type": "string", "pattern": "^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$" },
+              "ingressMode": {
+                "type": "string",
+                "enum": ["chat_api_project", "chat_api_url", "workspace_addon"]
+              },
+              "projectNumber": { "type": "string" },
+              "webhookAudience": { "type": "string" },
+              "addonServiceAccountEmail": { "type": "string" },
+              "addonOauthClientId": { "type": "string" },
+              "serviceAccountSecretName": { "type": "string" },
+              "serviceAccountJsonKey": { "type": "string", "minLength": 1 },
+              "stateKeyPrefix": { "type": "string", "minLength": 1 },
+              "eventsPath": { "type": "string" },
+              "extraEnv": {
+                "type": "object",
+                "additionalProperties": { "type": "string" }
+              },
+              "resources": { "type": "object" }
+            }
+          }
+        }
       }
     },
     "externalDatabase": {
