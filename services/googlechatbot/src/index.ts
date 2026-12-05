@@ -3,7 +3,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { Hono, type Context } from 'hono'
 import type { StateAdapter } from 'chat'
 import { stopCardAction, type AppConfig } from './config'
-import { ChatApiError, ChatEdgeClient, ChatOwnershipError } from './chat/client'
+import { ChatApiError, ChatEdgeClient, ChatOwnershipError, isAppAuthDmError } from './chat/client'
 import { EventDeduper, chatDedupKey } from './chat/dedup'
 import {
   buildThreadKey,
@@ -987,6 +987,12 @@ function internalFailure(c: Context, event: string, error: unknown): Response {
         : 'app',
     ...(error instanceof ChatApiError ? { status: error.status } : {})
   })
+  // Google refuses app auth on DM history and no human member could be
+  // impersonated. That is a permanent refusal, not an upstream fault to retry.
+  if (isAppAuthDmError(error)) {
+    const refusal = 'Google Chat does not allow reading this DM without a verified reader'
+    return c.json({ error: refusal }, 403)
+  }
   return c.json({ error: 'Google Chat request failed' }, 502)
 }
 
