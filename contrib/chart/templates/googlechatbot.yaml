@@ -35,7 +35,7 @@ data:
 {{- range $bot := .Values.googlechatbot.bots }}
 {{- if hasKey $slugs $bot.slug }}{{- fail (printf "googlechatbot.bots repeats the slug %q" $bot.slug) }}{{- end }}
 {{- $_ := set $slugs $bot.slug true -}}
-{{- $v := omit (deepCopy $.Values.googlechatbot) "bots" "projectNumber" "webhookAudience" "addonServiceAccountEmail" "addonOauthClientId" "spaceDefaults" -}}
+{{- $v := omit (deepCopy $.Values.googlechatbot) "bots" "projectNumber" "webhookAudience" "addonServiceAccountEmail" "addonOauthClientId" "spaceDefaults" "uploadUser" "reactionReadUser" "reactionActorUser" "driveDownloadUser" "ackReaction" -}}
 {{- $_ := set $v "proactivity" (dict "enabled" false) -}}
 {{- $_ := set $v "ingress" (dict "enabled" false) -}}
 {{- $_ := set $v "stateKeyPrefix" (printf "googlechatbot-bot-%s" $bot.slug) -}}

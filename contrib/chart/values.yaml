@@ -1296,7 +1296,9 @@ googlechatbot:
   # access policy. Named bots run nanocode only, are never proactive, and get
   # no Ingress or space defaults. Every other googlechatbot value is
   # inherited; a key set here replaces it (maps such as extraEnv replace, not
-  # merge). Ingress auth fields are never inherited.
+  # merge). Ingress auth fields and the domain-wide-delegation users
+  # (uploadUser, reactionReadUser, reactionActorUser, driveDownloadUser,
+  # ackReaction) belong to a Chat app's service account and are never inherited.
   #   - slug: condor-test                  # Console bot slug, required
   #     ingressMode: chat_api_url
   #     webhookAudience: https://chat-condor-test.example.com/api/chat/events
