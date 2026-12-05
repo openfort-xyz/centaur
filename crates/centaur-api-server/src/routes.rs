@@ -615,10 +615,12 @@ async fn create_or_get_session(
     let mut bot_thinking_level: Option<String> = None;
     let outcome = match api_client {
         Some(Extension(client)) => {
-            if matches!(target, SessionTarget::SlackBot { .. }) {
-                return Err(ApiError::Forbidden(
-                    "named Slack bot sessions may only be created by Slack ingress".to_owned(),
-                ));
+            if let SessionTarget::Bot { platform, .. } = target {
+                return Err(ApiError::Forbidden(format!(
+                    "named {} bot sessions may only be created by {} ingress",
+                    platform.label(),
+                    platform.label()
+                )));
             }
             let bound = match runtime.session(&thread_key).await {
                 Ok(session) => session.iron_control_principal,
@@ -645,13 +647,19 @@ async fn create_or_get_session(
             ));
         }
         None => match target
-            .admit(&state, &caller, &thread_key, request.metadata.as_ref())
+            .admit(
+                &state,
+                &caller,
+                &thread_key,
+                request.metadata.as_ref(),
+                AdmissionStage::CreateSession,
+            )
             .await?
         {
             Some(admitted) => {
                 if *harness.harness() != centaur_session_core::HarnessType::Nanocode {
                     return Err(ApiError::BadRequest(
-                        "named Slack bots only support the nanocode harness".to_owned(),
+                        "named bots only support the nanocode harness".to_owned(),
                     ));
                 }
                 bot_model = admitted.bot.model.clone();
@@ -847,7 +855,13 @@ async fn execute_session(
         None => sanitize_execute_metadata(caller.class(), request.metadata),
     };
     SessionTarget::from_thread_key(&thread_key)
-        .admit(&state, &caller, &thread_key, metadata.as_ref())
+        .admit(
+            &state,
+            &caller,
+            &thread_key,
+            metadata.as_ref(),
+            AdmissionStage::Execute,
+        )
         .await?;
     let execution = runtime
         .enqueue_session_execution(
@@ -903,9 +917,59 @@ async fn get_active_slack_bots(
     Ok(Json(serde_json::json!({ "bots": bots })))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BotPlatform {
+    Slack,
+    GoogleChat,
+}
+
+impl BotPlatform {
+    fn of(thread_key: &ThreadKey) -> Self {
+        if thread_key.as_str().starts_with("chat:") {
+            Self::GoogleChat
+        } else {
+            Self::Slack
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Slack => "Slack",
+            Self::GoogleChat => "Google Chat",
+        }
+    }
+
+    const fn ingress_identity(self) -> &'static str {
+        match self {
+            Self::Slack => "slackbot",
+            Self::GoogleChat => "googlechatbot",
+        }
+    }
+
+    const fn stored(self) -> &'static str {
+        match self {
+            Self::Slack => centaur_console_db::areas::bots::BOT_PLATFORM_SLACK,
+            Self::GoogleChat => centaur_console_db::areas::bots::BOT_PLATFORM_GOOGLE_CHAT,
+        }
+    }
+}
+
+/// Google Chat ingress names the verified requester only on execute, so a
+/// Chat bot's caller roles are checked there; Slack metadata names the user
+/// on session creation too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdmissionStage {
+    CreateSession,
+    Execute,
+}
+
+#[derive(Clone, Copy)]
 enum SessionTarget<'a> {
     Default,
-    SlackBot { slug: &'a str },
+    Bot {
+        slug: &'a str,
+        platform: BotPlatform,
+    },
 }
 
 struct AdmittedBotCaller {
@@ -920,20 +984,27 @@ impl AdmittedBotCaller {
 
 impl<'a> SessionTarget<'a> {
     fn from_thread_key(thread_key: &'a ThreadKey) -> Self {
-        match thread_key.slack_bot_slug() {
-            Some(slug) => Self::SlackBot { slug },
+        match thread_key.bot_slug() {
+            Some(slug) => Self::Bot {
+                slug,
+                platform: BotPlatform::of(thread_key),
+            },
             None => Self::Default,
         }
     }
 
     fn admit_ingress_only(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
-        let Self::SlackBot { .. } = *self else {
+        let Self::Bot { platform, .. } = *self else {
             return Ok(());
         };
-        if caller.class() != CallerClass::Ingress || caller.identity() != "slackbot" {
-            return Err(ApiError::Forbidden(
-                "named Slack bot sessions may only be accessed by Slack ingress".to_owned(),
-            ));
+        if caller.class() != CallerClass::Ingress
+            || caller.identity() != platform.ingress_identity()
+        {
+            return Err(ApiError::Forbidden(format!(
+                "named {} bot sessions may only be accessed by {} ingress",
+                platform.label(),
+                platform.label()
+            )));
         }
         Ok(())
     }
@@ -944,33 +1015,36 @@ impl<'a> SessionTarget<'a> {
         caller: &AuthenticatedCaller,
         thread_key: &ThreadKey,
         metadata: Option<&Value>,
+        stage: AdmissionStage,
     ) -> Result<Option<AdmittedBotCaller>, ApiError> {
-        let Self::SlackBot { slug } = *self else {
+        let Self::Bot { slug, platform } = *self else {
             return Ok(None);
         };
         self.admit_ingress_only(caller)?;
-        let bot = admit_slack_bot(state, slug, thread_key, metadata).await?;
+        let bot = admit_bot(state, slug, platform, thread_key, metadata, stage).await?;
         Ok(Some(AdmittedBotCaller { bot }))
     }
 
     fn admit_read(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
-        let Self::SlackBot { .. } = *self else {
+        let Self::Bot { .. } = *self else {
             return Ok(());
         };
         if matches!(caller.class(), CallerClass::ApiClient) {
             return Err(ApiError::Forbidden(
-                "named Slack bot sessions are not accessible to API clients".to_owned(),
+                "named bot sessions are not accessible to API clients".to_owned(),
             ));
         }
         Ok(())
     }
 }
 
-async fn admit_slack_bot(
+async fn admit_bot(
     state: &AppState,
     bot_slug: &str,
+    platform: BotPlatform,
     thread_key: &ThreadKey,
     metadata: Option<&Value>,
+    stage: AdmissionStage,
 ) -> Result<centaur_console_db::areas::bots::BotSessionRuntime, ApiError> {
     if bot_slug.is_empty() {
         return Err(ApiError::BadRequest(
@@ -982,31 +1056,94 @@ async fn admit_slack_bot(
         .await
         .map_err(|error| ApiError::Internal(format!("failed to load bot {bot_slug:?}: {error}")))?
         .ok_or_else(|| ApiError::NotFound(format!("bot {bot_slug:?} not found")))?;
+    check_bot_runnable(&bot, platform)?;
+    let caller_roles = match (platform, stage) {
+        (BotPlatform::GoogleChat, AdmissionStage::CreateSession) => return Ok(bot),
+        (BotPlatform::GoogleChat, AdmissionStage::Execute) => {
+            google_chat_caller_roles(state, &pool, thread_key, metadata).await?
+        }
+        (BotPlatform::Slack, _) => slack_caller_roles(&pool, thread_key, metadata).await?,
+    };
+    check_bot_caller(&bot, &caller_roles)?;
+    Ok(bot)
+}
+
+fn check_bot_runnable(
+    bot: &centaur_console_db::areas::bots::BotSessionRuntime,
+    platform: BotPlatform,
+) -> Result<(), ApiError> {
     if !bot.enabled {
         return Err(ApiError::BotAccessDenied(format!(
-            "bot {bot_slug:?} is disabled"
+            "bot {:?} is disabled",
+            bot.slug
         )));
     }
+    if bot.platform != platform.stored() {
+        return Err(ApiError::BotAccessDenied(format!(
+            "bot {:?} is not a {} bot",
+            bot.slug,
+            platform.label()
+        )));
+    }
+    Ok(())
+}
+
+fn check_bot_caller(
+    bot: &centaur_console_db::areas::bots::BotSessionRuntime,
+    caller_roles: &centaur_console_db::areas::bots::BotCallerRoles,
+) -> Result<(), ApiError> {
+    if !caller_roles.is_allowed(&bot.access_mode, &bot.allowed_role_ids) {
+        return Err(ApiError::BotAccessDenied(format!(
+            "caller does not have a role permitted to invoke bot {:?}",
+            bot.slug
+        )));
+    }
+    Ok(())
+}
+
+async fn slack_caller_roles(
+    pool: &PgPool,
+    thread_key: &ThreadKey,
+    metadata: Option<&Value>,
+) -> Result<centaur_console_db::areas::bots::BotCallerRoles, ApiError> {
     let slack_team_id = metadata_str(metadata, "slack_team_id");
     let slack_user_id = metadata_str(metadata, "slack_user_id");
     let slack_channel_id = match thread_key.chat_destination() {
         Some(ChatDestination::Slack { channel_id, .. }) => Some(channel_id),
         _ => None,
     };
-    let caller_roles = centaur_console_db::areas::bots::resolve_slack_caller_roles(
-        &pool,
+    centaur_console_db::areas::bots::resolve_slack_caller_roles(
+        pool,
         slack_team_id,
         slack_user_id,
         slack_channel_id.as_deref(),
     )
     .await
-    .map_err(|error| ApiError::Internal(format!("failed to resolve caller roles: {error}")))?;
-    if !caller_roles.is_allowed(&bot.access_mode, &bot.allowed_role_ids) {
-        return Err(ApiError::BotAccessDenied(format!(
-            "caller does not have a role permitted to invoke bot {bot_slug:?}"
-        )));
-    }
-    Ok(bot)
+    .map_err(|error| ApiError::Internal(format!("failed to resolve caller roles: {error}")))
+}
+
+/// Roles held by the turn's verified requester (`gchat_user`) and the space
+/// principal, resolved by the same registrar rules that bind them to turns.
+async fn google_chat_caller_roles(
+    state: &AppState,
+    pool: &PgPool,
+    thread_key: &ThreadKey,
+    metadata: Option<&Value>,
+) -> Result<centaur_console_db::areas::bots::BotCallerRoles, ApiError> {
+    let principals = state
+        .runtime()?
+        .existing_turn_principals(thread_key, metadata)
+        .await?;
+    let role_ids = |principal: Option<String>| async move {
+        let oids: Vec<&str> = principal.as_deref().into_iter().collect();
+        centaur_console_db::areas::bots::principal_role_ids(pool, &oids)
+            .await
+            .map_err(|error| ApiError::Internal(format!("failed to resolve caller roles: {error}")))
+    };
+    Ok(centaur_console_db::areas::bots::BotCallerRoles {
+        user_role_ids: role_ids(principals.requester).await?,
+        channel_role_ids: role_ids(principals.conversation).await?,
+    })
 }
 
 fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
@@ -1249,6 +1386,96 @@ pub(crate) fn caller_may_start_workflow(
     caller: CallerClass,
 ) -> bool {
     starters.is_none_or(|starters| starters.contains(caller.as_str()))
+}
+
+#[cfg(test)]
+mod bot_admission_tests {
+    use centaur_console_db::areas::bots::{BotCallerRoles, BotSessionRuntime};
+    use centaur_session_core::ThreadKey;
+
+    use super::{ApiError, BotPlatform, SessionTarget, check_bot_caller, check_bot_runnable};
+
+    fn chat_bot(enabled: bool, platform: &str) -> BotSessionRuntime {
+        BotSessionRuntime {
+            id: 1,
+            oid: "bot_1".to_owned(),
+            slug: "helper".to_owned(),
+            name: "Helper".to_owned(),
+            principal_id: 2,
+            principal_oid: "prn_2".to_owned(),
+            principal_foreign_id: "bot-helper".to_owned(),
+            system_prompt: None,
+            model: None,
+            thinking_level: None,
+            platform: platform.to_owned(),
+            access_mode: "roles".to_owned(),
+            allowed_role_ids: vec![7],
+            enabled,
+        }
+    }
+
+    fn roles(user: &[i64], space: &[i64]) -> BotCallerRoles {
+        BotCallerRoles {
+            user_role_ids: user.to_vec(),
+            channel_role_ids: space.to_vec(),
+        }
+    }
+
+    #[test]
+    fn bot_thread_keys_target_their_platform() {
+        let target =
+            |key: &str| match SessionTarget::from_thread_key(&ThreadKey::parse(key).unwrap()) {
+                SessionTarget::Bot { slug, platform } => Some((slug.to_owned(), platform)),
+                SessionTarget::Default => None,
+            };
+        assert_eq!(
+            target("chat:bot:helper:spaces:A:spaces:A:threads:T"),
+            Some(("helper".to_owned(), BotPlatform::GoogleChat))
+        );
+        assert_eq!(
+            target("slack:bot:helper:C1:1.2"),
+            Some(("helper".to_owned(), BotPlatform::Slack))
+        );
+        assert_eq!(target("chat:spaces:A:spaces:A:threads:T"), None);
+        assert_eq!(target("slack:C1:1.2"), None);
+    }
+
+    #[test]
+    fn chat_bot_admits_a_caller_holding_an_allowed_role() {
+        let bot = chat_bot(true, "google_chat");
+        assert!(check_bot_runnable(&bot, BotPlatform::GoogleChat).is_ok());
+        assert!(check_bot_caller(&bot, &roles(&[7], &[])).is_ok());
+        assert!(check_bot_caller(&bot, &roles(&[], &[7])).is_ok());
+    }
+
+    #[test]
+    fn chat_bot_denies_a_caller_without_an_allowed_role() {
+        let bot = chat_bot(true, "google_chat");
+        assert!(matches!(
+            check_bot_caller(&bot, &roles(&[8], &[9])),
+            Err(ApiError::BotAccessDenied(_))
+        ));
+    }
+
+    #[test]
+    fn disabled_bot_is_denied() {
+        assert!(matches!(
+            check_bot_runnable(&chat_bot(false, "google_chat"), BotPlatform::GoogleChat),
+            Err(ApiError::BotAccessDenied(_))
+        ));
+    }
+
+    #[test]
+    fn bot_on_another_platform_is_denied() {
+        assert!(matches!(
+            check_bot_runnable(&chat_bot(true, "slack"), BotPlatform::GoogleChat),
+            Err(ApiError::BotAccessDenied(_))
+        ));
+        assert!(matches!(
+            check_bot_runnable(&chat_bot(true, "google_chat"), BotPlatform::Slack),
+            Err(ApiError::BotAccessDenied(_))
+        ));
+    }
 }
 
 #[cfg(test)]

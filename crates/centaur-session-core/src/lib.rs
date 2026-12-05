@@ -355,7 +355,7 @@ impl ThreadKey {
                     .map(ToOwned::to_owned),
             });
         }
-        if let Some(rest) = key.strip_prefix("chat:spaces:") {
+        if let Some(rest) = google_chat_space_rest(key) {
             let mut segments = rest.split(':');
             let space_id = segments.next().filter(|space| !space.is_empty())?;
             let thread_name = segments.collect::<Vec<_>>().join("/");
@@ -389,13 +389,29 @@ impl ThreadKey {
         })
     }
 
-    /// The named Slack bot slug when this thread key uses the `slack:bot:<slug>:...`
-    /// namespace.
-    pub fn slack_bot_slug(&self) -> Option<&str> {
-        let rest = self.as_str().strip_prefix("slack:bot:")?;
+    /// The named bot slug when this thread key uses the `slack:bot:<slug>:...` or
+    /// `chat:bot:<slug>:...` namespace.
+    pub fn bot_slug(&self) -> Option<&str> {
+        let key = self.as_str();
+        let rest = key
+            .strip_prefix("slack:bot:")
+            .or_else(|| key.strip_prefix("chat:bot:"))?;
         let slug = rest.split(':').next()?.trim();
         (!slug.is_empty()).then_some(slug)
     }
+}
+
+/// The part after `spaces:` in a Google Chat thread key, with or without a
+/// `chat:bot:<slug>:` prefix.
+fn google_chat_space_rest(key: &str) -> Option<&str> {
+    if let Some(rest) = key.strip_prefix("chat:spaces:") {
+        return Some(rest);
+    }
+    let (slug, rest) = key.strip_prefix("chat:bot:")?.split_once(':')?;
+    if slug.is_empty() {
+        return None;
+    }
+    rest.strip_prefix("spaces:")
 }
 
 /// Slack conversation ids start with `C` (channel), `D` (DM), or `G` (group).
@@ -806,6 +822,40 @@ mod tests {
                 .chat_destination()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn chat_destination_resolves_google_chat_bot_keys() {
+        let dest = ThreadKey::parse("chat:bot:helper:spaces:AAAA:spaces:AAAA:threads:BBBB")
+            .unwrap()
+            .chat_destination()
+            .unwrap();
+        assert_eq!(
+            dest,
+            ChatDestination::GoogleChat {
+                space_name: "spaces/AAAA".to_owned(),
+                thread_name: "spaces/AAAA/threads/BBBB".to_owned(),
+            }
+        );
+        for key in [
+            "chat:bot::spaces:AAAA:spaces:AAAA",
+            "chat:bot:helper:AAAA:x",
+        ] {
+            assert!(ThreadKey::parse(key).unwrap().chat_destination().is_none());
+        }
+    }
+
+    #[test]
+    fn bot_slug_matches_slack_and_chat_bot_keys_only() {
+        let slug = |key: &str| ThreadKey::parse(key).unwrap().bot_slug().map(str::to_owned);
+        assert_eq!(slug("slack:bot:helper:C1:1.2").as_deref(), Some("helper"));
+        assert_eq!(
+            slug("chat:bot:helper:spaces:AAAA:spaces:AAAA:threads:B").as_deref(),
+            Some("helper")
+        );
+        assert_eq!(slug("slack:C1:1.2"), None);
+        assert_eq!(slug("chat:spaces:AAAA:spaces:AAAA:threads:B"), None);
+        assert_eq!(slug("chat:bot::spaces:AAAA"), None);
     }
 
     #[test]

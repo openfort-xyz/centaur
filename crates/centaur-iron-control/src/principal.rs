@@ -554,11 +554,18 @@ fn parse_teams_adapter_segments(thread_key: &str) -> Option<(String, String, Opt
 /// ``chat:spaces:AAAA:spaces:AAAA:threads:T``), so the space id is the segment
 /// right after the leading ``chat:spaces:``. Keying on it groups every thread
 /// and message in a space onto one principal. The Slack-compatible ``chat:C…``
-/// adapter format is left untouched — only ``chat:spaces:`` matches here.
+/// adapter format is left untouched — only ``chat:spaces:`` matches here. A
+/// named bot's key carries a ``chat:bot:<slug>:`` prefix before ``spaces:``.
 pub(crate) fn parse_gchat_space(thread_key: &str) -> Option<&str> {
-    thread_key
-        .strip_prefix("chat:spaces:")?
-        .split(':')
+    let rest = match thread_key.strip_prefix("chat:bot:") {
+        Some(bot) => bot
+            .split_once(':')
+            .filter(|(slug, _)| !slug.is_empty())?
+            .1
+            .strip_prefix("spaces:")?,
+        None => thread_key.strip_prefix("chat:spaces:")?,
+    };
+    rest.split(':')
         .next()
         .map(str::trim)
         .filter(|space| !space.is_empty())
@@ -1197,6 +1204,23 @@ mod tests {
         // Key stays derived from the space id so a rename never splits it.
         assert_eq!(principal.foreign_id, "gchat-space-aaaa");
         assert_eq!(principal.name, "Google Chat Space #incidents");
+    }
+
+    #[test]
+    fn gchat_bot_keys_share_the_space_and_requester_derivation() {
+        let bot = "chat:bot:helper:spaces:AAAA:spaces:AAAA:threads:T1";
+        assert_eq!(
+            derive_principal(bot, None, None).foreign_id,
+            "gchat-space-aaaa"
+        );
+        let requester =
+            derive_gchat_requester_principal(bot, "ada@example.com", None, None).unwrap();
+        assert_eq!(
+            requester.foreign_id,
+            "gchat-user-ada-example-com-b5fc85e55755"
+        );
+        assert_eq!(parse_gchat_space("chat:bot::spaces:AAAA:x"), None);
+        assert_eq!(parse_gchat_space("chat:bot:helper:C123:ts"), None);
     }
 
     #[test]

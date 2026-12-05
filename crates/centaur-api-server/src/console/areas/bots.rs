@@ -1,4 +1,4 @@
-//! Console area: named Slack bots backed by Centaur brain + Code Mode.
+//! Console area: named Slack and Google Chat bots backed by Centaur brain + Code Mode.
 
 use axum::{
     extract::{Path, State},
@@ -8,8 +8,8 @@ use axum::{
 use centaur_console_db::{
     ConsoleUser,
     areas::bots::{
-        BotError, CreateBotInput, UpdateBotInput, create_bot, delete_bot, list_bots, show_bot,
-        update_bot,
+        BOT_PLATFORM_SLACK, BotError, CreateBotInput, UpdateBotInput, create_bot, delete_bot,
+        list_bots, show_bot, update_bot,
     },
     model::{ConsoleModel, Role as RoleModel},
 };
@@ -52,9 +52,15 @@ struct CreateBotBody {
     access_mode: String,
     #[serde(default)]
     allowed_role_ids: Vec<String>,
+    #[serde(default = "default_platform")]
+    platform: String,
+    #[serde(default)]
     slack_app_id: String,
+    #[serde(default)]
     slack_bot_user_id: String,
+    #[serde(default)]
     slack_bot_token: String,
+    #[serde(default)]
     slack_signing_secret: String,
     #[serde(default = "default_enabled")]
     enabled: bool,
@@ -62,6 +68,10 @@ struct CreateBotBody {
 
 fn default_access_mode() -> String {
     "roles".to_owned()
+}
+
+fn default_platform() -> String {
+    BOT_PLATFORM_SLACK.to_owned()
 }
 
 fn default_enabled() -> bool {
@@ -173,6 +183,7 @@ async fn create_handler(
             system_prompt: body.system_prompt,
             model: body.model,
             thinking_level: body.thinking_level,
+            platform: body.platform,
             access_mode: body.access_mode,
             allowed_role_ids,
             slack_app_id: body.slack_app_id,
