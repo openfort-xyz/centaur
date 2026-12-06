@@ -352,7 +352,6 @@ export function createGooglechatbot(
     const userEmail = tokenCheck.userEmail ?? await resolveSenderEmail({
       lookup: userName => client.lookupSenderEmail(userName),
       verified: tokenCheck.verified,
-      ingressMode: config.GOOGLECHATBOT_INGRESS_MODE,
       envelope
     })
     const verification = verifyChatRequest({

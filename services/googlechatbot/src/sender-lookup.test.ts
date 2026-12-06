@@ -18,8 +18,16 @@ describe('resolveSenderEmail', () => {
     const email = await resolveSenderEmail({
       lookup: found,
       verified: true,
-      ingressMode: 'workspace_addon',
       envelope: envelope()
+    })
+    expect(email).toBe('ada@example.com')
+  })
+
+  test('resolves a signed Chat API app message, which carries no Add-on token', async () => {
+    const email = await resolveSenderEmail({
+      lookup: found,
+      verified: true,
+      envelope: envelope({ authorizationEventObject: undefined })
     })
     expect(email).toBe('ada@example.com')
   })
@@ -28,23 +36,19 @@ describe('resolveSenderEmail', () => {
     const email = await resolveSenderEmail({
       lookup: found,
       verified: true,
-      ingressMode: 'workspace_addon',
       envelope: envelope({ message: { name: 'spaces/AAAA/messages/M1' }, user: { name: 'users/123' } })
     })
     expect(email).toBe('ada@example.com')
   })
 
-  test('never looks up an unverified request, another ingress, a bot, or a non-message', async () => {
+  test('never looks up an unverified request, a bot, or a non-message', async () => {
     let lookups = 0
     const counting = async () => {
       lookups += 1
       return 'ada@example.com'
     }
-    const base = { lookup: counting, verified: true, ingressMode: 'workspace_addon' as const }
+    const base = { lookup: counting, verified: true }
     expect(await resolveSenderEmail({ ...base, verified: false, envelope: envelope() })).toBeUndefined()
-    expect(
-      await resolveSenderEmail({ ...base, ingressMode: 'chat_api_project', envelope: envelope() })
-    ).toBeUndefined()
     expect(
       await resolveSenderEmail({
         ...base,
@@ -67,7 +71,6 @@ describe('resolveSenderEmail', () => {
     const unknown = await resolveSenderEmail({
       lookup: async () => null,
       verified: true,
-      ingressMode: 'workspace_addon',
       envelope: envelope()
     })
     expect(unknown).toBeUndefined()
@@ -76,7 +79,6 @@ describe('resolveSenderEmail', () => {
         throw new Error('Admin SDK user lookup failed: 500')
       },
       verified: true,
-      ingressMode: 'workspace_addon',
       envelope: envelope()
     })
     expect(failed).toBeUndefined()

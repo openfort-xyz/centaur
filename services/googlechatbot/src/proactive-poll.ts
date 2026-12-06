@@ -271,7 +271,6 @@ async function considerMessage(
   const userEmail = await resolveSenderEmail({
     lookup: userName => client.lookupSenderEmail(userName),
     verified: true,
-    ingressMode: config.GOOGLECHATBOT_INGRESS_MODE,
     envelope
   })
   const verification = verifyChatRequest({ config, envelope, userEmail, ...(appSender ? { appSender } : {}) })
