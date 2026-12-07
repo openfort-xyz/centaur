@@ -145,6 +145,10 @@ const EnvSchema = z.object({
   // Deployment default effort for the Codex-family harnesses (Nanocode shares
   // Codex's policy), so the response footer names the effort that actually runs.
   CODEX_MODEL_REASONING_EFFORT: z.string().optional(),
+  // brain.defaultModel / brain.defaultThinking, mirrored by the chart: what a
+  // Nanocode turn runs when it names no model or effort.
+  BRAIN_DEFAULT_MODEL: z.string().optional(),
+  BRAIN_DEFAULT_THINKING: z.string().optional(),
 
   // Opt-in: continue a thread on a plain reply (no re-@mention), like Slack's
   // subscribed-thread mode. OFF by default — only enable when the app is

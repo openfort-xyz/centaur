@@ -2625,22 +2625,23 @@ function isPlainTextOnlyRequest(text: string): boolean {
 
 /** Deployment defaults for harness models (CLAUDE_MODEL / CODEX_MODEL env,
  * mirrored from sandbox.extraEnv by the chart), keyed by harness wire value. */
-function harnessDefaultModels(config: AppConfig): Record<string, string> {
+export function harnessDefaultModels(config: AppConfig): Record<string, string> {
   return {
     ...(config.CENTAUR_PI_MODEL ? { pi: config.CENTAUR_PI_MODEL } : {}),
     ...(config.CENTAUR_OMP_MODEL ? { omp: config.CENTAUR_OMP_MODEL } : {}),
     ...(config.CLAUDE_MODEL ? { claudecode: config.CLAUDE_MODEL } : {}),
-    // Nanocode runs off the same CODEX_MODEL deployment override as Codex.
-    ...(config.CODEX_MODEL
-      ? { codex: config.CODEX_MODEL, nanocode: config.CODEX_MODEL }
+    ...(config.CODEX_MODEL ? { codex: config.CODEX_MODEL } : {}),
+    ...((config.BRAIN_DEFAULT_MODEL ?? config.CODEX_MODEL)
+      ? { nanocode: (config.BRAIN_DEFAULT_MODEL ?? config.CODEX_MODEL)! }
       : {})
   }
 }
 
 /** Deployment default effort per harness, mirroring harnessDefaultModels. */
-function harnessDefaultReasoning(config: AppConfig): Record<string, string> {
-  const effort = config.CODEX_MODEL_REASONING_EFFORT
-  return effort ? { codex: effort, nanocode: effort } : {}
+export function harnessDefaultReasoning(config: AppConfig): Record<string, string> {
+  const codex = config.CODEX_MODEL_REASONING_EFFORT
+  const nanocode = config.BRAIN_DEFAULT_THINKING ?? codex
+  return { ...(codex ? { codex } : {}), ...(nanocode ? { nanocode } : {}) }
 }
 
 /** Human-readable conversation name for the api-rs session principal. */
