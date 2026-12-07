@@ -5,7 +5,9 @@ import {
   clampPlainText,
   parseChatBody,
   settleBeforeDeadline,
-  createGooglechatbot
+  createGooglechatbot,
+  harnessDefaultModels,
+  harnessDefaultReasoning
 } from './index'
 import { loadConfig } from './config'
 import { ChatApiError, ChatOwnershipError } from './chat/client'
@@ -750,5 +752,24 @@ describe('googleChatCardClickPayload', () => {
 
     expect(fixtures.map(({ raw }) => parseChatBody(JSON.stringify(raw))?.type))
       .toEqual(fixtures.map(({ type }) => type))
+  })
+})
+
+describe('harness defaults for the footer', () => {
+  test('nanocode names the brain default model and effort over Codex', () => {
+    const config = loadConfig({
+      CODEX_MODEL: 'gpt-5.6-sol',
+      CODEX_MODEL_REASONING_EFFORT: 'high',
+      BRAIN_DEFAULT_MODEL: 'claude-opus-5-5',
+      BRAIN_DEFAULT_THINKING: 'low'
+    })
+    expect(harnessDefaultModels(config)).toEqual({ codex: 'gpt-5.6-sol', nanocode: 'claude-opus-5-5' })
+    expect(harnessDefaultReasoning(config)).toEqual({ codex: 'high', nanocode: 'low' })
+  })
+
+  test('nanocode falls back to the Codex override without a brain default', () => {
+    const config = loadConfig({ CODEX_MODEL: 'gpt-x', CODEX_MODEL_REASONING_EFFORT: 'high' })
+    expect(harnessDefaultModels(config)).toEqual({ codex: 'gpt-x', nanocode: 'gpt-x' })
+    expect(harnessDefaultReasoning(config)).toEqual({ codex: 'high', nanocode: 'high' })
   })
 })

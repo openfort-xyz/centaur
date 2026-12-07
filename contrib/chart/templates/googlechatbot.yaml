@@ -277,6 +277,16 @@ spec:
               value: {{ index $root.Values.sandbox.extraEnv $name | toString | quote }}
 {{- end }}
 {{- end }}
+{{- if $root.Values.brain.enabled }}
+{{- range $name, $key := dict "BRAIN_DEFAULT_MODEL" "defaultModel" "BRAIN_DEFAULT_THINKING" "defaultThinking" }}
+{{- if and (index $root.Values.brain $key) (not (hasKey $v.extraEnv $name)) }}
+            # brain.defaultModel / defaultThinking: what a Nanocode turn runs when
+            # it names none, so the Console-link line names it.
+            - name: {{ $name }}
+              value: {{ index $root.Values.brain $key | quote }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- range $name, $value := $v.extraEnv }}
             - name: {{ $name }}
               value: {{ $value | quote }}
