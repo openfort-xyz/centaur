@@ -16,7 +16,12 @@ describe('normalizeAlertTitle', () => {
       .toBe('disk full on cloudsql-db-7 at')
     expect(normalizeAlertTitle('Disk full on cloudsql-db-7')).not.toBe(normalizeAlertTitle('Disk full on cloudsql-db-8'))
     expect(normalizeAlertTitle('\n  Rindexer p95 request duration > 2.5s')).toBe('rindexer p95 request duration')
-    expect(normalizeAlertTitle('12345 99.5%')).toBe('')
+    expect(normalizeAlertTitle('(12345) 99.5%')).toBe('')
+    expect(normalizeAlertTitle('RPC down\nchain 8453')).not.toBe(normalizeAlertTitle('RPC down\nchain 137'))
+    expect(normalizeAlertTitle('Target down instance=10.0.3.4:9090'))
+      .not.toBe(normalizeAlertTitle('Target down instance=10.0.3.5:9090'))
+    expect(normalizeAlertTitle('High CPU\nvalue=0.93 usage=97.5% for 5m'))
+      .toBe(normalizeAlertTitle('High CPU\nvalue=12 usage=40% for 10m'))
   })
 })
 
