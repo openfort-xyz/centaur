@@ -26,18 +26,21 @@ type CooldownRecord = {
 export type RuleCooldownHit = { threadName: string; repeats: number }
 
 /**
- * The alert's first line with everything that varies between firings removed:
- * UUIDs, hex ids, timestamps, numbers, and any token containing a digit, then
- * punctuation and whitespace collapsed. Empty when nothing stable is left.
+ * The alert's first two lines with what varies between firings of one incident
+ * removed: timestamps, counts, and measured values. Identifiers that contain a
+ * letter (node-7, pro_<uuid>, a database name) stay, so two incidents that
+ * differ only in what fired do not share a window. Empty when nothing is left.
  */
 export function normalizeAlertTitle(text: string): string {
-  const title = text.split('\n').find(line => line.trim()) ?? ''
+  const title = text.split('\n').filter(line => line.trim()).slice(0, 2).join(' ')
   return title
     .toLowerCase()
-    .replace(/\b[0-9a-f]{8,}\b/g, ' ')
-    .replace(/[\p{L}0-9_]*\d[\p{L}0-9_]*/gu, ' ')
-    .replace(/[^\p{L}]+/gu, ' ')
-    .trim()
+    .replace(/\d{4}-\d{2}-\d{2}[t ][\d:.]+z?/g, ' ')
+    .replace(/(?<![\p{L}\p{N}_-])\d+(?:\.\d+)?(?:ms|s|m|h|%)?(?![\p{L}\p{N}_-])/gu, ' ')
+    .split(/[^\p{L}\p{N}_-]+/u)
+    .map(token => token.replace(/^[-_]+|[-_]+$/g, ''))
+    .filter(token => /[\p{L}\p{N}]/u.test(token))
+    .join(' ')
     .slice(0, MAX_TITLE_CHARS)
 }
 

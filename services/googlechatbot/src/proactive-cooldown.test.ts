@@ -3,15 +3,20 @@ import { createMemoryState } from '@chat-adapter/state-memory'
 import { claimRuleCooldown, normalizeAlertTitle, repeatNotice } from './proactive-cooldown'
 
 describe('normalizeAlertTitle', () => {
-  test('drops what varies between firings and keeps the status word', () => {
-    expect(normalizeAlertTitle('[FIRING:1] API - Errors in logs (77 errors)\nproject pro_3f9a1c22-7d1e-4b8e-9a51-0c2d4e6f8a10'))
-      .toBe('firing api errors in logs errors')
-    expect(normalizeAlertTitle('[FIRING:3] API - Errors in logs (12 errors)')).toBe('firing api errors in logs errors')
+  test('drops what varies between firings and keeps the status word and identifiers', () => {
+    const project = 'project pro_3f9a1c22-7d1e-4b8e-9a51-0c2d4e6f8a10'
+    expect(normalizeAlertTitle(`[FIRING:1] API - Errors in logs (77 errors)\n${project}`))
+      .toBe('firing api errors in logs errors project pro_3f9a1c22-7d1e-4b8e-9a51-0c2d4e6f8a10')
+    expect(normalizeAlertTitle(`[FIRING:3] API - Errors in logs (12 errors)\n${project}`))
+      .toBe(normalizeAlertTitle(`[FIRING:1] API - Errors in logs (77 errors)\n${project}`))
+    expect(normalizeAlertTitle('[FIRING:1] API - Errors in logs (7 errors)\nproject pro_other'))
+      .not.toBe(normalizeAlertTitle(`[FIRING:1] API - Errors in logs (7 errors)\n${project}`))
     expect(normalizeAlertTitle('[RESOLVED] API - Errors in logs')).toBe('resolved api errors in logs')
-    expect(normalizeAlertTitle('Incident #0.nx4b8s2k9ab started 2026-12-06T21:15:03Z on cloudsql-db-7 (deadbeefcafe0042)'))
-      .toBe('incident started on cloudsql db')
-    expect(normalizeAlertTitle('\n  Rindexer p95 request duration > 2.5s')).toBe('rindexer request duration')
-    expect(normalizeAlertTitle('12345 0x1f')).toBe('')
+    expect(normalizeAlertTitle('Disk full on cloudsql-db-7 at 2026-12-06T21:15:03Z'))
+      .toBe('disk full on cloudsql-db-7 at')
+    expect(normalizeAlertTitle('Disk full on cloudsql-db-7')).not.toBe(normalizeAlertTitle('Disk full on cloudsql-db-8'))
+    expect(normalizeAlertTitle('\n  Rindexer p95 request duration > 2.5s')).toBe('rindexer p95 request duration')
+    expect(normalizeAlertTitle('12345 99.5%')).toBe('')
   })
 })
 
@@ -31,8 +36,8 @@ describe('claimRuleCooldown', () => {
     expect(await claimRuleCooldown(state, claim('A1'))).toBeUndefined()
     // A retried first alert is still the investigation, not its own repeat.
     expect(await claimRuleCooldown(state, claim('A1'))).toBeUndefined()
-    expect(await claimRuleCooldown(state, claim('A2', 'FIRING: disk full on node-7')))
-      .toEqual({ repeats: 1, threadName: 'spaces/ROOM/threads/A1' })
+    // Another node is another incident.
+    expect(await claimRuleCooldown(state, claim('B1', 'FIRING: disk full on node-7'))).toBeUndefined()
     expect(await claimRuleCooldown(state, claim('A2'))).toEqual({ repeats: 1, threadName: 'spaces/ROOM/threads/A1' })
     expect(await claimRuleCooldown(state, claim('A3'))).toEqual({ repeats: 2, threadName: 'spaces/ROOM/threads/A1' })
     expect(await claimRuleCooldown(state, { ...claim('A4'), rule: 'other' })).toBeUndefined()
