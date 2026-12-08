@@ -66,6 +66,7 @@ import {
   type ProactiveDecision,
   type ProactiveThreadMessage
 } from './proactive-classifier'
+import { claimRuleCooldown, repeatNotice } from './proactive-cooldown'
 import { startProactivePoller } from './proactive-poll'
 import {
   loadProactivityRules,
@@ -2403,8 +2404,51 @@ async function shouldReplyProactively(
     record(`skip_${late.skip}`, fields)
     return undefined
   }
+  if (rule && work.appSender && await repeatedAlert(config, client, state, work, event, rule)) {
+    record('cooldown', fields)
+    return undefined
+  }
   record('respond', fields)
   return rule ? { rule } : {}
+}
+
+/**
+ * Whether another app's alert repeats one this rule investigated within the
+ * cooldown window. A repeat gets a one-line link to that investigation in its
+ * own thread instead of a turn. The line's id is fixed per obligation, so a
+ * retried obligation cannot post it twice.
+ */
+async function repeatedAlert(
+  config: AppConfig,
+  client: ChatEdgeClient,
+  state: StateAdapter,
+  work: GoogleChatWorkObligation,
+  event: NormalizedChatEvent,
+  rule: ProactivityRule
+): Promise<boolean> {
+  const threadName = event.chat.thread_name
+  const messageName = event.chat.message_name
+  if (!threadName || !messageName) return false
+  const cooldownMs = config.GOOGLECHATBOT_PROACTIVITY_RULE_COOLDOWN_MS
+  const hit = await claimRuleCooldown(state, {
+    cooldownMs,
+    messageName,
+    rule: rule.name,
+    spaceName: event.space_name,
+    text: normalizedEventText(event),
+    threadName
+  })
+  if (!hit) return false
+  try {
+    await client.createMessage(
+      event.space_name,
+      { text: repeatNotice(hit, cooldownMs) },
+      { messageId: `client-centaur-repeat-${work.workId.replace(/-/g, '')}`, threadName }
+    )
+  } catch (error) {
+    if (!(error instanceof ChatApiError) || error.status !== 409) throw error
+  }
+  return true
 }
 
 /** What the layers' answers add up to: the layer that accepted and the rule

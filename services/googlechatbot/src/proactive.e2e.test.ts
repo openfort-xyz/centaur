@@ -586,8 +586,11 @@ describe('operator rules answer unmentioned messages', () => {
       : { respond: false, probability: 0.1 }
   }
 
-  async function pollingBot(runtime: ProactivityRuntime, env: Record<string, string> = {}) {
-    const state = createMemoryState()
+  async function pollingBot(
+    runtime: ProactivityRuntime,
+    env: Record<string, string> = {},
+    state = createMemoryState()
+  ) {
     const googlechatbot = tracked(createGooglechatbot(
       loadConfig({ ...ENV, GOOGLECHATBOT_PROACTIVITY_POLL_INTERVAL_MS: '20', ...env }), { state, proactivity: runtime }
     ))
@@ -759,4 +762,64 @@ describe('operator rules answer unmentioned messages', () => {
     expect(inputs.map(input => input.message.text)).toEqual(['FIRING: gated'])
     expect(mock.executions).toHaveLength(0)
   }, 20_000)
+
+  describe('a recurring alert is investigated once per cooldown window', () => {
+    const alert = (id: string, text: string) => topLevel(id, ALERT_BOT, { text })
+    const noticeIn = (id: string) => [...mock.messages.values()]
+      .find(m => (m.thread as { name?: string } | undefined)?.name === `spaces/ROOM/threads/${id}`
+        && String(m.text).startsWith('Repeat of an alert'))
+    async function investigate(id: string, text: string, executions: number) {
+      mock.listed.push(alert(id, text))
+      await waitFor(() => mock.executions.length === executions)
+      expect(mock.executions.at(-1)!.idempotencyKey).toBe(`spaces/ROOM/messages/${id}`)
+      mock.finish(`exec-${executions}`, 'Investigated.')
+    }
+
+    test('a repeat inside the window starts no turn and links the first investigation once', async () => {
+      const { runtime } = proactivity(alertRuleClassifier)
+      await pollingBot({ ...runtime, rules: ALERT_RULES })
+      await investigate('B1', '[FIRING:1] API - Errors in logs (12 errors)', 1)
+
+      mock.listed.push(alert('B2', '[FIRING:1] API - Errors in logs (31 errors)'))
+      await waitFor(() => renderMetrics().includes('googlechatbot_proactive_decisions_total{outcome="cooldown"} 1'))
+      const notice = noticeIn('B2')
+      expect(notice?.text).toContain('<https://chat.google.com/room/ROOM/B1|this thread>')
+      expect(notice?.text).toContain('fired once since')
+      mock.listed.push(alert('B3', '[FIRING:2] API - Errors in logs (40 errors)'))
+      await waitFor(() => renderMetrics().includes('googlechatbot_proactive_decisions_total{outcome="cooldown"} 2'))
+      expect(noticeIn('B3')?.text).toContain('fired 2 times since')
+      expect([...mock.messages.values()].filter(m => String(m.text).startsWith('Repeat of an alert'))).toHaveLength(2)
+      expect(mock.executions).toHaveLength(1)
+
+      // A different alert is its own investigation.
+      await investigate('C1', '[FIRING:1] Rindexer p95 request duration', 2)
+      expect(noticeIn('C1')).toBeUndefined()
+    }, 20_000)
+
+    test('the same alert after the window, past a resolved notice, is investigated again', async () => {
+      const { runtime, inputs } = proactivity(alertRuleClassifier)
+      await pollingBot({ ...runtime, rules: ALERT_RULES }, { GOOGLECHATBOT_PROACTIVITY_RULE_COOLDOWN_MS: '400' })
+      await investigate('B1', '[FIRING:1] API - Errors in logs', 1)
+      mock.listed.push(alert('R1', '[RESOLVED] API - Errors in logs'))
+      await waitFor(() => inputs.some(input => input.message.text.includes('RESOLVED')))
+      await new Promise(resolve => setTimeout(resolve, 450))
+      await investigate('B2', '[FIRING:1] API - Errors in logs', 2)
+      expect(noticeIn('B2')).toBeUndefined()
+    }, 20_000)
+
+    test('the window survives a restart: a fresh poller on the same state still holds it', async () => {
+      const state = createMemoryState()
+      const first = proactivity(alertRuleClassifier)
+      await pollingBot({ ...first.runtime, rules: ALERT_RULES }, {}, state)
+      await investigate('B1', '[FIRING:1] API - Errors in logs', 1)
+      await drainRuntimes()
+
+      const second = proactivity(alertRuleClassifier)
+      await pollingBot({ ...second.runtime, rules: ALERT_RULES }, {}, state)
+      mock.listed.push(alert('B2', '[FIRING:1] API - Errors in logs'))
+      await waitFor(() => Boolean(noticeIn('B2')))
+      expect(second.inputs.map(input => input.message.text)).toEqual(['[FIRING:1] API - Errors in logs'])
+      expect(mock.executions).toHaveLength(1)
+    }, 20_000)
+  })
 })
