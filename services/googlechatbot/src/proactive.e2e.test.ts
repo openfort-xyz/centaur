@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { createMemoryState } from '@chat-adapter/state-memory'
 import { createGooglechatbot, type Googlechatbot, type ProactivityRuntime } from './index'
 import { loadConfig } from './config'
@@ -26,7 +26,11 @@ async function drainRuntimes(): Promise<void> {
 }
 const THREAD = threadKeyFor('ROOM', 'T1')
 
-function roomMessage(id: string, text: string, opts: { mention?: boolean; user?: string; eventTime?: string } = {}) {
+function roomMessage(
+  id: string,
+  text: string,
+  opts: { mention?: boolean; user?: string; eventTime?: string; thread?: string } = {}
+) {
   const user = opts.user ?? 'users/U1'
   return {
     method: 'POST',
@@ -38,7 +42,7 @@ function roomMessage(id: string, text: string, opts: { mention?: boolean; user?:
       message: {
         name: `spaces/ROOM/messages/${id}`,
         text,
-        thread: { name: 'spaces/ROOM/threads/T1' },
+        thread: { name: `spaces/ROOM/threads/${opts.thread ?? 'T1'}` },
         threadReply: true,
         sender: { name: user, displayName: user === 'users/U1' ? 'Alice' : 'Bob', type: 'HUMAN' },
         ...(opts.mention
@@ -51,6 +55,17 @@ function roomMessage(id: string, text: string, opts: { mention?: boolean; user?:
 }
 
 type Decision = ProactiveDecision | Error | 'hang'
+
+/** Captures the per-answer classifier decision lines until restored. */
+function captureDecisionLogs() {
+  const lines: Array<Record<string, unknown>> = []
+  const original = console.log
+  const spy = spyOn(console, 'log').mockImplementation((event: unknown, ...rest: unknown[]) => {
+    if (event === 'googlechatbot_proactive_classifier_decision') lines.push(rest[0] as Record<string, unknown>)
+    else original(event, ...rest)
+  })
+  return { lines, restore: () => spy.mockRestore() }
+}
 
 function proactivity(decide: (input: ProactiveClassifierInput) => Decision, spaces = ['spaces/ROOM']): {
   runtime: ProactivityRuntime
@@ -174,6 +189,47 @@ describe('contextual replies in an opted-in space', () => {
     await waitFor(() => renderMetrics().includes('googlechatbot_proactive_decisions_total{outcome="error"} 2'))
     expect(mock.executions).toHaveLength(0)
     expect(mock.messages.size).toBe(0)
+  }, 20_000)
+
+  test('each classifier answer logs one structured line with its outcome and no message text', async () => {
+    const logs = captureDecisionLogs()
+    try {
+      const { runtime } = proactivity(input => {
+        if (input.message.text.startsWith('decline')) return { respond: false, probability: 0.2 }
+        if (input.message.text.startsWith('error')) return new Error('classifier unavailable')
+        if (input.message.text.startsWith('timeout')) return 'hang'
+        return { respond: true, probability: 0.8 }
+      })
+      const { app, state } = bot(runtime)
+      await state.connect()
+      await state.set(threadStateKey(THREAD), { proactiveEligible: true } satisfies GoogleChatThreadState)
+      const send = async (id: string, text: string, count: number) => {
+        await app.request('/api/chat/events', roomMessage(id, text))
+        await waitFor(() => logs.lines.length === count)
+      }
+      await send('L1', 'decline this secret plan', 1)
+      await send('L2', 'error this secret plan', 2)
+      await send('L3', 'timeout this secret plan', 3)
+      await send('L4', 'answer this secret plan', 4)
+      await waitFor(() => mock.executions.length === 1)
+      mock.finish('exec-1', 'Done.')
+      await new Promise(resolve => setTimeout(resolve, 50))
+
+      expect(logs.lines.map(line => [line.message_name, line.outcome, line.verdict, line.score])).toEqual([
+        ['spaces/ROOM/messages/L1', 'declined', 'decline', 0.2],
+        ['spaces/ROOM/messages/L2', 'error', null, null],
+        ['spaces/ROOM/messages/L3', 'timeout', null, null],
+        ['spaces/ROOM/messages/L4', 'turn', 'respond', 0.8]
+      ])
+      for (const line of logs.lines) {
+        expect(line).toMatchObject({ layer: 'mentioned', space_name: 'spaces/ROOM', threshold: 0.5 })
+        expect(line).not.toHaveProperty('rule')
+        expect(typeof line.latency_ms).toBe('number')
+        expect(JSON.stringify(line)).not.toContain('secret plan')
+      }
+    } finally {
+      logs.restore()
+    }
   }, 20_000)
 
   test('an unmentioned message never steers an active run, however it is timed', async () => {
@@ -586,8 +642,11 @@ describe('operator rules answer unmentioned messages', () => {
       : { respond: false, probability: 0.1 }
   }
 
-  async function pollingBot(runtime: ProactivityRuntime, env: Record<string, string> = {}) {
-    const state = createMemoryState()
+  async function pollingBot(
+    runtime: ProactivityRuntime,
+    env: Record<string, string> = {},
+    state = createMemoryState()
+  ) {
     const googlechatbot = tracked(createGooglechatbot(
       loadConfig({ ...ENV, GOOGLECHATBOT_PROACTIVITY_POLL_INTERVAL_MS: '20', ...env }), { state, proactivity: runtime }
     ))
@@ -595,7 +654,7 @@ describe('operator rules answer unmentioned messages', () => {
     await googlechatbot.stateConnected
     await waitFor(async () => Boolean(await state.get(cursorKey('spaces/ROOM'))))
     await new Promise(resolve => setTimeout(resolve, 5))
-    return { state, client: googlechatbot.client }
+    return { app: googlechatbot.app, state, client: googlechatbot.client }
   }
 
   function topLevel(id: string, sender: { name: string; displayName: string; type: 'HUMAN' | 'BOT' }, extra: Record<string, unknown> = {}) {
@@ -758,5 +817,140 @@ describe('operator rules answer unmentioned messages', () => {
     await waitFor(() => renderMetrics().includes('googlechatbot_proactive_decisions_total{outcome="skip_not_eligible"} 1'))
     expect(inputs.map(input => input.message.text)).toEqual(['FIRING: gated'])
     expect(mock.executions).toHaveLength(0)
+  }, 20_000)
+
+  describe('a recurring alert is investigated once per cooldown window', () => {
+    const alert = (id: string, text: string) => topLevel(id, ALERT_BOT, { text })
+    const noticeIn = (id: string) => [...mock.messages.values()]
+      .find(m => (m.thread as { name?: string } | undefined)?.name === `spaces/ROOM/threads/${id}`
+        && String(m.text).startsWith('Repeat of an alert'))
+    async function investigate(id: string, text: string, executions: number) {
+      mock.listed.push(alert(id, text))
+      await waitFor(() => mock.executions.length === executions)
+      expect(mock.executions.at(-1)!.idempotencyKey).toBe(`spaces/ROOM/messages/${id}`)
+      mock.finish(`exec-${executions}`, 'Investigated.')
+    }
+
+    test('a repeat inside the window starts no turn and links the first investigation once', async () => {
+      const { runtime } = proactivity(alertRuleClassifier)
+      await pollingBot({ ...runtime, rules: ALERT_RULES })
+      await investigate('B1', '[FIRING:1] API - Errors in logs (12 errors)', 1)
+
+      mock.listed.push(alert('B2', '[FIRING:1] API - Errors in logs (31 errors)'))
+      await waitFor(() => renderMetrics().includes('googlechatbot_proactive_decisions_total{outcome="cooldown"} 1'))
+      const notice = noticeIn('B2')
+      expect(notice?.text).toContain('<https://chat.google.com/room/ROOM/B1|this thread>')
+      expect(notice?.text).toContain('fired once since')
+      mock.listed.push(alert('B3', '[FIRING:2] API - Errors in logs (40 errors)'))
+      await waitFor(() => renderMetrics().includes('googlechatbot_proactive_decisions_total{outcome="cooldown"} 2'))
+      expect(noticeIn('B3')?.text).toContain('fired 2 times since')
+      expect([...mock.messages.values()].filter(m => String(m.text).startsWith('Repeat of an alert'))).toHaveLength(2)
+      expect(mock.executions).toHaveLength(1)
+
+      // A different alert is its own investigation.
+      await investigate('C1', '[FIRING:1] Rindexer p95 request duration', 2)
+      expect(noticeIn('C1')).toBeUndefined()
+    }, 20_000)
+
+    test('the same alert after the window, past a resolved notice, is investigated again', async () => {
+      const { runtime, inputs } = proactivity(alertRuleClassifier)
+      await pollingBot({ ...runtime, rules: ALERT_RULES }, { GOOGLECHATBOT_PROACTIVITY_RULE_COOLDOWN_MS: '400' })
+      await investigate('B1', '[FIRING:1] API - Errors in logs', 1)
+      mock.listed.push(alert('R1', '[RESOLVED] API - Errors in logs'))
+      await waitFor(() => inputs.some(input => input.message.text.includes('RESOLVED')))
+      await new Promise(resolve => setTimeout(resolve, 450))
+      await investigate('B2', '[FIRING:1] API - Errors in logs', 2)
+      expect(noticeIn('B2')).toBeUndefined()
+    }, 20_000)
+
+    test('the window survives a restart: a fresh poller on the same state still holds it', async () => {
+      const state = createMemoryState()
+      const first = proactivity(alertRuleClassifier)
+      await pollingBot({ ...first.runtime, rules: ALERT_RULES }, {}, state)
+      await investigate('B1', '[FIRING:1] API - Errors in logs', 1)
+      await drainRuntimes()
+
+      const second = proactivity(alertRuleClassifier)
+      await pollingBot({ ...second.runtime, rules: ALERT_RULES }, {}, state)
+      mock.listed.push(alert('B2', '[FIRING:1] API - Errors in logs'))
+      await waitFor(() => Boolean(noticeIn('B2')))
+      expect(second.inputs.map(input => input.message.text)).toEqual(['[FIRING:1] API - Errors in logs'])
+      expect(mock.executions).toHaveLength(1)
+    }, 20_000)
+  })
+
+  describe('a thread entered only for a rule does not take unmentioned follow-ups', () => {
+    /** Accepts every follow-up in a joined thread; rules match only FIRING. */
+    const followUpsAndAlerts = (input: ProactiveClassifierInput): Decision =>
+      input.rules ? alertRuleClassifier(input) : { respond: true, probability: 0.9 }
+    const inThread = (id: string) => ({ thread: { name: `spaces/ROOM/threads/${id}` }, threadReply: true })
+    const ownReply = (id: string, thread: string) =>
+      ({ ...topLevel(id, { name: BOT, displayName: 'Centaur', type: 'BOT' }, { text: 'Investigated.' }), ...inThread(thread) })
+
+    test("a person's unmentioned reply in an alert thread starts no turn; a mention there does", async () => {
+      const { runtime, inputs } = proactivity(followUpsAndAlerts)
+      const { state, app } = await pollingBot({ ...runtime, rules: ALERT_RULES })
+      mock.listed.push(topLevel('B1', ALERT_BOT, { text: 'FIRING: API - Errors in logs' }))
+      await waitFor(() => mock.executions.length === 1)
+      mock.finish('exec-1', 'One project is probing the API.')
+      await waitFor(async () => (await state.get<GoogleChatThreadState>(threadStateKey(threadOf('B1'))))?.activeExecution === false)
+
+      mock.listed.push(ownReply('R1', 'B1'), { ...topLevel('Q1', ALICE, { text: 'Disable this project' }), ...inThread('B1') })
+      await waitFor(() => inputs.some(input => input.message.text === 'Disable this project'))
+      await new Promise(resolve => setTimeout(resolve, 100))
+      // Only the operator rules were asked, and they decline it.
+      expect(inputs.filter(input => input.message.text === 'Disable this project').map(input => Boolean(input.rules)))
+        .toEqual([true])
+      expect(mock.executions).toHaveLength(1)
+      const threadState = await state.get<GoogleChatThreadState>(threadStateKey(threadOf('B1')))
+      expect(threadState?.ruleEntered).toBe(true)
+      expect(threadState?.proactiveEligible).toBeUndefined()
+
+      await app.request('/api/chat/events', roomMessage('Q2', 'disable that project', { mention: true, thread: 'B1' }))
+      await waitFor(() => mock.executions.length === 2)
+      expect(mock.executions[1]!.idempotencyKey).toBe('spaces/ROOM/messages/Q2')
+      mock.finish('exec-2', 'Done.')
+    }, 20_000)
+
+    test('an unmentioned reply in a thread entered by a mention still reaches the classifier', async () => {
+      const { runtime, inputs } = proactivity(followUpsAndAlerts)
+      const { state, app } = await pollingBot({ ...runtime, rules: ALERT_RULES })
+      await app.request('/api/chat/events', roomMessage('M1', 'why is the deploy red?', { mention: true, thread: 'M1' }))
+      await waitFor(() => mock.executions.length === 1)
+      mock.finish('exec-1', 'The migration timed out.')
+      await waitFor(async () => (await state.get<GoogleChatThreadState>(threadStateKey(threadOf('M1'))))?.activeExecution === false)
+
+      mock.listed.push(ownReply('R1', 'M1'), { ...topLevel('F1', ALICE, { text: 'can you retry it?' }), ...inThread('M1') })
+      await waitFor(() => mock.executions.length === 2)
+      expect(mock.executions[1]!.idempotencyKey).toBe('spaces/ROOM/messages/F1')
+      expect(inputs.filter(input => input.message.text === 'can you retry it?').map(input => Boolean(input.rules)))
+        .toEqual(expect.arrayContaining([false]))
+      expect((await state.get<GoogleChatThreadState>(threadStateKey(threadOf('M1'))))?.ruleEntered).toBeUndefined()
+      mock.finish('exec-2', 'Retried.')
+    }, 20_000)
+  })
+
+  test('rule answers log the layer and rule, including one held back by the cooldown', async () => {
+    const logs = captureDecisionLogs()
+    try {
+      const { runtime } = proactivity(alertRuleClassifier)
+      await pollingBot({ ...runtime, rules: ALERT_RULES })
+      mock.listed.push(topLevel('B1', ALERT_BOT, { text: 'FIRING: API - Errors in logs' }))
+      await waitFor(() => mock.executions.length === 1)
+      mock.finish('exec-1', 'Investigated.')
+      mock.listed.push(topLevel('B2', ALERT_BOT, { text: 'FIRING: API - Errors in logs' }))
+      mock.listed.push(topLevel('N1', ALERT_BOT, { text: 'Helm upgrade succeeded' }))
+      await waitFor(() => logs.lines.length === 3)
+      await new Promise(resolve => setTimeout(resolve, 100))
+      const byMessage = logs.lines.map(line => [line.message_name, line.layer, line.rule, line.outcome])
+        .sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+      expect(byMessage).toEqual([
+        ['spaces/ROOM/messages/B1', 'rules', 'alert', 'turn'],
+        ['spaces/ROOM/messages/B2', 'rules', 'alert', 'cooldown'],
+        ['spaces/ROOM/messages/N1', 'rules', undefined, 'declined']
+      ])
+    } finally {
+      logs.restore()
+    }
   }, 20_000)
 })

@@ -62,10 +62,13 @@ import {
 import {
   createOpenAiProactiveClassifier,
   decideWithTimeout,
+  ProactiveClassifierTimeoutError,
+  RESPOND_PROBABILITY_THRESHOLD,
   type ProactiveClassifier,
   type ProactiveDecision,
   type ProactiveThreadMessage
 } from './proactive-classifier'
+import { claimRuleCooldown, repeatNotice } from './proactive-cooldown'
 import { startProactivePoller } from './proactive-poll'
 import {
   loadProactivityRules,
@@ -2371,6 +2374,7 @@ async function shouldReplyProactively(
   const { layers } = early
   const rules = resolveProactivityRules(proactivity.rules, event.space_name)
   let decisions: Array<PromiseSettledResult<ProactiveDecision>>
+  const latencies: number[] = []
   try {
     const history = (await sharedThreadHistory(config, client, work, event))
       .slice(-PROACTIVE_HISTORY_MESSAGES)
@@ -2384,27 +2388,124 @@ async function shouldReplyProactively(
         text: normalizedEventText(event)
       }
     }
-    decisions = await Promise.allSettled(layers.map(layer => decideWithTimeout(
-      proactivity.classifier,
-      layer === 'rules' && rules ? { ...input, rules } : input,
-      proactivity.timeoutMs
-    )))
+    decisions = await Promise.allSettled(layers.map((layer, index) => {
+      const layerStartedAt = Date.now()
+      return decideWithTimeout(
+        proactivity.classifier,
+        layer === 'rules' && rules ? { ...input, rules } : input,
+        proactivity.timeoutMs
+      ).finally(() => {
+        latencies[index] = Date.now() - layerStartedAt
+      })
+    }))
   } catch (error) {
     record('error', { error: error instanceof Error ? error.message : String(error) })
     return undefined
   }
-  const { error, fields, layer, rule } = combineProactiveDecisions(layers, decisions, rules)
+  // Every classifier answer is logged once, with what became of it.
+  const settle = (outcome: string, acceptedAs: string) => {
+    incr('googlechatbot_proactive_decisions_total', { outcome })
+    logClassifierDecisions(event, layers, decisions, latencies, acceptedAs)
+  }
+  const { error, layer, rule } = combineProactiveDecisions(layers, decisions, rules)
   if (!layer) {
-    record(error === undefined ? 'decline' : 'error', { ...fields, ...(error === undefined ? {} : { error }) })
+    settle(error === undefined ? 'decline' : 'error', 'declined')
     return undefined
   }
-  const late = await check()
-  if ('skip' in late) {
-    record(`skip_${late.skip}`, fields)
-    return undefined
+  try {
+    const late = await check()
+    if ('skip' in late) {
+      settle(`skip_${late.skip}`, 'skipped')
+      return undefined
+    }
+    if (layer === 'rules') {
+      // Before anything is posted there: the app's own posts in a thread it
+      // entered only for a rule must not make it a participant.
+      await updateThreadState(state, event.thread_key, current =>
+        current.proactiveEligible === true ? {} : { ruleEntered: true })
+    }
+    if (rule && work.appSender && await repeatedAlert(config, client, state, work, event, rule)) {
+      settle('cooldown', 'cooldown')
+      return undefined
+    }
+  } catch (failure) {
+    settle('error', 'error')
+    throw failure
   }
-  record('respond', fields)
+  settle('respond', 'turn')
   return rule ? { rule } : {}
+}
+
+/**
+ * One structured line per classifier answer: the layer, the matched rule,
+ * the verdict and its score against the threshold, the latency, and the
+ * outcome (`turn`, `declined`, `timeout`, `error`, or, for an acceptance that
+ * started nothing, `skipped` or `cooldown`). Never the message text.
+ */
+function logClassifierDecisions(
+  event: NormalizedChatEvent,
+  layers: ProactiveLayer[],
+  decisions: Array<PromiseSettledResult<ProactiveDecision>>,
+  latencies: number[],
+  acceptedAs: string
+): void {
+  layers.forEach((layer, index) => {
+    const result = decisions[index]!
+    const decision = result.status === 'fulfilled' ? result.value : undefined
+    const failure: unknown = result.status === 'rejected' ? result.reason : undefined
+    const failed = failure instanceof ProactiveClassifierTimeoutError ? 'timeout' : 'error'
+    logInfo('googlechatbot_proactive_classifier_decision', {
+      layer,
+      ...(decision?.rule ? { rule: decision.rule } : {}),
+      space_name: event.space_name,
+      message_name: event.chat.message_name ?? null,
+      verdict: decision ? (decision.respond ? 'respond' : 'decline') : null,
+      score: decision?.probability ?? null,
+      threshold: RESPOND_PROBABILITY_THRESHOLD,
+      latency_ms: latencies[index] ?? null,
+      outcome: decision ? (decision.respond ? acceptedAs : 'declined') : failed,
+      ...(failure === undefined ? {} : { error: failure instanceof Error ? failure.message : String(failure) })
+    })
+  })
+}
+
+/**
+ * Whether another app's alert repeats one this rule investigated within the
+ * cooldown window. A repeat gets a one-line link to that investigation in its
+ * own thread instead of a turn. The line's id is fixed per obligation, so a
+ * retried obligation cannot post it twice.
+ */
+async function repeatedAlert(
+  config: AppConfig,
+  client: ChatEdgeClient,
+  state: StateAdapter,
+  work: GoogleChatWorkObligation,
+  event: NormalizedChatEvent,
+  rule: ProactivityRule
+): Promise<boolean> {
+  const threadName = event.chat.thread_name
+  const messageName = event.chat.message_name
+  if (!threadName || !messageName) return false
+  const cooldownMs = config.GOOGLECHATBOT_PROACTIVITY_RULE_COOLDOWN_MS
+  const hit = await claimRuleCooldown(state, {
+    cooldownMs,
+    messageName,
+    rule: rule.name,
+    spaceName: event.space_name,
+    text: normalizedEventText(event),
+    threadName
+  })
+  if (!hit) return false
+  try {
+    await client.createMessage(
+      event.space_name,
+      { text: repeatNotice(hit, cooldownMs) },
+      { messageId: `client-centaur-repeat-${work.workId.replace(/-/g, '')}`, threadName }
+    )
+  } catch (error) {
+    if (!(error instanceof ChatApiError) || error.status !== 409) throw error
+  }
+  return true
 }
 
 /** What the layers' answers add up to: the layer that accepted and the rule
@@ -2413,33 +2514,24 @@ function combineProactiveDecisions(
   layers: ProactiveLayer[],
   decisions: Array<PromiseSettledResult<ProactiveDecision>>,
   rules: ProactivityRule[] | undefined
-): { error?: string; fields: Record<string, unknown>; layer?: ProactiveLayer; rule?: ProactivityRule } {
-  const fields: Record<string, unknown> = {}
-  layers.forEach((layer, index) => {
-    const result = decisions[index]!
-    if (result.status === 'fulfilled' && result.value.probability !== undefined) {
-      fields[`${layer}_probability`] = result.value.probability
-    }
-  })
+): { error?: string; layer?: ProactiveLayer; rule?: ProactivityRule } {
   const layer = layers.find((_, index) => {
     const result = decisions[index]!
     return result.status === 'fulfilled' && result.value.respond
   })
   if (!layer) {
     const failure = decisions.find(result => result.status === 'rejected')
-    if (!failure) return { fields }
+    if (!failure) return {}
     const reason: unknown = failure.reason
-    return { error: reason instanceof Error ? reason.message : String(reason), fields }
+    return { error: reason instanceof Error ? reason.message : String(reason) }
   }
-  fields.layer = layer
   // A matching rule shapes the reply even when the joined-thread layer
   // also accepted the message.
   const rulesDecision = decisions[layers.indexOf('rules')]
   const rule = rulesDecision?.status === 'fulfilled' && rulesDecision.value.respond
     ? rules?.find(item => item.name === rulesDecision.value.rule)
     : undefined
-  if (rule) fields.rule = rule.name
-  return { fields, layer, ...(rule ? { rule } : {}) }
+  return { layer, ...(rule ? { rule } : {}) }
 }
 
 function proactiveThreadMessage(

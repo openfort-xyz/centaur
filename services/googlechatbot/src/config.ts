@@ -199,6 +199,10 @@ const EnvSchema = z.object({
   // Directory of operator rule files (see proactivity-rules.ts); unset means
   // no rules, so only threads the app joined get unmentioned replies.
   GOOGLECHATBOT_PROACTIVITY_RULES_DIR: z.string().optional(),
+  // After an operator rule investigates another app's alert, the same alert
+  // title in the same space under the same rule starts no turn for this long;
+  // each repeat gets a one-line link to the investigated thread instead.
+  GOOGLECHATBOT_PROACTIVITY_RULE_COOLDOWN_MS: z.coerce.number().int().positive().default(6 * 60 * 60 * 1_000),
 
   // Optional reaction on the message that starts a turn, removed when the
   // answer is posted. Google's reactions.create/delete reject app auth, so the

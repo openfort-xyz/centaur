@@ -88,7 +88,22 @@ with the OpenAI Decisions API using recent thread history; a decline, a classifi
 thread, or a message seen while a run is active stays silent. An unmentioned
 message never steers an active execution and never starts one if a newer turn
 began after it was sent. A stop ends participation until the next mention.
-DMs are always addressed and never polled.
+DMs are always addressed and never polled. A thread the app entered only to
+answer an operator rule match is not opted in by the app's own posts there:
+a person's unmentioned reply is checked against the rules alone, and a
+mention opts the thread in as anywhere else. Each classifier answer logs one
+`googlechatbot_proactive_classifier_decision` line (layer, rule, space,
+message name, verdict, score, threshold, latency, and outcome `turn`,
+`declined`, `timeout`, `error`, `skipped`, or `cooldown`), never the text.
+
+When an operator rule answers another app's alert, its first line is
+normalized (lowercased; UUIDs, hex ids, timestamps, numbers and any token with
+a digit dropped; punctuation and whitespace collapsed) and keyed per space,
+rule, and title in the durable state. The same key within
+`GOOGLECHATBOT_PROACTIVITY_RULE_COOLDOWN_MS` of the investigated alert starts
+no turn; the repeat gets one line in its own thread linking the investigated
+thread and counting repeats. Repeats never extend the window, and a resolved
+notice keeps its status word, so it has its own key.
 
 ## Original-message reaction
 
@@ -133,6 +148,7 @@ See `.env.example` and the `googlechatbot` Helm values. Important settings:
 | `GOOGLECHATBOT_PROACTIVITY_CLASSIFIER` / `GOOGLECHATBOT_PROACTIVITY_MODEL` | `openai` on `gpt-6-luna` by default. |
 | `GOOGLECHATBOT_PROACTIVITY_OPENAI_API_KEY` | Classifier key; falls back to `OPENAI_API_KEY`. Required when enabled. |
 | `GOOGLECHATBOT_PROACTIVITY_TIMEOUT_MS` / `GOOGLECHATBOT_PROACTIVITY_POLL_INTERVAL_MS` | Decision deadline (default 2 s) and poll interval (default 5 s). |
+| `GOOGLECHATBOT_PROACTIVITY_RULE_COOLDOWN_MS` | Window in which a repeat of an app alert a rule already investigated starts no turn; default 6 h. |
 | `GOOGLECHATBOT_MESSAGE_OVERRIDES_STRATEGY` / `GOOGLECHATBOT_MESSAGE_OVERRIDES_MODEL` | `flags` (default) or `llm`, which classifies natural-language model requests with the OpenAI Decisions API on `gpt-6-luna`. |
 | `GOOGLECHATBOT_SHUTDOWN_DRAIN_MS` | How long SIGTERM waits for live turns; default 20 s. |
 | `GOOGLECHATBOT_DRIVE_DOWNLOAD_USER` | Dedicated DWD Drive-read subject; missing access degrades to attachment metadata. |
