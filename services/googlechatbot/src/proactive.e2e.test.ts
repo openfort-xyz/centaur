@@ -26,7 +26,11 @@ async function drainRuntimes(): Promise<void> {
 }
 const THREAD = threadKeyFor('ROOM', 'T1')
 
-function roomMessage(id: string, text: string, opts: { mention?: boolean; user?: string; eventTime?: string } = {}) {
+function roomMessage(
+  id: string,
+  text: string,
+  opts: { mention?: boolean; user?: string; eventTime?: string; thread?: string } = {}
+) {
   const user = opts.user ?? 'users/U1'
   return {
     method: 'POST',
@@ -38,7 +42,7 @@ function roomMessage(id: string, text: string, opts: { mention?: boolean; user?:
       message: {
         name: `spaces/ROOM/messages/${id}`,
         text,
-        thread: { name: 'spaces/ROOM/threads/T1' },
+        thread: { name: `spaces/ROOM/threads/${opts.thread ?? 'T1'}` },
         threadReply: true,
         sender: { name: user, displayName: user === 'users/U1' ? 'Alice' : 'Bob', type: 'HUMAN' },
         ...(opts.mention
@@ -598,7 +602,7 @@ describe('operator rules answer unmentioned messages', () => {
     await googlechatbot.stateConnected
     await waitFor(async () => Boolean(await state.get(cursorKey('spaces/ROOM'))))
     await new Promise(resolve => setTimeout(resolve, 5))
-    return { state, client: googlechatbot.client }
+    return { app: googlechatbot.app, state, client: googlechatbot.client }
   }
 
   function topLevel(id: string, sender: { name: string; displayName: string; type: 'HUMAN' | 'BOT' }, extra: Record<string, unknown> = {}) {
@@ -820,6 +824,57 @@ describe('operator rules answer unmentioned messages', () => {
       await waitFor(() => Boolean(noticeIn('B2')))
       expect(second.inputs.map(input => input.message.text)).toEqual(['[FIRING:1] API - Errors in logs'])
       expect(mock.executions).toHaveLength(1)
+    }, 20_000)
+  })
+
+  describe('a thread entered only for a rule does not take unmentioned follow-ups', () => {
+    /** Accepts every follow-up in a joined thread; rules match only FIRING. */
+    const followUpsAndAlerts = (input: ProactiveClassifierInput): Decision =>
+      input.rules ? alertRuleClassifier(input) : { respond: true, probability: 0.9 }
+    const inThread = (id: string) => ({ thread: { name: `spaces/ROOM/threads/${id}` }, threadReply: true })
+    const ownReply = (id: string, thread: string) =>
+      ({ ...topLevel(id, { name: BOT, displayName: 'Centaur', type: 'BOT' }, { text: 'Investigated.' }), ...inThread(thread) })
+
+    test("a person's unmentioned reply in an alert thread starts no turn; a mention there does", async () => {
+      const { runtime, inputs } = proactivity(followUpsAndAlerts)
+      const { state, app } = await pollingBot({ ...runtime, rules: ALERT_RULES })
+      mock.listed.push(topLevel('B1', ALERT_BOT, { text: 'FIRING: API - Errors in logs' }))
+      await waitFor(() => mock.executions.length === 1)
+      mock.finish('exec-1', 'One project is probing the API.')
+      await waitFor(async () => (await state.get<GoogleChatThreadState>(threadStateKey(threadOf('B1'))))?.activeExecution === false)
+
+      mock.listed.push(ownReply('R1', 'B1'), { ...topLevel('Q1', ALICE, { text: 'Disable this project' }), ...inThread('B1') })
+      await waitFor(() => inputs.some(input => input.message.text === 'Disable this project'))
+      await new Promise(resolve => setTimeout(resolve, 100))
+      // Only the operator rules were asked, and they decline it.
+      expect(inputs.filter(input => input.message.text === 'Disable this project').map(input => Boolean(input.rules)))
+        .toEqual([true])
+      expect(mock.executions).toHaveLength(1)
+      const threadState = await state.get<GoogleChatThreadState>(threadStateKey(threadOf('B1')))
+      expect(threadState?.ruleEntered).toBe(true)
+      expect(threadState?.proactiveEligible).toBeUndefined()
+
+      await app.request('/api/chat/events', roomMessage('Q2', 'disable that project', { mention: true, thread: 'B1' }))
+      await waitFor(() => mock.executions.length === 2)
+      expect(mock.executions[1]!.idempotencyKey).toBe('spaces/ROOM/messages/Q2')
+      mock.finish('exec-2', 'Done.')
+    }, 20_000)
+
+    test('an unmentioned reply in a thread entered by a mention still reaches the classifier', async () => {
+      const { runtime, inputs } = proactivity(followUpsAndAlerts)
+      const { state, app } = await pollingBot({ ...runtime, rules: ALERT_RULES })
+      await app.request('/api/chat/events', roomMessage('M1', 'why is the deploy red?', { mention: true, thread: 'M1' }))
+      await waitFor(() => mock.executions.length === 1)
+      mock.finish('exec-1', 'The migration timed out.')
+      await waitFor(async () => (await state.get<GoogleChatThreadState>(threadStateKey(threadOf('M1'))))?.activeExecution === false)
+
+      mock.listed.push(ownReply('R1', 'M1'), { ...topLevel('F1', ALICE, { text: 'can you retry it?' }), ...inThread('M1') })
+      await waitFor(() => mock.executions.length === 2)
+      expect(mock.executions[1]!.idempotencyKey).toBe('spaces/ROOM/messages/F1')
+      expect(inputs.filter(input => input.message.text === 'can you retry it?').map(input => Boolean(input.rules)))
+        .toEqual(expect.arrayContaining([false]))
+      expect((await state.get<GoogleChatThreadState>(threadStateKey(threadOf('M1'))))?.ruleEntered).toBeUndefined()
+      mock.finish('exec-2', 'Retried.')
     }, 20_000)
   })
 })

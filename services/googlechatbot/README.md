@@ -88,7 +88,10 @@ with the OpenAI Decisions API using recent thread history; a decline, a classifi
 thread, or a message seen while a run is active stays silent. An unmentioned
 message never steers an active execution and never starts one if a newer turn
 began after it was sent. A stop ends participation until the next mention.
-DMs are always addressed and never polled.
+DMs are always addressed and never polled. A thread the app entered only to
+answer an operator rule match is not opted in by the app's own posts there:
+a person's unmentioned reply is checked against the rules alone, and a
+mention opts the thread in as anywhere else.
 
 When an operator rule answers another app's alert, its first line is
 normalized (lowercased; UUIDs, hex ids, timestamps, numbers and any token with

@@ -2404,6 +2404,12 @@ async function shouldReplyProactively(
     record(`skip_${late.skip}`, fields)
     return undefined
   }
+  if (layer === 'rules') {
+    // Before anything is posted there: the app's own posts in a thread it
+    // entered only for a rule must not make it a participant.
+    await updateThreadState(state, event.thread_key, current =>
+      current.proactiveEligible === true ? {} : { ruleEntered: true })
+  }
   if (rule && work.appSender && await repeatedAlert(config, client, state, work, event, rule)) {
     record('cooldown', fields)
     return undefined

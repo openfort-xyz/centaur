@@ -75,6 +75,10 @@ export type GoogleChatThreadState = {
   /** Names of the operator rules whose context a turn in this thread already
    * carried; a rule's context rides only on the first turn it starts. */
   proactiveRulesSent?: string[]
+  /** The app entered this thread only to answer an operator rule match. Its
+   * own posts here do not opt the thread in, so a person's unmentioned reply
+   * gets no follow-up turn; a mention still opts in as anywhere else. */
+  ruleEntered?: boolean
 }
 
 /** What brings the app into a thread: a person mentioning it, or the app's
@@ -89,7 +93,8 @@ export type ThreadJoin = {
 
 /** The thread-state patch that opts a thread into unmentioned replies, or `{}`.
  * Only in a space listed for contextual replies (`proactiveSpaces` is
- * undefined when the feature is off), never in a DM. A stop ends
+ * undefined when the feature is off), never in a DM, and never by an app post
+ * in a thread the app entered only for a rule match. A stop ends
  * participation until the next mention: a mention sent after the stop opts
  * back in, but an app post never does, because the app's own answer to the
  * stop is itself a post sent after it. The opt-in time never moves backwards,
@@ -101,6 +106,7 @@ export function proactiveOptIn(
   proactiveSpaces: readonly string[] | undefined
 ): Partial<GoogleChatThreadState> {
   if (join.spaceType === 'DIRECT_MESSAGE' || !proactiveSpaces?.includes(join.spaceName)) return {}
+  if (join.by === 'app_post' && current.ruleEntered === true) return {}
   const stoppedAt = current.stopRequestedAt
   if (stoppedAt !== undefined && (join.by === 'app_post' || join.sentAt <= stoppedAt)) return {}
   return {
