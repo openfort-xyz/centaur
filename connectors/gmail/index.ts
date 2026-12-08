@@ -252,6 +252,8 @@ function attachmentPart(ctx: Ctx, file: AttachmentInput, data: Uint8Array): stri
 }
 
 interface OutgoingMessage {
+  /** A send-as address of the mailbox; Gmail replaces any other with the default address. */
+  from?: string;
   to: string;
   subject: string;
   body: string;
@@ -265,7 +267,9 @@ interface OutgoingMessage {
 
 /** RFC 2822 (MIME) text for a message; the caller base64urls it. */
 async function buildMessage(ctx: Ctx, input: OutgoingMessage, what: string): Promise<string> {
-  const head: string[] = [`To: ${addressList(ctx, input.to)}`];
+  const head: string[] = [];
+  if (input.from) head.push(`From: ${addressList(ctx, input.from)}`);
+  head.push(`To: ${addressList(ctx, input.to)}`);
   if (input.cc) head.push(`Cc: ${addressList(ctx, input.cc)}`);
   if (input.bcc) head.push(`Bcc: ${addressList(ctx, input.bcc)}`);
   head.push(`Subject: ${headerValue(ctx, input.subject)}`);
@@ -472,10 +476,13 @@ export async function list_labels(args: {}, ctx: Ctx): Promise<{ labels: Label[]
  * lists (`Ana <a@b.com>, b@c.com`); subject and display names are RFC 2047 encoded when not
  * ASCII. Attachments are `{ path }` entries naming files in the sandbox: the runtime reads each
  * one into the MIME message (Gmail takes the bytes inside the raw message), refusing when they
- * total more than Gmail's 25 MB limit. Returns the sent message (id, threadId, labelIds).
+ * total more than Gmail's 25 MB limit. `from` picks one of the mailbox's verified send-as
+ * addresses (`Ana <ana@b.com>`); without it, or for an unverified one, Gmail uses the default.
+ * Returns the sent message (id, threadId, labelIds).
  */
 export async function send_message(
   args: {
+    from?: string;
     to: string;
     subject: string;
     body: string;
@@ -493,11 +500,13 @@ export async function send_message(
 /**
  * Reply in the original message's thread: recipient is the original `From`, the subject gets a
  * `Re: ` prefix unless it has one, and `In-Reply-To`/`References` carry the original `Message-ID`.
- * Same `html`/`attachments` support as `send_message`: each attachment is a `path` in the sandbox.
+ * Same `from`/`html`/`attachments` support as `send_message`: each attachment is a `path` in the
+ * sandbox.
  */
 export async function reply(
   args: {
     message_id: string;
+    from?: string;
     body: string;
     html?: string;
     attachments?: AttachmentInput[];
@@ -519,6 +528,7 @@ export async function reply(
     await buildMessage(
       ctx,
       {
+        from: args.from,
         to,
         subject: subject.toLowerCase().startsWith("re:") ? subject : `Re: ${subject}`,
         body: args.body,
