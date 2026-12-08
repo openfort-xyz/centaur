@@ -91,7 +91,10 @@ began after it was sent. A stop ends participation until the next mention.
 DMs are always addressed and never polled. A thread the app entered only to
 answer an operator rule match is not opted in by the app's own posts there:
 a person's unmentioned reply is checked against the rules alone, and a
-mention opts the thread in as anywhere else.
+mention opts the thread in as anywhere else. Each classifier answer logs one
+`googlechatbot_proactive_classifier_decision` line (layer, rule, space,
+message name, verdict, score, threshold, latency, and outcome `turn`,
+`declined`, `timeout`, `error`, `skipped`, or `cooldown`), never the text.
 
 When an operator rule answers another app's alert, its first line is
 normalized (lowercased; UUIDs, hex ids, timestamps, numbers and any token with

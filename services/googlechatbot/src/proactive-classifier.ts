@@ -7,7 +7,7 @@ import { stripTrailingSlashes } from './url'
 
 const MAX_MESSAGE_CHARS = 2_000
 // Minimum probability that the bot should reply.
-const RESPOND_PROBABILITY_THRESHOLD = 0.5
+export const RESPOND_PROBABILITY_THRESHOLD = 0.5
 
 export type ProactiveThreadMessage = {
   author: string
@@ -160,6 +160,14 @@ function firstMatchingRule(rules: ProactivityRule[], probabilities: number[]): P
   return { probability: probabilities[index], respond: true, rule: rules[index]!.name }
 }
 
+/** The classifier missed its deadline. */
+export class ProactiveClassifierTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`proactive classifier timed out after ${timeoutMs}ms`)
+    this.name = 'ProactiveClassifierTimeoutError'
+  }
+}
+
 /** Runs the classifier under the configured deadline; a late decision declines.
  * An explicit timer, not AbortSignal.timeout: Bun does not deliver that
  * signal's abort event to a listener once nothing else references it. */
@@ -170,7 +178,7 @@ export async function decideWithTimeout(
 ): Promise<ProactiveDecision> {
   const controller = new AbortController()
   const timer = setTimeout(
-    () => controller.abort(new Error(`proactive classifier timed out after ${timeoutMs}ms`)),
+    () => controller.abort(new ProactiveClassifierTimeoutError(timeoutMs)),
     timeoutMs
   )
   try {
