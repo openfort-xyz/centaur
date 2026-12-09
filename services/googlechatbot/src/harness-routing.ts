@@ -29,3 +29,14 @@ export function resolveEnabledOverrides(
   }
   return overrides
 }
+
+/** The harness `--claude` selects: the sandbox, which has a browser and a desktop. */
+export const SANDBOX_RERUN_HARNESS = 'claudecode'
+
+const SANDBOX_RERUN_PATTERN = /^RERUN_IN_SANDBOX:[^\S\r\n]*(\S[^\r\n]*)$/
+
+/** The reason, when an answer is exactly the one-line rerun sentinel
+ * `RERUN_IN_SANDBOX: <short reason>` and nothing else. */
+export function sandboxRerunReason(answer: string): string | undefined {
+  return SANDBOX_RERUN_PATTERN.exec(answer.trim())?.[1]
+}

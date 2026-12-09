@@ -280,6 +280,34 @@ provider selections, and the footer names the pinned model.
 `sandbox.extraEnv` by the chart. Unqualified Sol requests in LLM override mode
 select `gpt-6.1-sol`; an explicit GPT-6 Sol request still selects `gpt-6-sol`.
 
+### Rerun in the sandbox
+
+A nanocode turn has no browser or desktop. Instead of asking the person to
+resend with `--claude`, its prompt can make the whole final answer one line:
+
+```text
+RERUN_IN_SANDBOX: <short reason>
+```
+
+The bot does not post that answer. It runs the same message once more exactly
+as `--claude` on it would (same thread, text, and requester; the thread stays
+on Claude Code afterwards) and delivers the second run's answer in the same
+acknowledgement, which reads "continuing in the sandbox" in between. The
+reason is logged, never shown.
+
+- The line must be the entire answer, with a non-empty reason. Any other
+  answer, including one that only contains the line, is delivered as written.
+- It applies only to a person's turn (a mention, a DM, or a followed thread
+  reply) that ran on nanocode, on a message that selected no harness, in a
+  deployment where `claudecode` is enabled. Proactive turns, turns started by
+  another app's post, and named bots (nanocode only) deliver the line as
+  written.
+- A message reruns at most once. If the second run also answers with the
+  line, the person gets a one-line failure instead.
+- Stop works throughout: the Stop button stays on the acknowledgement between
+  the runs, and a stop sent before the second run starts prevents it.
+- The request survives a restart at any point, like any other turn.
+
 ## Verification
 
 ```bash

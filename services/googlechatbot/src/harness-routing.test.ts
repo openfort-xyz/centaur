@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { createMemoryState } from '@chat-adapter/state-memory'
 import { loadConfig } from './config'
-import { isHarnessEnabled, parseEnabledHarnesses, resolveEnabledOverrides } from './harness-routing'
+import {
+  isHarnessEnabled,
+  parseEnabledHarnesses,
+  resolveEnabledOverrides,
+  sandboxRerunReason
+} from './harness-routing'
 import { extractMessageOverrides, validateStrategyOverrides } from './overrides'
 import { defaultModelForHarness, effectiveReasoningForHarness, buildResponseContextWidget, reasoningForModel } from './response-context'
 import { createSession } from './session-api'
@@ -90,6 +95,24 @@ describe('upstream harness parity', () => {
     } finally {
       await lease?.release()
       await state.disconnect()
+    }
+  })
+})
+
+describe('sandboxRerunReason', () => {
+  test('reads the reason only when the whole answer is the one sentinel line', () => {
+    expect(sandboxRerunReason('RERUN_IN_SANDBOX: needs a browser')).toBe('needs a browser')
+    expect(sandboxRerunReason('\n  RERUN_IN_SANDBOX:needs the desktop\n')).toBe('needs the desktop')
+    for (const answer of [
+      '',
+      'RERUN_IN_SANDBOX:',
+      'RERUN_IN_SANDBOX needs a browser',
+      'rerun_in_sandbox: needs a browser',
+      'Sorry.\nRERUN_IN_SANDBOX: needs a browser',
+      'RERUN_IN_SANDBOX: needs a browser\nResend with --claude.',
+      '`RERUN_IN_SANDBOX: needs a browser`'
+    ]) {
+      expect(sandboxRerunReason(answer)).toBeUndefined()
     }
   })
 })
