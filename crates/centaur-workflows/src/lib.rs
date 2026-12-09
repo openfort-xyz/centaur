@@ -4726,50 +4726,96 @@ async fn run_agent_session_turn(
         )
         .await?;
 
-    let events = session_runtime
-        .stream_events(&thread_key, 0, Some(&execution.execution_id))
-        .await?;
-    pin_mut!(events);
-    let mut output_lines = Vec::new();
-    while let Some(event) = events.try_next().await? {
-        if event.execution_id.as_deref() != Some(execution.execution_id.as_str()) {
-            continue;
+    // The session runtime ends a sandbox execution at its `max_duration_ms`
+    // itself. Nothing ends a brain turn, so its wait is bounded here.
+    let brain_turn = matches!(session.harness_type, HarnessType::Nanocode);
+    let interrupt = {
+        let session_runtime = session_runtime.clone();
+        let thread_key = thread_key.clone();
+        let execution_id = execution.execution_id.clone();
+        async move {
+            let reason = format!("agent turn exceeded max_duration_ms={max_duration_ms}");
+            if let Err(error) = session_runtime
+                .interrupt_active_execution(&thread_key, &reason)
+                .await
+            {
+                warn!(
+                    %thread_key,
+                    execution_id,
+                    %error,
+                    "interrupting the timed out agent turn failed"
+                );
+            }
         }
-        match event.event_type.as_str() {
-            SESSION_OUTPUT_LINE_EVENT => {
-                if let Some(line) = event.payload.as_str() {
-                    output_lines.push(line.to_owned());
+    };
+    let turn = async move {
+        let events = session_runtime
+            .stream_events(&thread_key, 0, Some(&execution.execution_id))
+            .await?;
+        pin_mut!(events);
+        let mut output_lines = Vec::new();
+        while let Some(event) = events.try_next().await? {
+            if event.execution_id.as_deref() != Some(execution.execution_id.as_str()) {
+                continue;
+            }
+            match event.event_type.as_str() {
+                SESSION_OUTPUT_LINE_EVENT => {
+                    if let Some(line) = event.payload.as_str() {
+                        output_lines.push(line.to_owned());
+                    }
                 }
+                "session.execution_completed" => {
+                    return Ok(AgentTurnResult {
+                        thread_key: thread_key.into_string(),
+                        execution_id: execution.execution_id,
+                        status: "completed".to_owned(),
+                        result_text: agent_turn_result_text(&event.payload, &output_lines),
+                        output_lines,
+                    });
+                }
+                "session.execution_failed" | "session.execution_cancelled" => {
+                    let result = AgentTurnResult {
+                        thread_key: thread_key.into_string(),
+                        execution_id: execution.execution_id,
+                        status: event.event_type,
+                        result_text: agent_turn_result_text(&event.payload, &output_lines),
+                        output_lines,
+                    };
+                    return Err(WorkflowRuntimeError::Upstream(format!(
+                        "agent turn {} for thread {} ended with {}",
+                        result.execution_id, result.thread_key, result.status
+                    )));
+                }
+                _ => {}
             }
-            "session.execution_completed" => {
-                return Ok(AgentTurnResult {
-                    thread_key: thread_key.into_string(),
-                    execution_id: execution.execution_id,
-                    status: "completed".to_owned(),
-                    result_text: agent_turn_result_text(&event.payload, &output_lines),
-                    output_lines,
-                });
-            }
-            "session.execution_failed" | "session.execution_cancelled" => {
-                let result = AgentTurnResult {
-                    thread_key: thread_key.into_string(),
-                    execution_id: execution.execution_id,
-                    status: event.event_type,
-                    result_text: agent_turn_result_text(&event.payload, &output_lines),
-                    output_lines,
-                };
-                return Err(WorkflowRuntimeError::Upstream(format!(
-                    "agent turn {} for thread {} ended with {}",
-                    result.execution_id, result.thread_key, result.status
-                )));
-            }
-            _ => {}
         }
-    }
 
-    Err(WorkflowRuntimeError::Upstream(
-        "session event stream ended before terminal execution event".to_owned(),
-    ))
+        Err(WorkflowRuntimeError::Upstream(
+            "session event stream ended before terminal execution event".to_owned(),
+        ))
+    };
+    if !brain_turn {
+        return turn.await;
+    }
+    within_max_duration(max_duration_ms, turn, interrupt).await
+}
+
+/// Wait for an agent turn for at most its `max_duration_ms`. A turn still
+/// unfinished by then is interrupted and reported as an error, so its caller
+/// never waits forever.
+async fn within_max_duration<T>(
+    max_duration_ms: u64,
+    turn: impl Future<Output = Result<T, WorkflowRuntimeError>>,
+    interrupt: impl Future<Output = ()>,
+) -> Result<T, WorkflowRuntimeError> {
+    let max_duration = Duration::from_millis(max_duration_ms);
+    let Ok(outcome) = tokio::time::timeout(max_duration, turn).await else {
+        interrupt.await;
+        return Err(WorkflowRuntimeError::Upstream(format!(
+            "agent turn exceeded max_duration_ms={max_duration_ms} and was interrupted"
+        )));
+    };
+    outcome
 }
 
 fn agent_turn_result_text(terminal_payload: &Value, output_lines: &[String]) -> String {
@@ -4895,6 +4941,31 @@ pub enum WorkflowRuntimeError {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[tokio::test]
+    async fn a_turn_that_never_ends_is_interrupted_at_its_max_duration() {
+        let interrupted = std::sync::atomic::AtomicBool::new(false);
+        let interrupt = async { interrupted.store(true, std::sync::atomic::Ordering::Release) };
+        let never = std::future::pending::<Result<(), WorkflowRuntimeError>>();
+
+        let error = within_max_duration(20, never, interrupt).await.unwrap_err();
+
+        assert!(
+            matches!(&error, WorkflowRuntimeError::Upstream(_)),
+            "{error}"
+        );
+        assert!(error.to_string().contains("max_duration_ms=20"), "{error}");
+        assert!(interrupted.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_ends_in_time_is_returned_without_an_interrupt() {
+        let interrupt = async { panic!("a finished turn must not be interrupted") };
+
+        let outcome = within_max_duration(60_000, async { Ok("done") }, interrupt).await;
+
+        assert_eq!(outcome.unwrap(), "done");
+    }
 
     #[test]
     fn queued_nanocodex_tasks_resume_on_codex() {

@@ -248,6 +248,7 @@ enum Open {
 struct Thread {
     session_id: String,
     inbox: TurnInbox<OneLog>,
+    host: Arc<Host>,
     wake: watch::Sender<u64>,
     driving: AtomicBool,
     /// Kept alive for the inbox's lifetime.
@@ -526,6 +527,7 @@ impl Brain {
             last_forwarded_seq: AtomicU64::new(durable),
             session_id: session_id.to_owned(),
             activity_events: self.activity_events.clone(),
+            model_failure: Mutex::default(),
         });
         let mut record = SessionRecord::root(session_id, session_model, None);
         record.initial = Some(InitialSettings {
@@ -537,7 +539,7 @@ impl Brain {
             &parts.store,
             record,
             parts.log,
-            host,
+            Arc::clone(&host) as Arc<dyn InboxHost>,
             LOG_WINDOW,
         )
         .await?;
@@ -550,6 +552,7 @@ impl Brain {
         Ok(Some(Thread {
             session_id: session_id.to_owned(),
             inbox,
+            host,
             wake,
             driving: AtomicBool::new(false),
             _runtime: runtime,
@@ -739,6 +742,43 @@ impl Thread {
         })
     }
 
+    /// End an interrupted turn as failed when what interrupted it is a model
+    /// call the provider refused. nanocode leaves such a turn pending, and
+    /// driving it again would wait out the provider's whole retry delay with
+    /// nothing telling the caller. Any other interruption resumes.
+    async fn fail_refused(&self, request_id: &str) {
+        let refused = self
+            .host
+            .model_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(error) = refused else {
+            return;
+        };
+        warn!(
+            session_id = %self.session_id,
+            request_id,
+            error,
+            "failing the turn: its model call was refused"
+        );
+        let outcome = Map::from_iter([("error".to_owned(), Value::String(error))]);
+        let finished = self
+            .inbox
+            .log()
+            .finish(request_id, TurnState::Failed, &outcome)
+            .await
+            .map_err(|error| error.to_string());
+        let published = match finished {
+            Ok(Some((_, event))) => self.host.publish(vec![event]).await,
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = published {
+            warn!(session_id = %self.session_id, request_id, %error, "failing the turn failed");
+        }
+    }
+
     fn wake(&self, seq: u64) {
         self.wake.send_if_modified(|latest| {
             let newer = seq > *latest;
@@ -764,6 +804,9 @@ impl Thread {
                         nanocode_executor::sleep(DRIVE_POLL).await;
                     }
                     Ok(Driven::Busy) => nanocode_executor::sleep(DRIVE_POLL).await,
+                    Ok(Driven::Interrupted(request_id)) => {
+                        thread.fail_refused(&request_id).await;
+                    }
                     Ok(_) => {}
                     Err(error) => {
                         warn!(session_id = %thread.session_id, %error, "drive failed");
@@ -800,6 +843,28 @@ struct Host {
     last_forwarded_seq: AtomicU64,
     session_id: String,
     activity_events: Option<mpsc::Sender<ActivityInput>>,
+    /// The error of the run's failed model call while nothing but the run's
+    /// end has followed it: what tells a turn the provider refused from one
+    /// interrupted for any other reason.
+    model_failure: Mutex<Option<String>>,
+}
+
+/// Follow one durable log event of a run: `failure` holds the error of the
+/// run's failed model call for as long as only the run's end has followed it.
+fn note_model_failure(failure: &mut Option<String>, raw: &str) {
+    if failure.is_none() && !raw.contains("\"model.call.failed\"") {
+        return;
+    }
+    let body: Value = serde_json::from_str(raw).unwrap_or_default();
+    let event = &body["event"];
+    match event["type"].as_str() {
+        Some("model.call.failed") if body["source"] == "agent" => {
+            *failure = event["payload"]["error"].as_str().map(str::to_owned);
+        }
+        // How a run ends after its model call failed.
+        Some("run.error" | "run.failed") => {}
+        _ => *failure = None,
+    }
 }
 
 impl InboxHost for Host {
@@ -827,6 +892,13 @@ impl InboxHost for Host {
                 // (including `model.call.failed`) arrive with `seq > 0`.
                 let is_live_telemetry = event.seq == 0;
                 let is_new_durable = event.seq > prev_forwarded;
+                if is_new_durable {
+                    let mut failure = self
+                        .model_failure
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    note_model_failure(&mut failure, event.event.get());
+                }
                 if !is_live_telemetry && !is_new_durable {
                     continue;
                 }
@@ -1323,7 +1395,181 @@ impl<F: Resident> Route<F> for NoRoute {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use axum::{Json, Router, http::StatusCode, routing::post};
+
     use super::*;
+    use crate::projector::{Entry, Projector, StreamEvent};
+
+    /// The first terminal stream event of the thread's log.
+    async fn terminal(
+        commands: &mpsc::UnboundedSender<Command>,
+        thread: &ThreadRef,
+    ) -> StreamEvent {
+        let mut projector = Projector::new(&thread.session_id, &thread.key);
+        let mut cursor = 0;
+        loop {
+            let (reply, page) = oneshot::channel();
+            let command = Command::Page {
+                thread: thread.clone(),
+                after: cursor,
+                reply,
+            };
+            assert!(commands.send(command).is_ok(), "the worker stopped");
+            let page = page.await.unwrap().unwrap();
+            for logged in &page.events {
+                let body: Value = serde_json::from_str(logged.event.get()).unwrap();
+                let entry = Entry {
+                    seq: logged.seq,
+                    request_id: logged.request_id.as_deref(),
+                    created_at_ms: logged.created_at,
+                    body: &body,
+                };
+                if let Some(event) = projector
+                    .project(&entry)
+                    .into_iter()
+                    .find(|event| event.terminal)
+                {
+                    return event;
+                }
+            }
+            cursor = page.next_cursor;
+            if !page.has_more {
+                tokio::time::sleep(DRIVE_POLL).await;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_model_call_fails_the_turn_without_a_second_call() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let refuse = move || {
+            seen.fetch_add(1, Ordering::AcqRel);
+            std::future::ready((
+                StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", "77859")],
+                Json(json!({
+                    "type": "error",
+                    "error": {
+                        "type": "rate_limit_error",
+                        "message": "rate limited (retry after 21h37m39s)",
+                    },
+                })),
+            ))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new().route("/messages", post(refuse));
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let code_mode = CodeMode::new(
+            codemode::Endpoints {
+                executor_url: "http://127.0.0.1:9".into(),
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let (commands, receiver) = mpsc::unbounded_channel();
+        spawn(
+            Config {
+                database_url: None,
+                default_model: "claude-sonnet-4-6".into(),
+                thinking: "low".into(),
+                openai_base_url: None,
+                anthropic_base_url: Some(provider),
+                gemini_base_url: None,
+                code_mode: Arc::new(code_mode),
+                hands: None,
+                activity_events: None,
+            },
+            receiver,
+        )
+        .unwrap();
+        let thread = ThreadRef {
+            key: "thread-1".into(),
+            session_id: "session-1".into(),
+            system_prompt: Some(String::new()),
+        };
+        let (reply, submitted) = oneshot::channel();
+        let submit = Command::Submit {
+            thread: thread.clone(),
+            request_id: "exe_1".into(),
+            input_line: json!({
+                "type": "user",
+                "thread_key": thread.key,
+                "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+            }),
+            steer: false,
+            tool_token: None,
+            hands_token: None,
+            reply,
+        };
+        assert!(commands.send(submit).is_ok());
+        assert!(submitted.await.unwrap().unwrap().created);
+
+        let ended = tokio::time::timeout(Duration::from_secs(30), terminal(&commands, &thread))
+            .await
+            .expect("the refused turn never reached a terminal event");
+        assert_eq!(ended.event_type, "session.execution_failed");
+        assert_eq!(ended.execution_id, "exe_1");
+        let payload: Value = serde_json::from_str(&ended.data).unwrap();
+        let error = payload["error"].as_str().unwrap();
+        assert!(error.contains("429"), "{error}");
+        assert!(error.contains("retry after 21h37m39s"), "{error}");
+
+        // The driver settles the turn's leftover model operation and goes idle
+        // without asking the provider again.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        let (reply, status) = oneshot::channel();
+        let command = Command::Status {
+            thread: thread.clone(),
+            reply,
+        };
+        assert!(commands.send(command).is_ok());
+        let status = status.await.unwrap().unwrap();
+        assert_eq!(status.running, None);
+        assert!(status.queued.is_empty());
+    }
+
+    #[test]
+    fn only_a_run_ended_by_its_failed_model_call_counts_as_refused() {
+        let agent = |kind: &str| {
+            json!({"source": "agent", "event": {"type": kind, "payload": {"error": "HTTP 429"}}})
+                .to_string()
+        };
+        let running = json!({"type": "running", "request_id": "exe_1"}).to_string();
+        let after = |events: &[&str]| {
+            let mut failure = None;
+            for raw in events {
+                note_model_failure(&mut failure, raw);
+            }
+            failure
+        };
+        let failed = agent("model.call.failed");
+        let ended = [agent("run.error"), agent("run.failed")];
+
+        // A stop with no failed model call (a shutdown, a crash) resumes.
+        assert_eq!(after(&[&running, &ended[0], &ended[1]]), None);
+        assert_eq!(
+            after(&[&running, &failed, &ended[0], &ended[1]]).as_deref(),
+            Some("HTTP 429")
+        );
+        // The run went on after the failure, or the turn started again.
+        assert_eq!(
+            after(&[&failed, &agent("assistant.delta"), &ended[1]]),
+            None
+        );
+        assert_eq!(after(&[&failed, &ended[1], &running]), None);
+        // Text that only quotes the event type is not a failure.
+        let quoted = json!({"source": "agent", "event": {
+            "type": "assistant.delta",
+            "payload": {"text": "\"model.call.failed\""},
+        }});
+        assert_eq!(after(&[&quoted.to_string()]), None);
+    }
 
     #[test]
     fn parse_model_routes_neon_and_gemini_to_antigravity() {
