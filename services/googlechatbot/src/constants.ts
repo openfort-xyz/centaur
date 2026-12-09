@@ -17,3 +17,6 @@ export const chatReplyLimits = {
  * endpoint URL as `function` and carry the name as the `actionName`
  * parameter. CARD_CLICKED events echo whichever shape was sent. */
 export const STOP_CARD_FUNCTION = 'centaur_stop'
+
+/** The action name of a button a workflow waits on, sent the same two ways. */
+export const WORKFLOW_BUTTON_FUNCTION = 'centaur_workflow_button'

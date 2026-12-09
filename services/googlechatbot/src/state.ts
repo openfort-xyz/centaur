@@ -13,6 +13,9 @@ const WORK_KEY_PREFIX = 'googlechatbot:work:'
 const WORK_INDEX_MAX_LENGTH = 2_000
 const WORK_INDEX_TTL_MS = 30 * 24 * 60 * 60 * 1_000
 const STOP_CONTROL_TTL_MS = 24 * 60 * 60 * 1_000
+// How long a posted button can still be clicked; a workflow waiting longer
+// should time out its own wait.
+const WORKFLOW_BUTTONS_TTL_MS = 30 * 24 * 60 * 60 * 1_000
 const THREAD_STATE_IDS_CAP = 500
 
 export type StateConnectionStatus = {
@@ -368,6 +371,44 @@ export async function persistStopControl(
 
 export async function clearStopControl(state: StateAdapter, ackMessageName: string): Promise<void> {
   await state.delete(stopControlKey(ackMessageName))
+}
+
+/** Buttons posted through the internal send route, by the unguessable token
+ * each of them carries. A click names only that token and an index: the event
+ * it emits is read from here, never from the click. */
+export type WorkflowButtons = {
+  spaceName: string
+  buttons: Array<{ label: string; eventType: string; correlationId: string }>
+}
+
+export function workflowButtonsKey(token: string): string {
+  return `googlechatbot:workflow-buttons:${token}`
+}
+
+export async function persistWorkflowButtons(
+  state: StateAdapter,
+  token: string,
+  buttons: WorkflowButtons
+): Promise<void> {
+  await state.set(workflowButtonsKey(token), buttons, WORKFLOW_BUTTONS_TTL_MS)
+}
+
+/** The first click on a message's buttons wins. True when `workId` holds the
+ * claim, so the same click retried after a crash still dispatches and no
+ * other click does. */
+export async function claimWorkflowButtons(
+  state: StateAdapter,
+  token: string,
+  workId: string
+): Promise<boolean> {
+  const key = `${workflowButtonsKey(token)}:clicked`
+  if (await state.setIfNotExists(key, workId, WORKFLOW_BUTTONS_TTL_MS)) return true
+  return (await state.get<string>(key)) === workId
+}
+
+/** Give the claim back when the click could not be dispatched. */
+export async function releaseWorkflowButtons(state: StateAdapter, token: string): Promise<void> {
+  await state.delete(`${workflowButtonsKey(token)}:clicked`)
 }
 
 /**

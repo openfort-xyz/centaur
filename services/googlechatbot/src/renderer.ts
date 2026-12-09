@@ -25,6 +25,40 @@ export const BUSY_STATUS =
   "_Centaur · someone else's turn is still running in this thread. Ask again once it finishes._"
 export { STOP_CARD_FUNCTION } from './constants'
 
+const WORKFLOW_BUTTONS_CARD_ID = 'centaur-workflow-buttons'
+
+/** The buttons a workflow waits on, shown as one card under the message text. */
+export function workflowButtonCards(
+  buttons: Array<{ label: string; action: StopCardAction }>
+): NonNullable<GoogleChatMessage['cardsV2']> {
+  return [{
+    cardId: WORKFLOW_BUTTONS_CARD_ID,
+    card: {
+      sections: [{
+        widgets: [{
+          buttonList: {
+            buttons: buttons.map(({ label, action }) => ({ text: label, onClick: { action } }))
+          }
+        }]
+      }]
+    }
+  }]
+}
+
+/** What replaces the buttons after the first click: the choice and who made it. */
+export function workflowButtonsClickedCards(
+  label: string,
+  clickedBy: string
+): NonNullable<GoogleChatMessage['cardsV2']> {
+  const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  return [{
+    cardId: WORKFLOW_BUTTONS_CARD_ID,
+    card: {
+      sections: [{ widgets: [{ textParagraph: { text: `<b>${escape(label)}</b> · ${escape(clickedBy)}` } }] }]
+    }
+  }]
+}
+
 /** How the Stop button calls back: a bare function name for Chat API apps,
  * or the Add-on's exact HTTP endpoint plus an `actionName` parameter
  * (https://developers.google.com/workspace/chat/convert, "Handle card

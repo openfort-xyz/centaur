@@ -203,6 +203,59 @@ and download routes are message-qualified. DM setup and first send share one
 API request, but they are separate Google operations; a send failure can leave
 the DM created.
 
+### Buttons a workflow waits on
+
+`POST /api/chat/spaces/:spaceId/messages` takes `text`, an optional
+`thread_name` (a thread of the same space), and an optional `buttons` list of
+1 to 6 entries:
+
+```json
+{
+  "text": "Refund 42 needs a decision.",
+  "buttons": [
+    { "label": "Approve", "event_type": "refund.review", "correlation_id": "refund-42" }
+  ]
+}
+```
+
+`label` (1 to 40 characters) is what the button shows. `event_type` and
+`correlation_id` (1 to 256 characters each) are opaque to this service. The
+buttons render as one card under the text. A click emits the workflow event
+for that button's pair, which is exactly what
+`ctx.wait_for_event(step, event_type, correlation_id)` waits on, with this
+payload:
+
+```json
+{
+  "event_type": "refund.review",
+  "correlation_id": "refund-42",
+  "label": "Approve",
+  "user_email": "person@example.com",
+  "user_id": "users/123",
+  "user_name": "Person Name",
+  "space_name": "spaces/AAAA",
+  "message_name": "spaces/AAAA/messages/BBBB",
+  "thread_name": "spaces/AAAA/threads/CCCC"
+}
+```
+
+`user_id`, `user_name`, and `thread_name` are present when Google sends them.
+
+- A click counts only from a Google-signed request whose clicker resolves to
+  an email (the Add-on user token, or the directory lookup of the signed user
+  id). With `GOOGLECHATBOT_REQUIRE_SIGNED_REQUESTS=false` no click is accepted.
+- The first accepted click on a message wins. Redeliveries and later clicks
+  emit nothing, and the card then shows the chosen label and who chose it in
+  place of the buttons.
+- The card carries only an unguessable token and a button index. The event is
+  read from the bot's durable record of the post, which also pins the space.
+- Buttons stay clickable for 30 days. An event name fires once, so give each
+  post its own `correlation_id`; to tell buttons apart, read `label` or give
+  each button its own pair and wait on each.
+- api-rs's agent proxy forwards a send body unchanged, so `buttons` works
+  there. `ctx.post_to_google_chat` in a Python workflow builds its own body
+  from `text` and `thread_name` and does not forward `buttons`.
+
 ## History and files
 
 Each turn carries at most the configured message count and a newest-biased

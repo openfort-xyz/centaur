@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { STOP_CARD_FUNCTION } from './constants'
+import { STOP_CARD_FUNCTION, WORKFLOW_BUTTON_FUNCTION } from './constants'
 import { isHarnessEnabled, parseEnabledHarnesses } from './harness-routing'
 
 const strictBoolean = z
@@ -304,4 +304,19 @@ export function stopCardAction(config: AppConfig): {
   const url = addonCallbackUrl(config)
   if (!url) throw new Error('workspace_addon Stop card requires a validated GOOGLECHATBOT_WEBHOOK_AUDIENCE')
   return { function: url, parameters: [{ key: 'actionName', value: STOP_CARD_FUNCTION }] }
+}
+
+/** The callback of one workflow button, under the same ingress contract as
+ * the Stop button. `token` names the durable binding and `index` the button. */
+export function workflowButtonAction(config: AppConfig, token: string, index: number): {
+  function: string
+  parameters: Array<{ key: string; value: string }>
+} {
+  const parameters = [{ key: 'token', value: token }, { key: 'index', value: String(index) }]
+  if (config.GOOGLECHATBOT_INGRESS_MODE !== 'workspace_addon') {
+    return { function: WORKFLOW_BUTTON_FUNCTION, parameters }
+  }
+  const url = addonCallbackUrl(config)
+  if (!url) throw new Error('workspace_addon buttons require a validated GOOGLECHATBOT_WEBHOOK_AUDIENCE')
+  return { function: url, parameters: [{ key: 'actionName', value: WORKFLOW_BUTTON_FUNCTION }, ...parameters] }
 }

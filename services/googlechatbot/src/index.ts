@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { Hono, type Context } from 'hono'
 import type { StateAdapter } from 'chat'
-import { stopCardAction, type AppConfig } from './config'
+import { stopCardAction, workflowButtonAction, type AppConfig } from './config'
 import { ChatApiError, ChatEdgeClient, ChatOwnershipError } from './chat/client'
 import { EventDeduper, chatDedupKey } from './chat/dedup'
 import {
@@ -37,6 +37,7 @@ import {
   acceptWork,
   acquireLease,
   assistantTurnMessage,
+  claimWorkflowButtons,
   clearStopControl,
   clearWorkStop,
   createDefaultState,
@@ -44,7 +45,9 @@ import {
   listPendingWorkIds,
   persistStopControl,
   persistWork,
+  persistWorkflowButtons,
   proactiveOptIn,
+  releaseWorkflowButtons,
   requestWorkStop,
   stopControlKey,
   threadStateKey,
@@ -55,10 +58,12 @@ import {
   workKey,
   workLeaseKey,
   workStopRequestedAt,
+  workflowButtonsKey,
   type GoogleChatThreadState,
   type GoogleChatWorkObligation,
   type StateConnectionStatus,
-  type StopControl
+  type StopControl,
+  type WorkflowButtons
 } from './state'
 import {
   messageOverridesStrategyFromConfig,
@@ -93,7 +98,7 @@ import {
   defaultServiceTierForHarness,
   reasoningForModel
 } from './response-context'
-import { chatReplyLimits } from './constants'
+import { WORKFLOW_BUTTON_FUNCTION, chatReplyLimits } from './constants'
 import { canFoldIntoActiveRun } from './fold-guard'
 import {
   BUSY_STATUS,
@@ -103,7 +108,9 @@ import {
   consumeRenderStream,
   createRenderState,
   finalizeRender,
-  stopControlCards
+  stopControlCards,
+  workflowButtonCards,
+  workflowButtonsClickedCards
 } from './renderer'
 import {
   type GoogleChatTurnMessage,
@@ -112,6 +119,7 @@ import {
   classifyExecuteConflict,
   createSession,
   emitWorkflowEvent,
+  emitWorkflowWaitEvent,
   executeSession,
   interruptSessionExecution,
   openSessionEventStream,
@@ -199,6 +207,9 @@ const MAX_INTERNAL_JSON_BYTES = 1024 * 1024
 // The multipart body: the file plus its part headers and caption fields.
 const MAX_INTERNAL_UPLOAD_BYTES = MAX_UPLOAD_BYTES + 1024 * 1024
 const DWD_SUBJECT_HEADER = 'x-centaur-google-chat-dwd-subject'
+const MAX_WORKFLOW_BUTTONS = 6
+const MAX_WORKFLOW_BUTTON_LABEL_CHARS = 40
+const MAX_WORKFLOW_BUTTON_EVENT_CHARS = 256
 const CHAT_INGRESS_DEADLINE_MS = 29_000
 
 const WELCOME_TEXT =
@@ -478,16 +489,25 @@ export function createGooglechatbot(
     const body = await readJsonBody<{
       text?: string
       thread_name?: string
+      buttons?: unknown
     }>(c, MAX_INTERNAL_JSON_BYTES)
     if (body instanceof InputError) return c.json({ error: body.message }, body.status)
     if (typeof body?.text !== 'string') return c.json({ error: 'text is required' }, 400)
     try {
       const thread = internalThreadOptions(spaceName, body.thread_name)
-      const sent = await client.createMessage(
-        spaceName,
-        { text: body.text },
-        thread
-      )
+      const buttons = workflowButtonsInput(body.buttons)
+      if (!buttons) return c.json(await client.createMessage(spaceName, { text: body.text }, thread))
+      // The binding is durable before the buttons exist, so no click can
+      // arrive ahead of it. One left behind by a failed send names a token
+      // nobody holds and expires on its own.
+      await stateConnected
+      const token = randomUUID()
+      await persistWorkflowButtons(state, token, { spaceName, buttons })
+      const cardsV2 = workflowButtonCards(buttons.map((button, index) => ({
+        label: button.label,
+        action: workflowButtonAction(config, token, index)
+      })))
+      const sent = await client.createMessage(spaceName, { text: body.text, cardsV2 }, thread)
       return c.json(sent)
     } catch (error) {
       if (error instanceof InputError) return c.json({ error: error.message }, error.status)
@@ -899,6 +919,29 @@ function internalThreadOptions(
   return { threadName }
 }
 
+/** The optional `buttons` of an internal send: each a label to show and the
+ * opaque `event_type` / `correlation_id` pair a workflow waits on. */
+function workflowButtonsInput(raw: unknown): WorkflowButtons['buttons'] | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_WORKFLOW_BUTTONS) {
+    throw new InputError(400, `buttons must be a list of 1 to ${MAX_WORKFLOW_BUTTONS} buttons`)
+  }
+  return raw.map((item: unknown) => {
+    const field = (name: string, maxChars: number): string => {
+      const value = (item as Record<string, unknown> | null)?.[name]
+      if (typeof value !== 'string' || !value.trim() || value.length > maxChars) {
+        throw new InputError(400, `each button needs a ${name} of 1 to ${maxChars} characters`)
+      }
+      return value
+    }
+    return {
+      label: field('label', MAX_WORKFLOW_BUTTON_LABEL_CHARS).trim(),
+      eventType: field('event_type', MAX_WORKFLOW_BUTTON_EVENT_CHARS),
+      correlationId: field('correlation_id', MAX_WORKFLOW_BUTTON_EVENT_CHARS)
+    }
+  })
+}
+
 function contentDisposition(name: string): string {
   const ascii = name.replace(/[^A-Za-z0-9._ -]/g, '_').slice(0, 200) || 'attachment'
   return `attachment; filename="${ascii.replaceAll('"', '_')}"; filename*=UTF-8''${encodeURIComponent(name)}`
@@ -1023,7 +1066,7 @@ function internalFailure(c: Context, event: string, error: unknown): Response {
 
 /** What an accepted obligation is, decided before any thread lease is taken so
  * a cancellation never queues behind the render it is meant to interrupt. */
-type WorkKind = 'action' | 'stop-card' | 'stop-text' | 'turn'
+type WorkKind = 'action' | 'stop-card' | 'stop-text' | 'turn' | 'workflow-button'
 
 async function classifyWork(
   config: AppConfig,
@@ -1035,7 +1078,9 @@ async function classifyWork(
     work.action = googleChatWorkflowEvent(work.envelope, work.identityUserEmail) ?? undefined
   }
   if (work.action) {
-    return work.action.payload.invoked_function === STOP_CARD_FUNCTION ? 'stop-card' : 'action'
+    const invoked = work.action.payload.invoked_function
+    if (invoked === WORKFLOW_BUTTON_FUNCTION) return 'workflow-button'
+    return invoked === STOP_CARD_FUNCTION ? 'stop-card' : 'action'
   }
   // A cheap, non-persisted normalization (no attachment downloads) is enough
   // to recognize a stop; the turn path normalizes again with the client.
@@ -1089,8 +1134,9 @@ export async function processWorkObligation(
       return
     }
 
-    if (kind === 'action' || kind === 'stop-card') {
+    if (kind === 'action' || kind === 'stop-card' || kind === 'workflow-button') {
       if (kind === 'stop-card') await handleStopCard(config, client, state, work)
+      else if (kind === 'workflow-button') await handleWorkflowButton(config, client, state, work)
       else await handleChatAction(config, work.action!)
       await state.set(
         `googlechatbot:dedupe:${work.dedupeKey}`,
@@ -1569,6 +1615,71 @@ async function handleChatAction(config: AppConfig, event: GoogleChatWorkflowEven
       space_name: payload.space_name
     })
     throw error
+  }
+}
+
+/**
+ * A click on a button posted through the internal send route. It is accepted
+ * only from a Google-signed request whose clicker resolved to an email, and it
+ * names nothing but a token and an index: the event to emit, and the space the
+ * click may come from, are read from the durable binding. The first click on
+ * a message wins; its card then shows the choice and who made it.
+ */
+async function handleWorkflowButton(
+  config: AppConfig,
+  client: ChatEdgeClient,
+  state: StateAdapter,
+  work: GoogleChatWorkObligation
+): Promise<void> {
+  const payload = work.action!.payload
+  const record = (outcome: string) => {
+    incr('googlechatbot_workflow_buttons_total', { outcome })
+    logInfo('googlechatbot_workflow_button', { outcome, space_name: payload.space_name })
+  }
+  const userEmail = work.identityVerified ? work.identityUserEmail : undefined
+  if (!userEmail) return record('unverified')
+  const token = payload.parameters?.token
+  const messageName = payload.message_name
+  const binding = typeof token === 'string'
+    ? await state.get<WorkflowButtons>(workflowButtonsKey(token))
+    : null
+  const button = binding?.buttons[Number(payload.parameters?.index)]
+  if (
+    typeof token !== 'string'
+    || !binding
+    || !button
+    || binding.spaceName !== payload.space_name
+    || !messageName?.startsWith(`${binding.spaceName}/messages/`)
+  ) {
+    return record('stale')
+  }
+  if (!(await claimWorkflowButtons(state, token, work.workId))) return record('duplicate')
+  try {
+    await emitWorkflowWaitEvent(config, button, {
+      event_type: button.eventType,
+      correlation_id: button.correlationId,
+      label: button.label,
+      user_email: userEmail,
+      ...(payload.user_id ? { user_id: payload.user_id } : {}),
+      ...(payload.user_name ? { user_name: payload.user_name } : {}),
+      space_name: payload.space_name,
+      message_name: messageName,
+      ...(payload.thread_name ? { thread_name: payload.thread_name } : {})
+    })
+  } catch (error) {
+    // The retry of this work, or another person's click, may claim it again.
+    await releaseWorkflowButtons(state, token).catch(() => undefined)
+    record('failed')
+    throw error
+  }
+  record('dispatched')
+  try {
+    await client.updateMessageCards(
+      messageName,
+      workflowButtonsClickedCards(button.label, payload.user_name || userEmail)
+    )
+  } catch (error) {
+    logWarn('googlechatbot_workflow_button_card_update_failed', error)
   }
 }
 

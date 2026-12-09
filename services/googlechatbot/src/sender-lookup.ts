@@ -11,8 +11,8 @@ import { incr } from './metrics'
  * That id is Google's own claim inside a request whose bearer Google signed
  * (the add-on service account, or chat@system.gserviceaccount.com for a Chat
  * API app), which is why it may be trusted only when `verified`: an unsigned
- * request could name anyone. Only human MESSAGE events are resolved.
- * Undefined means the turn stays anonymous.
+ * request could name anyone. Only a human's MESSAGE or CARD_CLICKED event is
+ * resolved. Undefined means the turn, or the click, stays anonymous.
  */
 export async function resolveSenderEmail(opts: {
   lookup: (userName: string) => Promise<string | null>
@@ -21,8 +21,12 @@ export async function resolveSenderEmail(opts: {
 }): Promise<string | undefined> {
   const { envelope } = opts
   if (!opts.verified) return undefined
-  if (envelope.type !== 'MESSAGE') return undefined
-  const sender = envelope.message?.sender ?? envelope.user
+  if (envelope.type !== 'MESSAGE' && envelope.type !== 'CARD_CLICKED') return undefined
+  // A click's message is the card, which this app authored: the person is
+  // the interacting `user`, never that message's sender.
+  const sender = envelope.type === 'MESSAGE'
+    ? envelope.message?.sender ?? envelope.user
+    : envelope.user
   const senderType = sender?.type
   if (senderType !== undefined && senderType !== 'HUMAN') return undefined
   const name = sender?.name

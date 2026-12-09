@@ -485,11 +485,34 @@ export async function emitWorkflowEvent(
   eventName: string,
   payload: Record<string, unknown>
 ): Promise<void> {
-  await sessionApiRequest('emit_workflow_event', `emit workflow event ${eventName}`, signal =>
+  await postWorkflowEvent(config, eventName, { event_name: eventName, payload })
+}
+
+/** Same route, addressed the way a Python workflow waits:
+ * `ctx.wait_for_event(step, event_type, correlation_id)`. api-rs derives the
+ * event name from the pair, so the two sides cannot disagree on its encoding. */
+export async function emitWorkflowWaitEvent(
+  config: AppConfig,
+  event: { eventType: string; correlationId: string },
+  payload: Record<string, unknown>
+): Promise<void> {
+  await postWorkflowEvent(config, event.eventType, {
+    event_type: event.eventType,
+    correlation_id: event.correlationId,
+    payload
+  })
+}
+
+async function postWorkflowEvent(
+  config: AppConfig,
+  label: string,
+  body: Record<string, unknown>
+): Promise<void> {
+  await sessionApiRequest('emit_workflow_event', `emit workflow event ${label}`, signal =>
     fetch(new URL('/api/workflows/events', ensureTrailingSlash(config.CENTAUR_API_URL)).toString(), {
       method: 'POST',
       headers: apiHeaders(config),
-      body: JSON.stringify({ event_name: eventName, payload }),
+      body: JSON.stringify(body),
       signal
     }), config.GOOGLECHATBOT_SESSION_API_TIMEOUT_MS
   )
