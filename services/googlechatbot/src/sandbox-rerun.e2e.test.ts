@@ -95,7 +95,7 @@ describe('a nanocode answer that asks for the sandbox reruns the same message th
     .filter(call => call.method === 'POST' && /\/api\/session\/[^/]+$/.test(new URL(call.url).pathname))
     .map(call => call.body as Body)
   const chatTexts = () => mock.calls
-    .filter(call => call.url.includes('chat.googleapis.com'))
+    .filter(call => new URL(call.url).hostname === 'chat.googleapis.com')
     .map(call => String((call.body as Message | undefined)?.text ?? ''))
   const posted = (space: string) => [...mock.messages.entries()].filter(([name]) => name.startsWith(`${space}/messages/`))
   /** Lets background work settle, for assertions that nothing more happens. */
