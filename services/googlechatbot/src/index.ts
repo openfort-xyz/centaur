@@ -658,6 +658,27 @@ export function createGooglechatbot(
     }
   })
 
+  // An upload is authored by the impersonated user, so the poller cannot tell
+  // it is the app's own post. Join its thread here, as the poller does for an
+  // app post, and mark the message handled so it is never read as a person's
+  // follow-up. The message is already sent: a failure here must not fail the
+  // request, or the caller would retry and post it twice.
+  const joinUploadThread = async (
+    spaceName: string,
+    sent: { name?: string; thread?: { name?: string } }
+  ): Promise<void> => {
+    const spaces = runtime.proactivity?.spaces
+    if (!spaces || !sent.name) return
+    const threadKey = buildThreadKey(spaceName, sent.thread?.name ?? sent.name, config.GOOGLECHATBOT_BOT_SLUG)
+    const join = { by: 'app_post', spaceName, spaceType: undefined, sentAt: Date.now() } as const
+    try {
+      await deduper.complete(chatDedupKey({ spaceName, messageName: sent.name }))
+      await updateThreadState(state, threadKey, current => proactiveOptIn(current, join, spaces))
+    } catch (error) {
+      logWarn('googlechatbot_upload_join_failed', error, { space_name: spaceName })
+    }
+  }
+
   // Upload a file into a space (optionally threaded, with a caption). This is
   // how agent tooling (`tools.google_chat.upload_file`, via api-rs) delivers
   // files to the thread as multipart/form-data; the credential (a DWD user
@@ -710,6 +731,7 @@ export function createGooglechatbot(
         ...(subject ? { subject } : {}),
         ...thread
       })
+      await joinUploadThread(spaceName, sent)
       return c.json(sent)
     } catch (error) {
       if (error instanceof InputError) return c.json({ error: error.message }, error.status)

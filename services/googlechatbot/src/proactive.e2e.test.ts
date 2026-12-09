@@ -176,6 +176,43 @@ describe('contextual replies in an opted-in space', () => {
     mock.finish('exec-1', 'The sweep hit a timeout.')
   }, 20_000)
 
+  test('a file the app uploads as a person joins its thread and is not read as a follow-up', async () => {
+    const { runtime, inputs } = proactivity(() => ({ respond: true, probability: 0.9 }))
+    const state = createMemoryState()
+    const googlechatbot = tracked(createGooglechatbot(
+      loadConfig({ ...ENV, GOOGLECHATBOT_INTERNAL_API_KEY: 'secret', GOOGLECHATBOT_PROACTIVITY_POLL_INTERVAL_MS: '20' }),
+      { state, proactivity: runtime }
+    ))
+    const { client } = googlechatbot
+    client.getBotUserName = async () => BOT
+    client.canUploadAttachments = () => true
+    client.uploadAttachment = (async () => ({ attachmentDataRef: { resourceName: 'media/F1' } })) as typeof client.uploadAttachment
+    const thread1 = { name: 'spaces/ROOM/threads/T1' }
+    client.createAttachmentMessage = (async () => ({ name: 'spaces/ROOM/messages/PDF', thread: thread1 })) as typeof client.createAttachmentMessage
+    await googlechatbot.stateConnected
+    await waitFor(async () => Boolean(await state.get(cursorKey('spaces/ROOM'))))
+    await new Promise(resolve => setTimeout(resolve, 5))
+
+    const body = new FormData()
+    body.set('file', new File(['%PDF'], 'pulse.pdf', { type: 'application/pdf' }))
+    body.set('text', 'Daily pulse')
+    const response = await googlechatbot.app.request('/api/chat/spaces/ROOM/attachments', {
+      method: 'POST', headers: { Authorization: 'Bearer secret' }, body
+    })
+    expect(response.status).toBe(200)
+
+    // Google lists the upload under the impersonated person, not the app.
+    const uploader = { name: 'users/UPLOADER', displayName: 'Jaume', type: 'HUMAN' }
+    mock.listed.push(
+      { name: 'spaces/ROOM/messages/PDF', text: 'Daily pulse', sender: uploader, createTime: new Date().toISOString(), thread: thread1, threadReply: false },
+      { name: 'spaces/ROOM/messages/Q1', text: 'why did signups drop?', sender: { name: 'users/U1', displayName: 'Alice', type: 'HUMAN' }, createTime: new Date().toISOString(), thread: thread1, threadReply: true }
+    )
+    await waitFor(() => mock.executions.length === 1)
+    expect(mock.executions[0]!.idempotencyKey).toBe('spaces/ROOM/messages/Q1')
+    expect(inputs.map(input => input.message.text)).toEqual(['why did signups drop?'])
+    mock.finish('exec-1', 'Two campaigns paused.')
+  }, 20_000)
+
   test('classifier errors and timeouts stay silent', async () => {
     let mode: Decision = new Error('classifier unavailable')
     const { runtime } = proactivity(() => mode)
