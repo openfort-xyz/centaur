@@ -33,6 +33,8 @@ export type SessionMock = {
   listed: unknown[]
   /** Optional gate awaited before session create responds. */
   beforeSessionCreate?: () => Promise<void>
+  /** Report the harness each session create asked for instead of `codex`. */
+  echoHarness?: boolean
   /** Optional gate awaited before execute responds. */
   beforeExecute?: () => Promise<void>
   /** Whether an interrupt should also cancel and close the stream (default true). */
@@ -170,7 +172,8 @@ export function installSessionMock(): SessionMock {
       const action = session[2]
       if (!action && method === 'POST') {
         await mock.beforeSessionCreate?.()
-        return json({ status: mock.active.has(threadKey) ? 'executing' : 'idle', harness_type: 'codex' })
+        const requested = mock.echoHarness ? (body as { harness_type?: string }).harness_type : undefined
+        return json({ status: mock.active.has(threadKey) ? 'executing' : 'idle', harness_type: requested ?? 'codex' })
       }
       if (action === 'execute') {
         await mock.beforeExecute?.()

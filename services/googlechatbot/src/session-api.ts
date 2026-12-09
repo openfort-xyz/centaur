@@ -442,10 +442,13 @@ export async function executeSession(
      * without the space inheriting them. `userId` is the `users/<id>` of the
      * sender that email was resolved for. */
     requester?: { verified: boolean; userEmail?: string; userId?: string }
+    /** api-rs returns the existing execution for a repeated key, so a second
+     * run of the same message needs its own. Defaults to the message id. */
+    idempotencyKey?: string
   } = {}
 ): Promise<ExecuteSessionResponse> {
   const body: ExecuteSessionRequest = {
-    idempotency_key: message.id,
+    idempotency_key: opts.idempotencyKey ?? message.id,
     metadata: sessionMetadata(threadKey, message, {
       action: 'execute',
       ...requesterMetadata(config, opts.requester),

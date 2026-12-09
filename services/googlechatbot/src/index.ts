@@ -24,7 +24,12 @@ import type {
 } from './chat/types'
 import { messageUtf8Bytes } from './chat/render'
 import { logError, logInfo, logWarn } from './logging'
-import { isHarnessEnabled, resolveEnabledOverrides } from './harness-routing'
+import {
+  SANDBOX_RERUN_HARNESS,
+  isHarnessEnabled,
+  resolveEnabledOverrides,
+  sandboxRerunReason
+} from './harness-routing'
 import { resolveSenderEmail } from './sender-lookup'
 import { addGauge, incr, renderMetrics, setGauge } from './metrics'
 import {
@@ -177,6 +182,8 @@ const RECOVERY_CONCURRENCY = 8
 const PROACTIVE_HISTORY_MESSAGES = 20
 const BOT_DISPLAY_NAME = 'Centaur'
 const STOPPED_BEFORE_START_TEXT = '⏹️ Stopped before the run started.'
+const SANDBOX_RERUN_STATUS = '_Centaur · continuing in the sandbox…_'
+const SANDBOX_RERUN_FAILED_TEXT = '⚠️ This request needs the sandbox, and the sandbox run could not complete it.'
 
 /** Ceiling on the spaces.get identity lookup. Far below
  * GOOGLECHATBOT_CHAT_API_TIMEOUT_MS (30s) because this call gates a live turn:
@@ -1170,10 +1177,13 @@ export async function processWorkObligation(
       spaceName: event.space_name
     })
     if (work.executionId || work.canonicalFinal) {
-      await recoverFinalRender(config, client, state, work, lease.lost)
-      await finishWork(client, state, work)
-      incr('googlechatbot_recovery_total', { outcome: 'completed', source })
-      return
+      // A recovered answer that asks for the sandbox falls through to the
+      // handoff below, as the live render does.
+      if (!(await recoverFinalRender(config, client, state, work, lease.lost))) {
+        await finishWork(client, state, work)
+        incr('googlechatbot_recovery_total', { outcome: 'completed', source })
+        return
+      }
     }
 
     // Replay retained DM turns without a Google history read. Shared spaces
@@ -1365,7 +1375,7 @@ async function recoverFinalRender(
   stateAdapter: StateAdapter,
   work: GoogleChatWorkObligation,
   leaseLost: AbortSignal
-): Promise<void> {
+): Promise<boolean> {
   if (!work.event) throw new Error('Google Chat work is missing its normalized event')
   const renderState = createRenderState()
   const target = durableRenderTarget(config, stateAdapter, work)
@@ -1392,6 +1402,7 @@ async function recoverFinalRender(
     leaseLost.throwIfAborted()
     work.lastEventId = lastEventId
     if (!renderState.terminal) renderState.error ??= renderState.streamError
+    if (await divertToSandbox(client, stateAdapter, work, target, renderState)) return true
     work.canonicalFinal = {
       answer: renderState.answer,
       ...(renderState.error ? { error: renderState.error } : {})
@@ -1411,6 +1422,54 @@ async function recoverFinalRender(
   await finishThreadRun(client, stateAdapter, work.event.thread_key, work.executionId, {
     lastEventId: work.lastEventId
   })
+  return false
+}
+
+/**
+ * A nanocode turn has no browser or desktop. When its whole answer is the
+ * rerun sentinel, that answer is never delivered: the work is reset so the
+ * same message runs once more exactly as if it had carried `--claude`, and
+ * this returns true. A sentinel from that second run becomes a plain failure
+ * line, so a message reruns at most once.
+ */
+async function divertToSandbox(
+  client: ChatEdgeClient,
+  durableState: StateAdapter,
+  work: GoogleChatWorkObligation,
+  target: ReturnType<typeof durableRenderTarget>,
+  renderState: { answer: string; error: string | undefined }
+): Promise<boolean> {
+  if (!work.event || renderState.error) return false
+  const reason = sandboxRerunReason(renderState.answer)
+  if (reason === undefined) return false
+  if (work.sandboxRerun === 'requested') {
+    renderState.answer = SANDBOX_RERUN_FAILED_TEXT
+    return false
+  }
+  if (work.sandboxRerun !== 'eligible') return false
+  const { executionId, lastEventId } = work
+  work.sandboxRerun = 'requested'
+  delete work.executionId
+  work.lastEventId = 0
+  work.stage = 'thinking'
+  await persistWork(durableState, work)
+  // The thread is idle between the two runs, so a stop sent now is honoured
+  // by the second handoff and the Stop button stays bound to this work.
+  await finishThreadRun(client, durableState, work.event.thread_key, executionId, { lastEventId })
+  incr('googlechatbot_runs_total', { outcome: 'sandbox_rerun' })
+  logInfo('googlechatbot_sandbox_rerun', {
+    thread_key: work.event.thread_key,
+    reason: reason.slice(0, 200)
+  })
+  if (target.ackMessageName) {
+    try {
+      const cardsV2 = await target.liveCards()
+      await client.updateMessage(target.ackMessageName, { text: SANDBOX_RERUN_STATUS, cardsV2 })
+    } catch (error) {
+      logWarn('googlechatbot_status_pulse_failed', error)
+    }
+  }
+  return true
 }
 
 function durableRenderTarget(config: AppConfig, state: StateAdapter, work: GoogleChatWorkObligation) {
@@ -1546,11 +1605,16 @@ async function driveSession(
     // Session create, the active-execution check, and append-or-execute are
     // one serialized decision per thread. Rendering below runs outside the
     // lock, so a later mention can reach this execution while it streams.
-    const started = await withThreadHandoff(durableState, threadKey, lost =>
+    const handoff = () => withThreadHandoff(durableState, threadKey, lost =>
       handoffTurn(config, client, runtime, event, ackMessageName, identity, durableState, work, lost)
     )
+    let started = await handoff()
     if (!started) return
-    await renderTurn(config, client, event, ackMessageName, durableState, work, leaseLost, started)
+    if (!(await renderTurn(config, client, event, ackMessageName, durableState, work, leaseLost, started))) return
+    // The answer asked for the sandbox: the same message goes through the
+    // handoff once more, where a stop or a newer run is honoured as usual.
+    started = await handoff()
+    if (started) await renderTurn(config, client, event, ackMessageName, durableState, work, leaseLost, started)
   } catch (error) {
     if (error instanceof LeaseLostError) throw error
     incr('googlechatbot_runs_total', { outcome: 'failed' })
@@ -1592,7 +1656,8 @@ async function handoffTurn(
     await clearStopControl(durableState, ackMessageName)
     return undefined
   }
-  if (threadState.executedMessageIds?.includes(execute.id)) {
+  const sandboxRerun = work.sandboxRerun === 'requested'
+  if (!sandboxRerun && threadState.executedMessageIds?.includes(execute.id)) {
     await removeAck(client, ackMessageName)
     incr('googlechatbot_dedupe_total', { outcome: 'thread_duplicate' })
     return noRun()
@@ -1624,7 +1689,11 @@ async function handoffTurn(
   // the prompt and applied to the harness/turn, matching the Slack integration.
   // GOOGLECHATBOT_MESSAGE_OVERRIDES_STRATEGY=llm swaps the literal-flag parser
   // for an LLM that also understands natural-language requests.
-  const overrides = await runtime.messageOverrides(execute.text)
+  const parsedOverrides = await runtime.messageOverrides(execute.text)
+  // A sandbox rerun is this same message with `--claude` on it.
+  const overrides = sandboxRerun
+    ? { ...parsedOverrides, harnessType: SANDBOX_RERUN_HARNESS }
+    : parsedOverrides
   execute.text = overrides.cleanedText
   // Explicit harness/model/provider selections are sticky per thread. Reasoning
   // remains a per-turn override and is deliberately not persisted.
@@ -1817,7 +1886,9 @@ async function handoffTurn(
         userId: event.user_id,
         ...(event.user_email ? { userEmail: event.user_email } : {})
       },
-      ...(session.harnessType ? { harnessType: session.harnessType } : {})
+      ...(session.harnessType ? { harnessType: session.harnessType } : {}),
+      // api-rs answers a repeated key with the first execution.
+      ...(sandboxRerun ? { idempotencyKey: `${execute.id}:sandbox` } : {})
     })
   } catch (error) {
     // The handoff lock serializes this bot's executes, but api-rs is the
@@ -1883,6 +1954,19 @@ async function handoffTurn(
   }, config.GOOGLECHATBOT_THREAD_HISTORY_LIMIT)
   work.executionId = execution.execution_id
   work.stage = 'rendering'
+  // Only a person's own nanocode turn, on a message that chose no harness, may
+  // ask for the sandbox: a proactive turn or another app's post has no
+  // person's desktop behind it.
+  if (
+    work.sandboxRerun === undefined
+    && (session.harnessType ?? requestedHarnessType) === 'nanocode'
+    && !overrides.harnessType
+    && !work.proactive
+    && !work.appSender
+    && isHarnessEnabled(SANDBOX_RERUN_HARNESS, config.GOOGLECHATBOT_ENABLED_HARNESSES)
+  ) {
+    work.sandboxRerun = 'eligible'
+  }
   await persistWork(durableState, work)
   return {
     execution,
@@ -1906,7 +1990,7 @@ async function renderTurn(
   work: GoogleChatWorkObligation,
   leaseLost: AbortSignal,
   started: StartedTurn
-): Promise<void> {
+): Promise<boolean> {
   const threadKey = event.thread_key
   const { execution, session, execute, resolvedHarnessType, resolvedModel, resolvedProvider, turnReasoning } = started
   const personaModel = session.personaModel
@@ -1991,6 +2075,7 @@ async function renderTurn(
   }
   leaseLost.throwIfAborted()
   if (!state.terminal) state.error ??= state.streamError
+  if (await divertToSandbox(client, durableState, work, target, state)) return true
   work.canonicalFinal = { answer: state.answer, ...(state.error ? { error: state.error } : {}) }
   await persistWork(durableState, work)
   // The button's binding goes first so a click racing the final finds
@@ -2011,6 +2096,7 @@ async function renderTurn(
   incr('centaur_session_delivery_total', {
     delivery_status: state.error ? 'error_visible' : 'answer_visible'
   })
+  return false
 }
 
 /** Google's timestamp for the message behind this work, falling back to when

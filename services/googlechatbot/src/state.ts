@@ -147,6 +147,10 @@ export type GoogleChatWorkObligation = {
   identityUserEmail?: string
   lastEventId: number
   replacementMessageName?: string
+  /** A nanocode turn may hand its message to the sandbox harness by answering
+   * with the rerun sentinel: `eligible` while that is allowed, `requested`
+   * once the second run was asked for, so a message reruns at most once. */
+  sandboxRerun?: 'eligible' | 'requested'
   stage: 'accepted' | 'thinking' | 'rendering' | 'final'
   workId: string
 }
