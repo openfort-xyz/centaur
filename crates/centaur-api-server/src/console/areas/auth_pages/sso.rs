@@ -59,7 +59,7 @@ struct Provider {
 #[derive(Clone, Debug)]
 enum ProviderKind {
     Google,
-    Slack { team_id: Option<String> },
+    Slack,
     Okta { issuer: String },
 }
 
@@ -73,11 +73,7 @@ impl Provider {
         }
         let kind = match key {
             "google" => ProviderKind::Google,
-            "slack" => ProviderKind::Slack {
-                team_id: console_env("SLACK_TEAM_ID")
-                    .map(|value| value.trim().to_owned())
-                    .filter(|value| !value.is_empty()),
-            },
+            "slack" => ProviderKind::Slack,
             "okta" => {
                 let issuer = console_env("OKTA_ISSUER")?;
                 if issuer.trim().is_empty() {
@@ -100,7 +96,7 @@ impl Provider {
     }
 
     fn pkce(&self) -> bool {
-        !matches!(self.kind, ProviderKind::Slack { .. })
+        !matches!(self.kind, ProviderKind::Slack)
     }
 
     async fn endpoints(&self) -> Result<(String, String), ()> {
@@ -109,7 +105,7 @@ impl Provider {
                 "https://accounts.google.com/o/oauth2/v2/auth".to_owned(),
                 "https://oauth2.googleapis.com/token".to_owned(),
             )),
-            ProviderKind::Slack { .. } => Ok((
+            ProviderKind::Slack => Ok((
                 "https://slack.com/openid/connect/authorize".to_owned(),
                 "https://slack.com/api/openid.connect.token".to_owned(),
             )),
@@ -122,7 +118,7 @@ impl Provider {
 
     fn client_auth_method(&self) -> Option<&'static str> {
         match self.kind {
-            ProviderKind::Google | ProviderKind::Slack { .. } => Some("client_secret_post"),
+            ProviderKind::Google | ProviderKind::Slack => Some("client_secret_post"),
             ProviderKind::Okta { .. } => match console_env("OKTA_TOKEN_ENDPOINT_AUTH_METHOD")
                 .filter(|value| !value.trim().is_empty())
                 .as_deref()
@@ -132,36 +128,6 @@ impl Provider {
                 Some(_) => None,
             },
         }
-    }
-
-    fn authorize_url(
-        &self,
-        authorization_endpoint: &str,
-        redirect_uri: &str,
-        state: &str,
-        nonce: &str,
-        code_verifier: Option<&str>,
-    ) -> String {
-        let mut query = vec![
-            ("client_id", self.client_id.clone()),
-            ("redirect_uri", redirect_uri.to_owned()),
-            ("response_type", "code".to_owned()),
-            ("scope", self.scopes().to_owned()),
-            ("state", state.to_owned()),
-            ("nonce", nonce.to_owned()),
-        ];
-        if let ProviderKind::Slack {
-            team_id: Some(team),
-        } = &self.kind
-        {
-            query.push(("team", team.clone()));
-        }
-        if let Some(verifier) = code_verifier {
-            let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-            query.push(("code_challenge", challenge));
-            query.push(("code_challenge_method", "S256".to_owned()));
-        }
-        append_query(authorization_endpoint, &query)
     }
 }
 
@@ -234,14 +200,23 @@ pub(super) async fn start(
         }
     };
 
-    let redirect_uri = callback_url(&public_base_url(&config), &provider.key);
-    let location = provider.authorize_url(
-        &authorization_endpoint,
-        &redirect_uri,
-        &state_value,
-        &nonce,
-        code_verifier.as_deref(),
-    );
+    let mut query = vec![
+        ("client_id", provider.client_id.clone()),
+        (
+            "redirect_uri",
+            callback_url(&public_base_url(&config), &provider.key),
+        ),
+        ("response_type", "code".to_owned()),
+        ("scope", provider.scopes().to_owned()),
+        ("state", state_value),
+        ("nonce", nonce.clone()),
+    ];
+    if let Some(verifier) = code_verifier.as_deref() {
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        query.push(("code_challenge", challenge));
+        query.push(("code_challenge_method", "S256".to_owned()));
+    }
+    let location = append_query(&authorization_endpoint, &query);
 
     let mut cookies = Vec::new();
     if let Some(cookie) = flow_cookie(
@@ -377,7 +352,7 @@ impl Provider {
                 &self.client_id,
                 &["https://accounts.google.com", "accounts.google.com"],
             ),
-            ProviderKind::Slack { .. } => {
+            ProviderKind::Slack => {
                 let mut identity = id_token_identity(
                     result.id_token.as_deref(),
                     &self.client_id,
@@ -864,136 +839,4 @@ async fn okta_identity(
         name,
         team_id: None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-    use std::ffi::OsString;
-
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode, header};
-    use tower::ServiceExt;
-
-    use super::*;
-
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    struct EnvGuard {
-        previous: Vec<(&'static str, Option<OsString>)>,
-    }
-
-    impl EnvGuard {
-        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
-            let mut previous = Vec::with_capacity(vars.len());
-            for &(name, value) in vars {
-                previous.push((name, std::env::var_os(name)));
-                // SAFETY: tests serialize environment mutation with `ENV_LOCK`.
-                unsafe {
-                    match value {
-                        Some(value) => std::env::set_var(name, value),
-                        None => std::env::remove_var(name),
-                    }
-                }
-            }
-            Self { previous }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (name, value) in self.previous.drain(..).rev() {
-                // SAFETY: tests serialize environment mutation with `ENV_LOCK`.
-                unsafe {
-                    match value {
-                        Some(value) => std::env::set_var(name, value),
-                        None => std::env::remove_var(name),
-                    }
-                }
-            }
-        }
-    }
-
-    async fn slack_start_location(team_id: Option<&str>) -> Url {
-        let _lock = ENV_LOCK.lock().await;
-        let _env = EnvGuard::set(&[
-            ("CENTAUR_CONSOLE_SLACK_CLIENT_ID", Some("slack-client-id")),
-            (
-                "CENTAUR_CONSOLE_SLACK_CLIENT_SECRET",
-                Some("slack-client-secret"),
-            ),
-            ("CENTAUR_CONSOLE_SLACK_TEAM_ID", team_id),
-        ]);
-
-        let config = crate::ConsoleSessionConfig::from_settings(
-            Some("test-only-console-session-secret"),
-            Some("https://console.example.test"),
-        )
-        .unwrap()
-        .unwrap();
-        let app = crate::build_router_with_app_state(
-            AppState::unready(crate::ApiAuthConfig::testing("test-secret"))
-                .with_console_session(config),
-        );
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/auth/slack/start")
-                    .header(header::HOST, "console.example.test")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::FOUND);
-        let location = response
-            .headers()
-            .get(header::LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .expect("redirect location");
-        Url::parse(location).expect("valid redirect URL")
-    }
-
-    #[tokio::test]
-    async fn slack_start_omits_team_param_when_unset() {
-        let url = slack_start_location(None).await;
-        assert_eq!(url.origin().ascii_serialization(), "https://slack.com");
-        assert_eq!(url.path(), "/openid/connect/authorize");
-        let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
-        assert_eq!(
-            params.get("client_id").map(String::as_str),
-            Some("slack-client-id")
-        );
-        assert_eq!(
-            params.get("redirect_uri").map(String::as_str),
-            Some("https://console.example.test/auth/slack/callback")
-        );
-        assert_eq!(
-            params.get("response_type").map(String::as_str),
-            Some("code")
-        );
-        assert_eq!(
-            params.get("scope").map(String::as_str),
-            Some("openid email profile")
-        );
-        assert!(!params.contains_key("team"));
-    }
-
-    #[tokio::test]
-    async fn slack_start_includes_trimmed_team_param_when_configured() {
-        let url = slack_start_location(Some("  T01234567  ")).await;
-        assert_eq!(url.origin().ascii_serialization(), "https://slack.com");
-        assert_eq!(url.path(), "/openid/connect/authorize");
-        let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
-        assert_eq!(params.get("team").map(String::as_str), Some("T01234567"));
-    }
-
-    #[tokio::test]
-    async fn slack_start_omits_team_param_when_blank() {
-        for blank in ["", "   "] {
-            let url = slack_start_location(Some(blank)).await;
-            let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
-            assert!(!params.contains_key("team"), "blank value {blank:?}");
-        }
-    }
 }

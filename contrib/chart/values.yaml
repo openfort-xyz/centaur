@@ -154,10 +154,6 @@ console:
   # bot and company-context service use.
   slackOauth:
     enabled: false
-    # Optional Slack workspace/team ID (for example T01234567). When set,
-    # passed as Slack's `team` authorize query parameter so operators land
-    # directly on that workspace instead of the generic workspace picker.
-    teamId: ""
   # Okta as an OIDC identity provider for console sign-in. Set issuer to the
   # authorization-server issuer (for example, https://id.example.com or
   # https://id.example.com/oauth2/default). The Console discovers endpoints and
