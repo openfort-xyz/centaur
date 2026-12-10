@@ -497,7 +497,7 @@ pub struct WorkflowWebhookSpec {
 /// A declarative webhook pre-filter, evaluated in-process before a run is
 /// created. A node is either a boolean combinator (`any`/`all`) or a leaf that
 /// reads a `header` or a dot-path into the JSON `body` and applies `op`
-/// (`equals` | `in` | `contains` | `prefix`).
+/// (`equals` | `in` | `contains` | `prefix` | `non_empty`).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct WebhookFilter {
     #[serde(default)]
@@ -1335,11 +1335,20 @@ fn normalize_webhook_filter_node(
                 ));
             }
         }
+        "non_empty" => {
+            if filter.value.is_some() || filter.values.is_some() {
+                return Err(invalid_webhook_filter(
+                    slug,
+                    path,
+                    "value and values are not valid with op non_empty",
+                ));
+            }
+        }
         _ => {
             return Err(invalid_webhook_filter(
                 slug,
                 path,
-                "op must be equals, in, contains, or prefix",
+                "op must be equals, in, contains, prefix, or non_empty",
             ));
         }
     }
@@ -6111,6 +6120,16 @@ mod tests {
                     "key": "repository.full_name",
                     "op": "in",
                     "values": [" ethereum-optimism/optimism "]
+                },
+                {
+                    "source": " BODY ",
+                    "key": " check_suite.pull_requests ",
+                    "op": " NON_EMPTY "
+                },
+                {
+                    "source": "header",
+                    "key": "x-github-delivery",
+                    "op": "non_empty"
                 }
             ]
         }));
@@ -6126,6 +6145,14 @@ mod tests {
             all[1].values.as_ref().unwrap(),
             &vec!["ethereum-optimism/optimism".to_owned()]
         );
+        assert_eq!(all[2].source.as_deref(), Some("body"));
+        assert_eq!(all[2].key.as_deref(), Some("check_suite.pull_requests"));
+        assert_eq!(all[2].op.as_deref(), Some("non_empty"));
+        assert!(all[2].value.is_none());
+        assert!(all[2].values.is_none());
+        assert_eq!(all[3].source.as_deref(), Some("header"));
+        assert_eq!(all[3].key.as_deref(), Some("x-github-delivery"));
+        assert_eq!(all[3].op.as_deref(), Some("non_empty"));
     }
 
     #[test]
@@ -6147,6 +6174,9 @@ mod tests {
             json!({"source": "body", "key": "repository.full_name", "op": "in", "value": "repo"}),
             json!({"source": "body", "key": "repository.full_name", "op": "in", "values": []}),
             json!({"source": "body", "key": "repository.full_name", "op": "in", "values": [""]}),
+            json!({"source": "body", "key": "check_suite.pull_requests", "op": "non_empty", "value": "x"}),
+            json!({"source": "body", "key": "check_suite.pull_requests", "op": "non_empty", "values": ["x"]}),
+            json!({"source": "header", "key": "x-github-event", "op": "non_empty", "value": ""}),
         ] {
             let mut webhook = webhook_with_filter(filter);
             let error = normalize_webhook(&mut webhook).unwrap_err();

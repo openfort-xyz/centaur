@@ -215,12 +215,14 @@ spec:
 {{- end }}
             - name: BIND_ADDR
               value: {{ printf "0.0.0.0:%v" .Values.apiRs.port | quote }}
+{{- if .Values.slackbotv2.enabled }}
             - name: SLACK_BOT_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: {{ include "centaur.secretEnvName" . }}
                   key: {{ printf "%sSLACK_BOT_TOKEN" .Values.secretManager.envPrefix }}
                   optional: true
+{{- end }}
 {{- if .Values.googlechatbot.enabled }}
             - name: GOOGLECHATBOT_INTERNAL_URL
               value: {{ printf "http://%s:3002" $googleChatbotName | quote }}
