@@ -299,6 +299,10 @@ spec:
                 secretKeyRef:
                   name: {{ include "centaur.secretEnvName" . }}
                   key: {{ printf "%sCENTAUR_CONSOLE_SLACK_CLIENT_SECRET" .Values.secretManager.envPrefix }}
+{{- with trim ($console.slackOauth.teamId | default "") }}
+            - name: CENTAUR_CONSOLE_SLACK_TEAM_ID
+              value: {{ . | quote }}
+{{- end }}
 {{- end }}
 {{- if $console.oktaOauth.enabled }}
             - name: CENTAUR_CONSOLE_OKTA_ISSUER

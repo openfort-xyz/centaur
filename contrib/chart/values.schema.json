@@ -28,6 +28,13 @@
       "type": "object",
       "properties": {
         "publicUrl": { "type": "string" },
+        "slackOauth": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "teamId": { "type": "string" }
+          }
+        },
         "oktaOauth": {
           "type": "object",
           "properties": {
