@@ -276,18 +276,29 @@ export async function createSession(
       ...(name ? { googlechat_conversation_name: name } : {})
     }
   }
-  const post = async (request: CreateSessionRequest): Promise<CreateSessionResponse> => {
-    const response = await sessionApiRequest('create_session', 'create session', signal =>
-      fetch(apiSessionUrl(config, threadKey), {
-        method: 'POST', headers: apiHeaders(config), body: JSON.stringify(request), signal
-      }), config.GOOGLECHATBOT_SESSION_API_TIMEOUT_MS
+  const post = async (
+    request: CreateSessionRequest,
+    suppressErrorLog?: (status: number, body: string) => boolean
+  ): Promise<CreateSessionResponse> => {
+    const response = await sessionApiRequest(
+      'create_session',
+      'create session',
+      signal =>
+        fetch(apiSessionUrl(config, threadKey), {
+          method: 'POST', headers: apiHeaders(config), body: JSON.stringify(request), signal
+        }),
+      config.GOOGLECHATBOT_SESSION_API_TIMEOUT_MS,
+      suppressErrorLog
     )
     return (await response.json().catch(() => ({}))) as CreateSessionResponse
   }
 
   let payload: CreateSessionResponse
   try {
-    payload = await post(body)
+    payload = await post(
+      body,
+      (status, responseBody) => parseHarnessConflict(status, responseBody) !== undefined
+    )
   } catch (error) {
     const existingHarness = existingHarnessFromConflict(error)
     if (!existingHarness) throw error
@@ -316,16 +327,23 @@ export async function createSession(
   }
 }
 
-function existingHarnessFromConflict(error: unknown): string | undefined {
-  if (!(error instanceof SessionApiError) || error.status !== 409) return undefined
+function parseHarnessConflict(status: number, body: string): string | undefined {
+  if (status !== 409) return undefined
   try {
-    const body = JSON.parse(error.body) as Record<string, unknown>
-    return body.code === 'harness_conflict' && typeof body.existing_harness === 'string'
-      ? body.existing_harness
+    const parsed = JSON.parse(body) as Record<string, unknown>
+    return parsed.code === 'harness_conflict'
+      && typeof parsed.existing_harness === 'string'
+      && parsed.existing_harness.length > 0
+      ? parsed.existing_harness
       : undefined
   } catch {
     return undefined
   }
+}
+
+function existingHarnessFromConflict(error: unknown): string | undefined {
+  if (!(error instanceof SessionApiError)) return undefined
+  return parseHarnessConflict(error.status, error.body)
 }
 
 /**
@@ -559,13 +577,14 @@ async function sessionApiRequest(
   operation: SessionApiOperation,
   action: string,
   request: (signal: AbortSignal) => Promise<Response>,
-  timeoutMs = SESSION_CONTROL_TIMEOUT_MS
+  timeoutMs = SESSION_CONTROL_TIMEOUT_MS,
+  suppressErrorLog?: (status: number, body: string) => boolean
 ): Promise<Response> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
     const response = await request(controller.signal)
-    await ensureApiOk(response, action)
+    await ensureApiOk(response, action, suppressErrorLog)
     incr('googlechatbot_session_api_operations_total', { operation, outcome: 'success' })
     return response
   } catch (error) {
@@ -946,7 +965,11 @@ function apiHeaders(config: AppConfig, jsonBody = true): HeadersInit {
   }
 }
 
-async function ensureApiOk(response: Response, action: string): Promise<void> {
+async function ensureApiOk(
+  response: Response,
+  action: string,
+  suppressErrorLog?: (status: number, body: string) => boolean
+): Promise<void> {
   if (response.ok) return
   let body = ''
   try {
@@ -954,7 +977,7 @@ async function ensureApiOk(response: Response, action: string): Promise<void> {
   } catch {
     body = ''
   }
-  if (body) {
+  if (body && !suppressErrorLog?.(response.status, body)) {
     logWarn('googlechatbot_session_api_error', {
       action,
       status: response.status,

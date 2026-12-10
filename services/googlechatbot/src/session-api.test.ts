@@ -1,4 +1,4 @@
-import { test, expect, describe, afterEach, beforeEach } from 'bun:test'
+import { test, expect, describe, afterEach, beforeEach, spyOn } from 'bun:test'
 import {
   DEFAULT_SESSION_IDLE_TIMEOUT_MS,
   DEFAULT_SESSION_MAX_DURATION_MS,
@@ -125,7 +125,8 @@ describe('createSession', () => {
     expect(result.personaModel).toBe('claude-opus-5-5')
   })
 
-  test('keeps an existing harness on harness conflict', async () => {
+  test('keeps an existing harness on harness conflict without warning log spam', async () => {
+    const warnSpy = spyOn(console, 'warn').mockImplementation(() => {})
     const requests: Record<string, unknown>[] = []
     globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
       requests.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>)
@@ -138,15 +139,53 @@ describe('createSession', () => {
         : new Response(JSON.stringify({ status: 'idle', harness_type: 'codex' }), { status: 200 })
     }) as unknown as typeof fetch
 
-    const result = await createSession(
-      loadConfig({}),
-      'chat:spaces:AAAA:threads:T1',
-      undefined,
-      'nanocode'
-    )
+    try {
+      const result = await createSession(
+        loadConfig({}),
+        'chat:spaces:AAAA:threads:T1',
+        undefined,
+        'nanocode'
+      )
 
-    expect(requests.map(request => request.harness_type)).toEqual(['nanocode', 'codex'])
-    expect(result.harnessType).toBe('codex')
+      expect(requests.map(request => request.harness_type)).toEqual(['nanocode', 'codex'])
+      expect(result.harnessType).toBe('codex')
+      expect(warnSpy.mock.calls.some(args => args[0] === 'googlechatbot_session_api_error')).toBe(false)
+    } finally {
+      warnSpy.mockRestore()
+    }
+  })
+
+  test('logs googlechatbot_session_api_error on unexpected 409 or failing conflict retry', async () => {
+    const warnSpy = spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ code: 'other_conflict' }), { status: 409 })
+      ) as unknown as typeof fetch
+
+      await expect(
+        createSession(loadConfig({}), 'chat:spaces:AAAA:threads:T1', undefined, 'nanocode')
+      ).rejects.toBeInstanceOf(SessionApiError)
+      expect(warnSpy.mock.calls.filter(args => args[0] === 'googlechatbot_session_api_error')).toHaveLength(1)
+
+      warnSpy.mockClear()
+      let calls = 0
+      globalThis.fetch = (async () => {
+        calls += 1
+        return new Response(JSON.stringify({
+          code: 'harness_conflict',
+          existing_harness: 'codex',
+          requested_harness: 'nanocode'
+        }), { status: 409 })
+      }) as unknown as typeof fetch
+
+      await expect(
+        createSession(loadConfig({}), 'chat:spaces:AAAA:threads:T1', undefined, 'nanocode')
+      ).rejects.toBeInstanceOf(SessionApiError)
+      expect(calls).toBe(2)
+      expect(warnSpy.mock.calls.filter(args => args[0] === 'googlechatbot_session_api_error')).toHaveLength(1)
+    } finally {
+      warnSpy.mockRestore()
+    }
   })
 
   test('restarts an idle session when an explicit harness override conflicts', async () => {

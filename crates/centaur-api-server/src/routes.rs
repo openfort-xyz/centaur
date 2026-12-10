@@ -2106,6 +2106,21 @@ fn webhook_filter_matches(filter: &WebhookFilter, headers: &HeaderMap, body: &Va
     if let Some(all) = &filter.all {
         return all.iter().all(|f| webhook_filter_matches(f, headers, body));
     }
+    if filter.op.as_deref() == Some("non_empty") {
+        let Some(key) = filter.key.as_deref() else {
+            return false;
+        };
+        return match filter.source.as_deref() {
+            Some("header") => header_value(headers, key).is_some_and(|v| !v.trim().is_empty()),
+            Some("body") => match webhook_body_path(body, key) {
+                Some(Value::Array(items)) => !items.is_empty(),
+                Some(Value::Object(map)) => !map.is_empty(),
+                Some(Value::String(text)) => !text.trim().is_empty(),
+                _ => false,
+            },
+            _ => false,
+        };
+    }
     let actual = match filter.source.as_deref() {
         Some("header") => filter
             .key
@@ -2428,6 +2443,101 @@ mod webhook_tests {
 
         let empty = webhook_filter(json!({}));
         assert!(!webhook_filter_matches(&empty, &headers, &body));
+    }
+
+    #[test]
+    fn webhook_filter_non_empty_evaluates_collections_and_strings() {
+        let body = json!({
+            "check_suite": {
+                "pull_requests": [{"number": 42}],
+                "empty_prs": [],
+                "meta": {"sha": "abc123"},
+                "empty_meta": {},
+                "head_branch": "main",
+                "blank_branch": "   ",
+                "null_field": null,
+                "count": 1
+            }
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("x-github-event", "check_suite".parse().unwrap());
+        headers.insert("x-blank-header", "   ".parse().unwrap());
+
+        let non_empty_body = |key: &str| {
+            webhook_filter(json!({
+                "source": "body",
+                "key": key,
+                "op": "non_empty"
+            }))
+        };
+        let non_empty_header = |key: &str| {
+            webhook_filter(json!({
+                "source": "header",
+                "key": key,
+                "op": "non_empty"
+            }))
+        };
+
+        assert!(webhook_filter_matches(
+            &non_empty_body("check_suite.pull_requests"),
+            &headers,
+            &body
+        ));
+        assert!(!webhook_filter_matches(
+            &non_empty_body("check_suite.empty_prs"),
+            &headers,
+            &body
+        ));
+        assert!(!webhook_filter_matches(
+            &non_empty_body("check_suite.missing"),
+            &headers,
+            &body
+        ));
+        assert!(webhook_filter_matches(
+            &non_empty_body("check_suite.meta"),
+            &headers,
+            &body
+        ));
+        assert!(!webhook_filter_matches(
+            &non_empty_body("check_suite.empty_meta"),
+            &headers,
+            &body
+        ));
+        assert!(webhook_filter_matches(
+            &non_empty_body("check_suite.head_branch"),
+            &headers,
+            &body
+        ));
+        assert!(!webhook_filter_matches(
+            &non_empty_body("check_suite.blank_branch"),
+            &headers,
+            &body
+        ));
+        assert!(!webhook_filter_matches(
+            &non_empty_body("check_suite.null_field"),
+            &headers,
+            &body
+        ));
+        assert!(!webhook_filter_matches(
+            &non_empty_body("check_suite.count"),
+            &headers,
+            &body
+        ));
+        assert!(webhook_filter_matches(
+            &non_empty_header("x-github-event"),
+            &headers,
+            &body
+        ));
+        assert!(!webhook_filter_matches(
+            &non_empty_header("x-blank-header"),
+            &headers,
+            &body
+        ));
+        assert!(!webhook_filter_matches(
+            &non_empty_header("x-missing-header"),
+            &headers,
+            &body
+        ));
     }
 
     #[test]
