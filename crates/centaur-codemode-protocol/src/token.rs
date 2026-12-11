@@ -73,12 +73,21 @@ impl ToolPolicy {
 pub struct TurnGrant {
     /// The session's principal (`prn_...`), whose credentials connectors use.
     pub principal: String,
+    /// Optional fallback principal (`prn_...`) whose credentials, roles, and
+    /// capabilities fill in anything the primary principal does not grant
+    /// (primary wins on conflict). Used on named Slack bot DMs so the user's
+    /// `slack_dm` principal comes first and the bot's principal layers below.
+    pub fallback_principal: Option<String>,
     /// The requesting user's principal on a shared-channel turn, whose
     /// always-available OAuth credentials are layered on top.
     pub requester: Option<String>,
     pub thread_key: String,
     pub execution_id: String,
     pub tools: ToolPolicy,
+    /// Optional point-in-time cutoff (RFC 3339 UTC timestamp). When set,
+    /// connectors only return data available before this timestamp and
+    /// connectors without cutoff support are hidden.
+    pub as_of: Option<String>,
 }
 
 /// The claims of a turn token.
@@ -89,11 +98,15 @@ pub struct TurnClaims {
     /// The principal.
     pub sub: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_principal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester: Option<String>,
     pub thread_key: String,
     pub execution_id: String,
     #[serde(default)]
     pub tools: ToolPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
     pub iat: i64,
     pub exp: i64,
 }
@@ -185,10 +198,12 @@ impl TurnTokenSigner {
             iss: ISSUER.to_owned(),
             aud: audience.to_owned(),
             sub: grant.principal.clone(),
+            fallback_principal: grant.fallback_principal.clone(),
             requester: grant.requester.clone(),
             thread_key: grant.thread_key.clone(),
             execution_id: grant.execution_id.clone(),
             tools: grant.tools.clone(),
+            as_of: grant.as_of.clone(),
             iat: now,
             exp: now + TTL_SECS,
         };
@@ -361,6 +376,7 @@ mod tests {
     fn grant() -> TurnGrant {
         TurnGrant {
             principal: "prn_channel".to_owned(),
+            fallback_principal: None,
             requester: Some("prn_user".to_owned()),
             thread_key: "slack:T1:C1:1.2".to_owned(),
             execution_id: "exe_1".to_owned(),
@@ -368,6 +384,7 @@ mod tests {
                 allowlist: Some(vec!["slack".to_owned()]),
                 blocklist: None,
             },
+            as_of: None,
         }
     }
 
@@ -386,7 +403,17 @@ mod tests {
         let (token, claims) = signer.sign(&grant(), now()).expect("sign");
         assert_eq!(verifier.verify(&token).expect("verify"), claims);
         assert_eq!(claims.principal(), "prn_channel");
+        assert_eq!(claims.fallback_principal, None);
         assert_eq!(claims.exp - claims.iat, TTL_SECS);
+
+        let mut with_fallback = grant();
+        with_fallback.fallback_principal = Some("prn_bot".to_owned());
+        with_fallback.as_of = Some("2026-06-01T00:00:00Z".to_owned());
+        let (token, claims) = signer.sign(&with_fallback, now()).expect("sign");
+        let verified = verifier.verify(&token).expect("verify");
+        assert_eq!(verified, claims);
+        assert_eq!(verified.fallback_principal.as_deref(), Some("prn_bot"));
+        assert_eq!(verified.as_of.as_deref(), Some("2026-06-01T00:00:00Z"));
     }
 
     #[test]

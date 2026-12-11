@@ -11,19 +11,14 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { useUsers } from "@/features/admin/api";
 import { useRoleList } from "@/features/roles/api";
 import { errorMessage } from "@/lib/api";
 
-import { BOT_PLATFORMS, createBot, type BotPlatform, type BotThinkingLevel } from "../api";
+import { createBot, type BotThinkingLevel } from "../api";
 import { BotModelFields } from "../bot-model-fields";
+import { AccessModeFields, BotEditorsField, SlackAppFields } from "../bot-slack-fields";
 
 function slugify(value: string): string {
   return value
@@ -47,6 +42,8 @@ function BotNew() {
   const navigate = useNavigate();
   const rolesQuery = useRoleList(1);
   const roles = rolesQuery.data?.data ?? [];
+  const usersQuery = useUsers();
+  const users = usersQuery.data ?? [];
 
   const [name, setName] = useState("");
   const [slug, setSlug] = useState("");
@@ -55,11 +52,12 @@ function BotNew() {
   const [systemPrompt, setSystemPrompt] = useState("");
   const [model, setModel] = useState<string | null>(null);
   const [thinkingLevel, setThinkingLevel] = useState<BotThinkingLevel | null>(null);
-  const [platform, setPlatform] = useState<BotPlatform>("slack");
-  const isSlack = platform === "slack";
-  const platformLabel = isSlack ? "Slack" : "Google Chat";
+  const [connectSlackApp, setConnectSlackApp] = useState(false);
+  const [googleChatBot, setGoogleChatBot] = useState(false);
+  const hasDedicatedApp = connectSlackApp || googleChatBot;
   const [accessMode, setAccessMode] = useState<"everyone" | "roles">("roles");
   const [selectedRoleIds, setSelectedRoleIds] = useState<string[]>([]);
+  const [selectedEditorIds, setSelectedEditorIds] = useState<string[]>([]);
   const [slackAppId, setSlackAppId] = useState("");
   const [slackBotUserId, setSlackBotUserId] = useState("");
   const [slackBotToken, setSlackBotToken] = useState("");
@@ -70,6 +68,12 @@ function BotNew() {
   function toggleRole(roleId: string) {
     setSelectedRoleIds((prev) =>
       prev.includes(roleId) ? prev.filter((id) => id !== roleId) : [...prev, roleId],
+    );
+  }
+
+  function toggleEditor(userId: string) {
+    setSelectedEditorIds((prev) =>
+      prev.includes(userId) ? prev.filter((id) => id !== userId) : [...prev, userId],
     );
   }
 
@@ -87,10 +91,11 @@ function BotNew() {
         system_prompt: systemPrompt.trim() || null,
         model,
         thinking_level: thinkingLevel,
-        platform,
+        platform: googleChatBot ? "google_chat" : "slack",
         access_mode: accessMode,
-        allowed_role_ids: accessMode === "roles" ? selectedRoleIds : [],
-        ...(isSlack
+        allowed_role_ids: hasDedicatedApp && accessMode === "roles" ? selectedRoleIds : [],
+        editor_ids: selectedEditorIds,
+        ...(connectSlackApp
           ? {
               slack_app_id: slackAppId.trim(),
               slack_bot_user_id: slackBotUserId.trim(),
@@ -116,7 +121,7 @@ function BotNew() {
       <BackLink to="/console/bots">Bots</BackLink>
       <PageHeader
         title="New bot"
-        subtitle="Connects a Slack or Google Chat app to a dedicated principal and prompt."
+        subtitle="Defines a nanocode prompt, model, and thinking level. Optionally attach a dedicated Slack app identity."
       />
 
       {error && <ErrorAlert>{error}</ErrorAlert>}
@@ -130,22 +135,6 @@ function BotNew() {
             </p>
           </div>
           <div className="space-y-4">
-            <div className="space-y-1.5">
-              <Label htmlFor="bot-platform">Platform</Label>
-              <Select value={platform} onValueChange={(value) => setPlatform(value as BotPlatform)}>
-                <SelectTrigger id="bot-platform" className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {BOT_PLATFORMS.map((option) => (
-                    <SelectItem key={option.value} value={option.value}>
-                      {option.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
             <div className="space-y-1.5">
               <Label htmlFor="bot-name">Name</Label>
               <Input
@@ -175,15 +164,7 @@ function BotNew() {
                 }}
               />
               <p className="text-xs text-muted-foreground">
-                {isSlack ? (
-                  <>
-                    Used in the webhook path (<code className="font-mono">/api/webhooks/slack/bots/{slug || "slug"}</code>) and principal ID (<code className="font-mono">bot-{slug || "slug"}</code>).
-                  </>
-                ) : (
-                  <>
-                    Must match the Google Chat bot deployment&apos;s slug. Used in thread keys (<code className="font-mono">chat:bot:{slug || "slug"}:…</code>) and principal ID (<code className="font-mono">bot-{slug || "slug"}</code>).
-                  </>
-                )}
+                Stable identifier for this bot. When a Slack app is connected, also used for the webhook path (<code className="font-mono">/api/webhooks/slack/bots/{slug || "slug"}</code>) and principal ID (<code className="font-mono">bot-{slug || "slug"}</code>).
               </p>
             </div>
 
@@ -220,112 +201,117 @@ function BotNew() {
 
         <Card className="p-6 space-y-4">
           <div>
-            <h2 className="text-base font-semibold">Who can invoke this bot</h2>
+            <h2 className="text-base font-semibold">Editors (optional)</h2>
             <p className="text-sm text-muted-foreground">
-              Choose whether anyone in {platformLabel} can invoke this bot, or only principals holding one of the selected roles.
+              Non-admin users allowed to edit this bot&apos;s prompt, model, and thinking level in Console or via Code Mode.
             </p>
           </div>
-          <div className="space-y-4">
-            <div className="flex gap-4">
-              <label className="flex items-center gap-2 text-sm">
-                <input
-                  type="radio"
-                  name="access-mode"
-                  checked={accessMode === "everyone"}
-                  onChange={() => setAccessMode("everyone")}
-                />
-                Everyone in {platformLabel}
-              </label>
-              <label className="flex items-center gap-2 text-sm">
-                <input
-                  type="radio"
-                  name="access-mode"
-                  checked={accessMode === "roles"}
-                  onChange={() => setAccessMode("roles")}
-                />
-                Principals with specific roles
-              </label>
-            </div>
-
-            {accessMode === "roles" && (
-              <div className="space-y-2 rounded-md border p-3">
-                {roles.length === 0 ? (
-                  <p className="text-xs text-muted-foreground">No roles found. Create a role first or allow everyone.</p>
-                ) : (
-                  roles.map((role) => (
-                    <label key={role.id} className="flex items-center gap-2 text-sm">
-                      <input
-                        type="checkbox"
-                        checked={selectedRoleIds.includes(role.id)}
-                        onChange={() => toggleRole(role.id)}
-                      />
-                      <span>{role.name || role.foreign_id || role.id}</span>
-                      {role.foreign_id && (
-                        <span className="font-mono text-xs text-muted-foreground">({role.foreign_id})</span>
-                      )}
-                    </label>
-                  ))
-                )}
-              </div>
-            )}
-          </div>
+          <BotEditorsField
+            users={users}
+            selectedEditorIds={selectedEditorIds}
+            onToggleEditor={toggleEditor}
+          />
         </Card>
 
-        {isSlack && <Card className="p-6 space-y-4">
-          <div>
-            <h2 className="text-base font-semibold">Slack App</h2>
-            <p className="text-sm text-muted-foreground">
-              Point your Slack app&apos;s Event Subscriptions and Interactivity URL to{" "}
-              <code className="font-mono">/api/webhooks/slack/bots/{slug || "slug"}</code>.
-            </p>
+        <Card className="p-6 space-y-4">
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <h2 className="text-base font-semibold">Dedicated Slack App (optional)</h2>
+              <p className="text-sm text-muted-foreground">
+                Leave unchecked to use this bot as a default on channels/principals (inheriting their permissions).
+                Check to give it its own Slack identity and dedicated principal.
+              </p>
+            </div>
+            <label className="flex shrink-0 items-center gap-2 text-sm font-medium">
+              <input
+                type="checkbox"
+                checked={connectSlackApp}
+                disabled={googleChatBot}
+                onChange={(e) => setConnectSlackApp(e.target.checked)}
+              />
+              Connect Slack app
+            </label>
           </div>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label htmlFor="bot-slack-app-id">Slack App ID</Label>
-              <Input
-                id="bot-slack-app-id"
-                required
-                className="font-mono"
-                placeholder="A0123456789"
-                value={slackAppId}
-                onChange={(e) => setSlackAppId(e.target.value)}
+
+          {connectSlackApp && (
+            <div className="space-y-5 border-t pt-4">
+              <p className="text-sm text-muted-foreground">
+                Point your Slack app&apos;s Event Subscriptions and Interactivity URL to{" "}
+                <code className="font-mono">/api/webhooks/slack/bots/{slug || "slug"}</code>.
+              </p>
+              <SlackAppFields
+                idPrefix="bot-slack"
+                values={{ slackAppId, slackBotUserId, slackBotToken, slackSigningSecret }}
+                onChange={(patch) => {
+                  if (patch.slackAppId !== undefined) setSlackAppId(patch.slackAppId);
+                  if (patch.slackBotUserId !== undefined) setSlackBotUserId(patch.slackBotUserId);
+                  if (patch.slackBotToken !== undefined) setSlackBotToken(patch.slackBotToken);
+                  if (patch.slackSigningSecret !== undefined) setSlackSigningSecret(patch.slackSigningSecret);
+                }}
               />
+
+              <div className="space-y-3 border-t pt-4">
+                <div>
+                  <h3 className="text-sm font-semibold">Who can invoke this Slack app</h3>
+                  <p className="text-xs text-muted-foreground">
+                    Choose whether anyone in Slack can mention this bot, or only principals holding one of the selected roles.
+                  </p>
+                </div>
+                <AccessModeFields
+                  radioName="access-mode"
+                  accessMode={accessMode}
+                  onAccessModeChange={setAccessMode}
+                  roles={roles}
+                  selectedRoleIds={selectedRoleIds}
+                  onToggleRole={toggleRole}
+                  emptyRolesMessage="No roles found. Create a role first or allow everyone."
+                />
+              </div>
             </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="bot-slack-user-id">Slack Bot User ID</Label>
-              <Input
-                id="bot-slack-user-id"
-                required
-                className="font-mono"
-                placeholder="U0123456789"
-                value={slackBotUserId}
-                onChange={(e) => setSlackBotUserId(e.target.value)}
+          )}
+        </Card>
+
+        <Card className="p-6 space-y-4">
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <h2 className="text-base font-semibold">Google Chat bot (optional)</h2>
+              <p className="text-sm text-muted-foreground">
+                Check to run this bot as its own Google Chat app with a dedicated principal. The slug must
+                match the Chat bot deployment; sessions use thread keys{" "}
+                <code className="font-mono">chat:bot:{slug || "slug"}:…</code>.
+              </p>
+            </div>
+            <label className="flex shrink-0 items-center gap-2 text-sm font-medium">
+              <input
+                type="checkbox"
+                checked={googleChatBot}
+                disabled={connectSlackApp}
+                onChange={(e) => setGoogleChatBot(e.target.checked)}
               />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="bot-slack-token">Bot User OAuth Token</Label>
-              <Input
-                id="bot-slack-token"
-                type="password"
-                required
-                placeholder="xoxb-..."
-                value={slackBotToken}
-                onChange={(e) => setSlackBotToken(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="bot-slack-secret">Signing Secret</Label>
-              <Input
-                id="bot-slack-secret"
-                type="password"
-                required
-                placeholder="Signing secret"
-                value={slackSigningSecret}
-                onChange={(e) => setSlackSigningSecret(e.target.value)}
-              />
-            </div>
+              Google Chat bot
+            </label>
           </div>
-        </Card>}
+
+          {googleChatBot && (
+            <div className="space-y-3 border-t pt-4">
+              <div>
+                <h3 className="text-sm font-semibold">Who can invoke this Chat bot</h3>
+                <p className="text-xs text-muted-foreground">
+                  Choose whether anyone in Google Chat can mention this bot, or only principals holding one of the selected roles.
+                </p>
+              </div>
+              <AccessModeFields
+                radioName="chat-access-mode"
+                accessMode={accessMode}
+                onAccessModeChange={setAccessMode}
+                roles={roles}
+                selectedRoleIds={selectedRoleIds}
+                onToggleRole={toggleRole}
+                emptyRolesMessage="No roles found. Create a role first or allow everyone."
+              />
+            </div>
+          )}
+        </Card>
 
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" onClick={() => navigate("/console/bots")}>

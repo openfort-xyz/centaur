@@ -163,7 +163,7 @@ async fn sandbox_secret(
     if state.api_hosts.is_empty() {
         return Ok(None);
     }
-    let channels = slack_channels(&state.pool, principal_id).await?;
+    let channels = slack_channels(&state.pool, principal_id, proxy.fallback_principal_id).await?;
     let principal_oid = oid("prn", principal_id);
 
     let mut capabilities = Vec::new();

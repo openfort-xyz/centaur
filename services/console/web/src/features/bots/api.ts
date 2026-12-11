@@ -28,16 +28,17 @@ export const BOT_MODELS = [
   { value: "gemini-4-neon", label: "Gemini 4 Neon" },
 ] as const;
 
-export const BOT_PLATFORMS = [
-  { value: "slack", label: "Slack" },
-  { value: "google_chat", label: "Google Chat" },
-] as const;
-
-export type BotPlatform = (typeof BOT_PLATFORMS)[number]["value"];
+export type BotPlatform = "slack" | "google_chat";
 
 export interface BotRoleRef {
   id: string;
   foreign_id: string | null;
+  name: string | null;
+}
+
+export interface BotEditorRef {
+  id: string;
+  email: string;
   name: string | null;
 }
 
@@ -46,8 +47,8 @@ export interface Bot {
   slug: string;
   name: string;
   description: string | null;
-  principal_id: string;
-  principal_foreign_id: string;
+  principal_id: string | null;
+  principal_foreign_id: string | null;
   principal_name: string | null;
   system_prompt: string | null;
   model: string | null;
@@ -55,6 +56,7 @@ export interface Bot {
   platform: BotPlatform;
   access_mode: "everyone" | "roles";
   allowed_roles: BotRoleRef[];
+  editors: BotEditorRef[];
   slack_app_id: string | null;
   slack_bot_user_id: string | null;
   enabled: boolean;
@@ -69,13 +71,14 @@ export interface CreateBotPayload {
   system_prompt?: string | null;
   model?: string | null;
   thinking_level?: BotThinkingLevel | null;
-  platform: BotPlatform;
-  access_mode: "everyone" | "roles";
-  allowed_role_ids: string[];
-  slack_app_id?: string;
-  slack_bot_user_id?: string;
-  slack_bot_token?: string;
-  slack_signing_secret?: string;
+  platform?: BotPlatform;
+  access_mode?: "everyone" | "roles";
+  allowed_role_ids?: string[];
+  editor_ids?: string[];
+  slack_app_id?: string | null;
+  slack_bot_user_id?: string | null;
+  slack_bot_token?: string | null;
+  slack_signing_secret?: string | null;
   enabled?: boolean;
 }
 
@@ -87,10 +90,11 @@ export interface UpdateBotPayload {
   thinking_level?: BotThinkingLevel | null;
   access_mode?: "everyone" | "roles";
   allowed_role_ids?: string[];
-  slack_app_id?: string;
-  slack_bot_user_id?: string;
-  slack_bot_token?: string;
-  slack_signing_secret?: string;
+  editor_ids?: string[];
+  slack_app_id?: string | null;
+  slack_bot_user_id?: string | null;
+  slack_bot_token?: string | null;
+  slack_signing_secret?: string | null;
   enabled?: boolean;
 }
 
@@ -123,6 +127,7 @@ export async function updateBot(qc: QueryClient, id: string, data: UpdateBotPayl
   const res = await api.patch<DataEnvelope<Bot>>(`${base}/${id}`, { data });
   qc.setQueryData(botKeys.detail(id), res);
   await qc.invalidateQueries({ queryKey: botKeys.lists() });
+  await qc.invalidateQueries({ queryKey: ["principals"] });
   return res.data;
 }
 

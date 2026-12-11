@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sqlx::{PgConnection, PgPool, types::Json};
 
-use crate::invalidate::{self, Scope};
 use crate::{
     FieldErrors,
     areas::principals::{PrincipalError, Result},
@@ -171,12 +170,12 @@ pub fn normalized<P: Permission>(writes: &[P::Write]) -> Result<Vec<P>> {
 }
 
 pub async fn load<P: Permission>(conn: &mut PgConnection, owner: Grantee) -> crate::Result<Vec<P>> {
-    let rows: Vec<Json<P>> = sqlx::query_scalar(&format!(
+    let rows: Vec<Json<P>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT to_jsonb(p) FROM {} p WHERE {} = $1 ORDER BY {}, id",
         P::TABLE,
         owner.column(),
         P::KEY
-    ))
+    )))
     .bind(owner.id())
     .fetch_all(conn)
     .await?;
@@ -188,10 +187,12 @@ async fn lock_owner(conn: &mut PgConnection, owner: Grantee) -> Result<()> {
         Grantee::Principal(_) => "principals",
         Grantee::Role(_) => "roles",
     };
-    sqlx::query(&format!("SELECT id FROM {table} WHERE id = $1 FOR UPDATE"))
-        .bind(owner.id())
-        .fetch_one(conn)
-        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM {table} WHERE id = $1 FOR UPDATE"
+    )))
+    .bind(owner.id())
+    .fetch_one(conn)
+    .await?;
     Ok(())
 }
 
@@ -202,16 +203,9 @@ async fn insert<P: Permission>(conn: &mut PgConnection, owner: Grantee, row: &P)
         .join(", ");
     // Only fixed model constants enter SQL. The JSON is bound and decoded by
     // PostgreSQL against the production table's own column types.
-    sqlx::query(&format!("INSERT INTO {} (principal_id, role_id, {columns}, created_at, updated_at) SELECT $1, $2, {columns}, now(), now() FROM jsonb_populate_record(NULL::{}, $3) p", P::TABLE, P::TABLE))
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {} (principal_id, role_id, {columns}, created_at, updated_at) SELECT $1, $2, {columns}, now(), now() FROM jsonb_populate_record(NULL::{}, $3) p", P::TABLE, P::TABLE)))
         .bind(owner.principal_id()).bind(owner.role_id()).bind(Json(row)).execute(conn).await?;
     Ok(())
-}
-
-fn scope(owner: Grantee) -> Scope<'static> {
-    Scope::Grantee {
-        principal_id: owner.principal_id(),
-        role_id: owner.role_id(),
-    }
 }
 
 pub async fn replace_in_tx<P: Permission>(
@@ -224,18 +218,17 @@ pub async fn replace_in_tx<P: Permission>(
     if load::<P>(conn, owner).await? == rows {
         return Ok(rows);
     }
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {} WHERE {} = $1",
         P::TABLE,
         owner.column()
-    ))
+    )))
     .bind(owner.id())
     .execute(&mut *conn)
     .await?;
     for row in &rows {
         insert(conn, owner, row).await?;
     }
-    invalidate::invalidate(conn, scope(owner)).await?;
     Ok(rows)
 }
 
@@ -270,11 +263,8 @@ pub async fn upsert<P: Permission>(
             .map(|column| format!("{column} = p.{column}"))
             .collect::<Vec<_>>()
             .join(", ");
-        sqlx::query(&format!("UPDATE {} t SET {assignments}, updated_at = now() FROM jsonb_populate_record(NULL::{}, $3) p WHERE t.{} = $1 AND t.{} = $2", P::TABLE, P::TABLE, owner.column(), P::KEY))
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {} t SET {assignments}, updated_at = now() FROM jsonb_populate_record(NULL::{}, $3) p WHERE t.{} = $1 AND t.{} = $2", P::TABLE, P::TABLE, owner.column(), P::KEY)))
             .bind(owner.id()).bind(row.key()).bind(Json(&row)).execute(&mut *tx).await?;
-    }
-    if current != Some(&row) {
-        invalidate::invalidate(&mut tx, scope(owner)).await?;
     }
     tx.commit().await?;
     Ok((row, current.is_none()))
@@ -291,22 +281,22 @@ pub async fn destroy<P: Permission>(
     let deleted = if by_oid {
         let id = crate::decode_oid(P::PREFIX, identifier)
             .ok_or_else(|| PrincipalError::NotFound(format!("{} not found", P::NAME)))?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {} WHERE {} = $1 AND id = $2",
             P::TABLE,
             owner.column()
-        ))
+        )))
         .bind(owner.id())
         .bind(id)
         .execute(&mut *tx)
         .await?
     } else {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {} WHERE {} = $1 AND {} = $2",
             P::TABLE,
             owner.column(),
             P::KEY
-        ))
+        )))
         .bind(owner.id())
         .bind(P::normalize(identifier))
         .execute(&mut *tx)
@@ -315,17 +305,16 @@ pub async fn destroy<P: Permission>(
     if deleted.rows_affected() == 0 {
         return Err(PrincipalError::NotFound(format!("{} not found", P::NAME)));
     }
-    invalidate::invalidate(&mut tx, scope(owner)).await?;
     tx.commit().await?;
     Ok(())
 }
 
 pub async fn delete_owner(conn: &mut PgConnection, owner: Grantee) -> Result<()> {
     for table in [SpacePermission::TABLE, DmPermission::TABLE] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE {} = $1",
             owner.column()
-        ))
+        )))
         .bind(owner.id())
         .execute(&mut *conn)
         .await?;
