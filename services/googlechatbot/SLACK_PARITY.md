@@ -217,7 +217,7 @@ SQLx: upstream adds no numbered migration, so the fork stays at `0064`.
 | Render index append retried on Postgres deadlock (#2040) | **Follow-up.** `acceptWork` makes the same `appendToList` call. Postgres recovery does not read that list, so a failed append could be logged instead of failing the accept. |
 | Plain-text `@centaur` is not a mention (#2121) | **Already equivalent.** Chat takes mentions only from `USER_MENTION` annotations, slash commands, and 1:1 DMs. |
 | Slack unfurls (#2152), `&amp;` decoding (#2055), agent-view status (#2101), Slack proxy user email (#2156), Slack button channel IDs (#2118), `SLACK_SEARCH_TOKEN` removal (#2110), Slack file downloads to disk (#2165) | **Platform-specific.** |
-| CI and toolchain pins (#2062, #2078, #2080, #2151), new `evals.yml` and `chart-version.yml` | **Fork infrastructure.** The googlechatbot job uses slackbotv2's Node 24.22.2 and pnpm 10.34.9. Its Dockerfile pnpm, `hono`, and `@types/bun` follow slackbotv2. The two new workflows need Depot runners and are left as upstream has them. |
+| CI and toolchain pins (#2062, #2078, #2080, #2151), new `evals.yml` and `chart-version.yml` | **Fork infrastructure.** The googlechatbot job uses the other Node jobs' pins (Node 24.24.0 and pnpm/action-setup v6.1.1 since the 2026-12-11 sync) and pnpm 10.34.9. Its Dockerfile pnpm, `hono`, and `@types/bun` follow slackbotv2. The two new workflows need Depot runners and are left as upstream has them. |
 
 ### 2026-10-29 — focused functional ports, upstream `8f404382..5e94d92e`
 

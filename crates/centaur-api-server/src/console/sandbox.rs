@@ -305,7 +305,21 @@ pub(crate) async fn sandbox_actor(
     else {
         return Ok(None);
     };
-    let Some(user_id) = principal.console_user_id else {
+    // A Google Chat DM's link counts only while the live turn requester still
+    // matches it, the same rule delegated_admin applies.
+    let user_id = if principal.kind == "gchat_dm" {
+        match context.proxy.as_ref() {
+            Some(proxy) => centaur_console_db::google_chat_permissions::google_dm_admin_user_id(
+                pool, &principal, proxy.id,
+            )
+            .await
+            .map_err(|error| ApiError::Internal(error.to_string()))?,
+            None => None,
+        }
+    } else {
+        principal.console_user_id
+    };
+    let Some(user_id) = user_id else {
         return Ok(None);
     };
     let Some(user) = find_console_user(pool, user_id)
@@ -315,7 +329,9 @@ pub(crate) async fn sandbox_actor(
     else {
         return Ok(None);
     };
-    let acting_admin = if context.claims.console_delegate && user.admin {
+    let acting_admin = if principal.kind == "gchat_dm" {
+        context.claims.console_delegate && user.admin
+    } else if context.claims.console_delegate && user.admin {
         let home_team = match principal.slack_team_id.as_deref() {
             Some(team_id) => slack_bot_home_team(pool, team_id)
                 .await

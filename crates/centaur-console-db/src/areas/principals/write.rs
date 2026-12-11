@@ -458,7 +458,12 @@ async fn persist_principal(
     }
     draft.apply_sandbox_repo_cache_label();
     validate_principal(conn, &mut draft).await?;
-    if !was_new && !draft.any_field_changed() && write.slack_channel_permissions.is_none() {
+    if !was_new
+        && !draft.any_field_changed()
+        && write.slack_channel_permissions.is_none()
+        && write.google_chat_space_permissions.is_none()
+        && write.google_chat_dm_permissions.is_none()
+    {
         return Ok(draft.original.expect("existing principal"));
     }
     let row = if was_new {
