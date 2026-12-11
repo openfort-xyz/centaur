@@ -290,3 +290,52 @@ async fn verified_google_dm_rechecks_current_requester_and_stable_google_account
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn updating_only_google_chat_permissions_writes_them() {
+    let Some(pool) = common::database().await else {
+        return;
+    };
+    let unique = format!("{:016x}", rand::random::<u64>());
+    let user = user(&pool, &format!("gchat-only-{unique}@example.test")).await;
+    let principal = principals::create_principal(
+        &pool,
+        &serde_json::from_value(json!({"kind":"gchat_space", "name":"Space"})).unwrap(),
+        user,
+    )
+    .await
+    .unwrap();
+    let id = principal.row.id;
+    let before = cache(&pool, id).await;
+    let write: PrincipalWrite = serde_json::from_value(json!({
+        "google_chat_space_permissions":[{"space_name":"spaces/ONLY","send_enabled":true}],
+        "google_chat_dm_permissions":[{"target_identity":"recipient@example.test","setup_enabled":true}]
+    }))
+    .unwrap();
+    principals::upsert_principal(&pool, &oid("prn", id), &write, user)
+        .await
+        .unwrap();
+    let direct = principals::load_principal_view(&pool, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .google_chat
+        .direct;
+    assert_eq!(direct.google_chat_space_permissions.len(), 1);
+    assert_eq!(direct.google_chat_dm_permissions.len(), 1);
+    assert!(cache(&pool, id).await > before);
+
+    let clear: PrincipalWrite =
+        serde_json::from_value(json!({"google_chat_space_permissions":[]})).unwrap();
+    principals::upsert_principal(&pool, &oid("prn", id), &clear, user)
+        .await
+        .unwrap();
+    let direct = principals::load_principal_view(&pool, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .google_chat
+        .direct;
+    assert!(direct.google_chat_space_permissions.is_empty());
+    assert_eq!(direct.google_chat_dm_permissions.len(), 1);
+}
