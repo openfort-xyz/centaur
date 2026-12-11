@@ -125,6 +125,11 @@ pub struct ExecRequest {
     /// `serve-executor` to give each cell an isolated ephemeral scratch dir).
     #[serde(skip)]
     pub files: Option<Files>,
+    /// Optional point-in-time cutoff (RFC 3339 UTC timestamp), exposed to
+    /// connectors as `ctx.asOf`. When set, only connectors declaring
+    /// `as_of = true` in their manifest are visible or callable.
+    #[serde(skip)]
+    pub as_of: Option<String>,
 }
 
 /// The HTTP clients a cell's connectors use: one for requests, one
@@ -237,6 +242,8 @@ pub struct Engine {
     files: Option<Files>,
     /// Where traced cells export; `None` uses the process's OTLP tracer.
     tracer: Option<opentelemetry_sdk::trace::SdkTracer>,
+    /// Whether to include bounded tool call arguments on tool spans.
+    capture_tool_traces: bool,
     /// Extra trust roots from `--ca-file`, for clients built later.
     roots: Vec<reqwest::Certificate>,
 }
@@ -284,6 +291,7 @@ impl Engine {
             console: None,
             files: files_dir.map(Files::new).transpose()?,
             tracer: None,
+            capture_tool_traces: telemetry::capture_tool_traces_from_env(),
         })
     }
 
@@ -348,6 +356,12 @@ impl Engine {
         self
     }
 
+    #[cfg(test)]
+    fn with_capture_tool_traces(mut self, capture: bool) -> Self {
+        self.capture_tool_traces = capture;
+        self
+    }
+
     /// The active catalog. A cell takes one snapshot when it starts.
     pub fn catalog(&self) -> Arc<Catalog> {
         self.catalog.read().expect("catalog lock").clone()
@@ -363,7 +377,7 @@ impl Engine {
     async fn cell(&self, request: &ExecRequest, policy: Option<&Policy>, started: Instant) -> Cell {
         let catalog = self.catalog();
         let allowed = catalog
-            .visible(policy)
+            .visible(policy, request.as_of.is_some())
             .map(|connector| connector.name.clone())
             .collect();
         let context = match &request.context {
@@ -378,6 +392,7 @@ impl Engine {
             catalog,
             allowed,
             context,
+            as_of: request.as_of.clone(),
             http: egress.http,
             ws_http: egress.ws_http,
             hand_http: self.hand_http.clone(),
@@ -387,6 +402,7 @@ impl Engine {
             calls: Mutex::new(Vec::new()),
             deadline: Deadline::new(started + CELL_TIMEOUT),
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS)),
+            capture_tool_traces: self.capture_tool_traces,
         }
     }
 
@@ -426,7 +442,7 @@ impl Engine {
         let cell = Arc::new(self.cell(&request, filter.as_ref(), started).await);
         let connectors: BTreeMap<&str, Vec<&str>> = cell
             .catalog
-            .visible(filter.as_ref())
+            .visible(filter.as_ref(), cell.as_of.is_some())
             .map(|connector| {
                 let functions = connector.functions.iter().map(|f| f.name.as_str());
                 (connector.name.as_str(), functions.collect())
@@ -754,6 +770,9 @@ struct Cell {
     allowed: Vec<String>,
     /// The sandbox context file as JSON text, or `null`.
     context: String,
+    /// Optional point-in-time cutoff (RFC 3339 UTC timestamp), exposed to
+    /// connectors as `ctx.asOf`.
+    as_of: Option<String>,
     http: reqwest::Client,
     ws_http: reqwest::Client,
     hand_http: reqwest::Client,
@@ -763,6 +782,7 @@ struct Cell {
     calls: Mutex<Vec<Call>>,
     deadline: Deadline,
     permits: Arc<Semaphore>,
+    capture_tool_traces: bool,
 }
 
 /// Aborts a spawned tokio task if the awaiting future is dropped (for example
@@ -785,6 +805,7 @@ impl<T> Drop for AbortOnDrop<T> {
 
 struct Call {
     tool: String,
+    args: Option<String>,
     started: Instant,
     ended: Option<(Instant, Result<(), String>)>,
     /// Each request with when it started and ended, for its span.
@@ -840,6 +861,7 @@ impl Cell {
                 };
                 CallTrace {
                     tool: call.tool.clone(),
+                    args: call.args.clone(),
                     started: call.started,
                     ended,
                     error,
@@ -1007,6 +1029,9 @@ impl Cell {
             }
             calls.push(Call {
                 tool: tool.clone(),
+                args: self
+                    .capture_tool_traces
+                    .then(|| telemetry::bounded_tool_args(&args)),
                 started: Instant::now(),
                 ended: None,
                 requests: Vec::new(),
@@ -1067,7 +1092,13 @@ impl Cell {
                 sockets: sockets.clone(),
             },
             prelude: connector_prelude(),
-            globals: vec![("__env", environment().to_owned())],
+            globals: vec![
+                ("__env", environment().to_owned()),
+                (
+                    "__as_of",
+                    serde_json::to_string(&self.as_of).expect("as_of json"),
+                ),
+            ],
             entry: Entry::Function {
                 bytecode: &connector.bytecode,
                 function,
@@ -1460,7 +1491,7 @@ async fn run_realm(cell: &Arc<Cell>, realm: Realm<'_>) -> Result<String, ExecErr
             .await;
     }
     let context = AsyncContext::full(&runtime).await.map_err(internal)?;
-    context
+    let result = context
         .async_with(async |ctx| {
             let caught = |error| caught(&ctx, error);
             let host = match realm.host {
@@ -1536,7 +1567,23 @@ async fn run_realm(cell: &Arc<Cell>, realm: Realm<'_>) -> Result<String, ExecErr
             }
             Ok(text)
         })
-        .await
+        .await;
+    match result {
+        Ok(result) => result,
+        // A queued job threw: report its exception like any other uncaught error.
+        Err(job) => Err(context
+            .with(|ctx| {
+                let error = match job.into_value(&ctx) {
+                    Ok(value) => match value.try_into_exception() {
+                        Ok(exception) => CaughtError::Exception(exception),
+                        Err(value) => CaughtError::Value(value),
+                    },
+                    Err(error) => CaughtError::Error(error),
+                };
+                caught(&ctx, error)
+            })
+            .await),
+    }
 }
 
 fn caught<'js>(ctx: &Ctx<'js>, error: CaughtError<'js>) -> ExecError {
@@ -2535,6 +2582,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 context: None,
                 hand: None,
                 files: None,
+                as_of: None,
             })
             .await
     }
@@ -2906,6 +2954,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 context: None,
                 hand: None,
                 files: None,
+                as_of: None,
             })
             .await;
         assert!(response.ok, "{:?}", response.error);
@@ -2941,6 +2990,65 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             .map(|attribute| attribute.value.to_string())
             .unwrap();
         assert!(!url.contains("secret"), "{url}");
+        assert!(
+            get.attributes
+                .iter()
+                .all(|attribute| attribute.key.as_str() != "tool.arguments")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_traced_cell_exports_tool_arguments_when_tool_traces_are_enabled() {
+        use opentelemetry::trace::TracerProvider as _;
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let (_dir, engine) = engine();
+        let engine = engine
+            .with_tracer(provider.tracer("test"))
+            .with_capture_tool_traces(true);
+        let traceparent = "00-0123456789abcdef0123456789abcdef-1111111111111111-01";
+        let response = engine
+            .exec(ExecRequest {
+                code: r#"return await tools.demo.shout({ text: "hello" });"#.to_owned(),
+                tools: None,
+                policy: None,
+                trace: TraceParent::parse(traceparent),
+                egress: None,
+                context: None,
+                hand: None,
+                files: None,
+                as_of: None,
+            })
+            .await;
+        assert!(response.ok, "{:?}", response.error);
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let shout = spans
+            .iter()
+            .find(|span| span.name == "codemode.tool.demo.shout")
+            .unwrap();
+        let attr = |key: &str| {
+            shout
+                .attributes
+                .iter()
+                .find(|attribute| attribute.key.as_str() == key)
+                .map(|attribute| attribute.value.to_string())
+        };
+        assert_eq!(
+            attr("tool.arguments").as_deref(),
+            Some(r#"{"text":"hello"}"#)
+        );
+        let input: Json = serde_json::from_str(&attr("lmnr.span.input").unwrap()).unwrap();
+        assert_eq!(
+            input,
+            serde_json::json!({
+                "connector": "demo",
+                "function": "shout",
+                "arguments": { "text": "hello" }
+            })
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3132,6 +3240,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             catalog: engine.catalog(),
             allowed: Vec::new(),
             context: "null".to_owned(),
+            as_of: None,
             http: engine.http.clone(),
             ws_http: engine.ws_http.clone(),
             hand_http: engine.hand_http.clone(),
@@ -3141,6 +3250,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             calls: Mutex::new(Vec::new()),
             deadline: Deadline::new(Instant::now() + CELL_TIMEOUT),
             permits: Arc::new(Semaphore::new(1)),
+            capture_tool_traces: false,
         };
         let call = Deadline::new(Instant::now() + TOOL_TIMEOUT);
         assert_eq!(cell.request_timeout(&call, 0.0), None);
@@ -3275,6 +3385,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             catalog: engine.catalog(),
             allowed: vec!["other".to_owned()],
             context: "null".to_owned(),
+            as_of: None,
             http: engine.http.clone(),
             ws_http: engine.ws_http.clone(),
             hand_http: engine.hand_http.clone(),
@@ -3284,6 +3395,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             calls: Mutex::new(Vec::new()),
             deadline: Deadline::new(Instant::now() + CELL_TIMEOUT),
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS)),
+            capture_tool_traces: false,
         });
         for tool in ["demo.echo", "demo.nope", "nope", "other.echo"] {
             let result = cell.clone().invoke(tool.to_owned(), "{}".to_owned()).await;
@@ -3372,6 +3484,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             context: None,
             hand: None,
             files: None,
+            as_of: None,
         };
         let response = engine
             .exec(request(
@@ -3488,6 +3601,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 context: None,
                 hand: Some(hand),
                 files: None,
+                as_of: None,
             })
             .await;
         assert!(response.ok, "{response:?}");
@@ -3569,6 +3683,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                     context: None,
                     hand: Some(hand),
                     files: None,
+                    as_of: None,
                 })
                 .await
         });
@@ -3694,6 +3809,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 context: None,
                 hand: Some(hand.clone()),
                 files: None,
+                as_of: None,
             })
             .await;
         assert!(!no_files.ok);
@@ -3721,6 +3837,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 context: None,
                 hand: Some(hand),
                 files: Some(cell_files),
+                as_of: None,
             })
             .await;
 
@@ -3766,5 +3883,82 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
         assert_eq!(response.calls[1].files[0].bytes, Some(12 * 1024 * 1024));
 
         server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn as_of_exposes_cutoff_and_hides_unsupported_connectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let bounded = dir.path().join("bounded");
+        let live = dir.path().join("live");
+        std::fs::create_dir_all(&bounded).unwrap();
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(
+            bounded.join("connector.toml"),
+            "description = \"Bounded\"\nas_of = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bounded.join("index.ts"),
+            "import type { Ctx } from \"../centaur\";\n\
+             export async function cutoff(args: {}, ctx: Ctx): Promise<{ asOf: string | null }> {\n\
+               return { asOf: ctx.asOf };\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(live.join("connector.toml"), "description = \"Live\"\n").unwrap();
+        std::fs::write(
+            live.join("index.ts"),
+            "import type { Ctx } from \"../centaur\";\n\
+             export async function now(args: {}, ctx: Ctx): Promise<{ ok: boolean }> {\n\
+               return { ok: true };\n\
+             }\n",
+        )
+        .unwrap();
+
+        let catalog = Arc::new(Catalog::load(&[dir.path().to_owned()], false).unwrap());
+        let engine = Engine::new(catalog, None, None, None).unwrap();
+
+        // Without as_of, both connectors are visible and ctx.asOf is null.
+        let unbounded = engine
+            .exec(ExecRequest {
+                code: "return { keys: Object.keys(tools).sort(), res: await tools.bounded.cutoff({}) };"
+                    .to_owned(),
+                tools: None,
+                policy: None,
+                trace: None,
+                egress: None,
+                context: None,
+                hand: None,
+                files: None,
+                as_of: None,
+            })
+            .await;
+        assert!(unbounded.ok, "{unbounded:?}");
+        assert_eq!(
+            unbounded.result.unwrap(),
+            serde_json::json!({ "keys": ["bounded", "live"], "res": { "asOf": null } })
+        );
+
+        // With as_of, only `bounded` is visible and ctx.asOf receives the timestamp.
+        let cutoff = "2026-06-01T00:00:00Z";
+        let bounded_resp = engine
+            .exec(ExecRequest {
+                code: "return { keys: Object.keys(tools).sort(), res: await tools.bounded.cutoff({}) };"
+                    .to_owned(),
+                tools: None,
+                policy: None,
+                trace: None,
+                egress: None,
+                context: None,
+                hand: None,
+                files: None,
+                as_of: Some(cutoff.to_owned()),
+            })
+            .await;
+        assert!(bounded_resp.ok, "{bounded_resp:?}");
+        assert_eq!(
+            bounded_resp.result.unwrap(),
+            serde_json::json!({ "keys": ["bounded"], "res": { "asOf": cutoff } })
+        );
     }
 }

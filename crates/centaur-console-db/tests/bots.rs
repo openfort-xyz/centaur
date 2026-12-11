@@ -41,10 +41,11 @@ fn input(slug: &str, platform: &str) -> CreateBotInput {
         platform: platform.to_owned(),
         access_mode: "roles".to_owned(),
         allowed_role_ids: Vec::new(),
-        slack_app_id: String::new(),
-        slack_bot_user_id: String::new(),
-        slack_bot_token: String::new(),
-        slack_signing_secret: String::new(),
+        editor_ids: Vec::new(),
+        slack_app_id: None,
+        slack_bot_user_id: None,
+        slack_bot_token: None,
+        slack_signing_secret: None,
         enabled: true,
     }
 }
@@ -61,20 +62,36 @@ async fn google_chat_bots_need_no_slack_credentials_and_stay_off_the_slack_list(
         .unwrap_or_else(|error| panic!("create chat bot: {error:?}"));
     assert_eq!(bot.platform, "google_chat");
     assert_eq!(bot.slack_app_id, None);
-    assert_eq!(bot.principal_foreign_id, format!("bot-{slug}"));
+    assert_eq!(bot.principal_foreign_id, Some(format!("bot-{slug}")));
+
+    let Err(BotError::Validation(errors)) = update_bot(
+        &pool,
+        &bot.id,
+        UpdateBotInput {
+            slack_app_id: Some(Some("A123".to_owned())),
+            ..UpdateBotInput::default()
+        },
+        by,
+    )
+    .await
+    else {
+        panic!("a Google Chat bot must refuse Slack credentials");
+    };
+    assert!(format!("{errors:?}").contains("slack_app_id"));
 
     let updated = update_bot(
         &pool,
         &bot.id,
         UpdateBotInput {
-            slack_app_id: Some("A123".to_owned()),
             enabled: Some(false),
             ..UpdateBotInput::default()
         },
+        by,
     )
     .await
     .unwrap_or_else(|error| panic!("update chat bot: {error:?}"));
     assert_eq!(updated.slack_app_id, None);
+    assert_eq!(updated.principal_foreign_id, Some(format!("bot-{slug}")));
     assert!(!updated.enabled);
 
     let runtime = find_bot_runtime_by_slug(&pool, &slug)
@@ -93,20 +110,31 @@ async fn google_chat_bots_need_no_slack_credentials_and_stay_off_the_slack_list(
 }
 
 #[tokio::test]
-async fn slack_bots_still_require_slack_credentials() {
+async fn platform_rules_hold_on_create() {
     let Some(pool) = database().await else {
         return;
     };
     let by = admin(&pool).await;
-    let Err(BotError::Validation(errors)) =
-        create_bot(&pool, input(&unique("slack"), "slack"), by).await
-    else {
-        panic!("a Slack bot without credentials must fail validation");
+    let mut partial = input(&unique("slack"), "slack");
+    partial.slack_app_id = Some("A123".to_owned());
+    let Err(BotError::Validation(errors)) = create_bot(&pool, partial, by).await else {
+        panic!("partial Slack credentials must fail validation");
     };
     let errors = format!("{errors:?}");
-    for field in ["slack_app_id", "slack_bot_token", "slack_signing_secret"] {
+    for field in [
+        "slack_bot_user_id",
+        "slack_bot_token",
+        "slack_signing_secret",
+    ] {
         assert!(errors.contains(field), "{field}: {errors}");
     }
+
+    let mut chat_with_slack = input(&unique("chat"), "google_chat");
+    chat_with_slack.slack_app_id = Some("A123".to_owned());
+    let Err(BotError::Validation(errors)) = create_bot(&pool, chat_with_slack, by).await else {
+        panic!("a Google Chat bot with Slack credentials must fail validation");
+    };
+    assert!(format!("{errors:?}").contains("slack_app_id"));
 
     let Err(BotError::Validation(errors)) =
         create_bot(&pool, input(&unique("other"), "teams"), by).await
@@ -117,7 +145,7 @@ async fn slack_bots_still_require_slack_credentials() {
 }
 
 #[tokio::test]
-async fn the_schema_rejects_slack_rows_without_credentials() {
+async fn the_schema_keeps_google_chat_bots_on_their_own_principal() {
     let Some(pool) = database().await else {
         return;
     };
@@ -132,16 +160,26 @@ async fn the_schema_rejects_slack_rows_without_credentials() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    for platform in ["slack", "teams"] {
+    let cases = [
+        ("teams", Some(principal), None),
+        ("google_chat", None, None),
+        ("google_chat", Some(principal), Some("A123")),
+    ];
+    for (platform, principal_id, slack_app_id) in cases {
         let inserted = sqlx::query(
-            "INSERT INTO bots (slug, name, principal_id, platform) VALUES ($1, 'Raw', $2, $3)",
+            "INSERT INTO bots (slug, name, principal_id, platform, slack_app_id) \
+             VALUES ($1, 'Raw', $2, $3, $4)",
         )
         .bind(unique("raw"))
-        .bind(principal)
+        .bind(principal_id)
         .bind(platform)
+        .bind(slack_app_id)
         .execute(&pool)
         .await;
-        assert!(inserted.is_err(), "{platform}");
+        assert!(
+            inserted.is_err(),
+            "{platform} {principal_id:?} {slack_app_id:?}"
+        );
     }
 }
 

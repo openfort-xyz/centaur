@@ -622,8 +622,6 @@ export const WORKFLOW_ACTION_PREFIX = 'centaur.workflow.action:'
 export const SESSION_STEERING_DELIVERED_EVENT = 'session.steering_delivered'
 /** Emitted by api-rs when a follow-up could not reach the still-running execution. */
 export const SESSION_STEERING_FAILED_EVENT = 'session.steering_failed'
-/** Emitted by api-rs while a long execution is still running. */
-export const SESSION_PROGRESS_UPDATE_EVENT = 'session.progress_update'
 
 export async function dispatchSlackBlockAction(
   options: SlackbotV2Options,
@@ -881,8 +879,6 @@ type CreateSessionOutcome = {
   unavailableRequestedPersonaId?: string
   /** Model the persona or bot pins for the session's harness; it overrides model and provider flags. */
   personaModel?: string
-  /** Thinking level (reasoning effort) pinned by the session's bot. */
-  pinnedThinkingLevel?: string
   /** The API restarted the thread onto the requested harness. */
   harnessSwitched: boolean
 }
@@ -1012,14 +1008,12 @@ async function sessionOutcomeFromResponse(response: Response): Promise<CreateSes
       'unavailable_requested_persona_id'
     )
     const personaModel = rawSlackString(payload, 'persona_model')
-    const pinnedThinkingLevel = rawSlackString(payload, 'pinned_thinking_level')
     return {
       harnessSwitched: payloadIsObject && payload.harness_switched === true,
       ...(harnessType ? { harnessType } : {}),
       ...(personaId !== undefined ? { personaId } : {}),
       ...(unavailableRequestedPersonaId ? { unavailableRequestedPersonaId } : {}),
-      ...(personaModel ? { personaModel } : {}),
-      ...(pinnedThinkingLevel ? { pinnedThinkingLevel } : {})
+      ...(personaModel ? { personaModel } : {})
     }
   } catch {
     return { harnessSwitched: false }
@@ -2169,7 +2163,6 @@ async function* parseSessionEventStream(
     // Slack hides when a follow-up message lands in the thread.
     if (
       event.event === 'session.activity_summary' ||
-      event.event === SESSION_PROGRESS_UPDATE_EVENT ||
       event.event === SESSION_STEERING_DELIVERED_EVENT ||
       event.event === SESSION_STEERING_FAILED_EVENT
     ) {

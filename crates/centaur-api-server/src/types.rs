@@ -31,6 +31,10 @@ pub struct CreateSessionRequest {
     /// as. It must be attached to the client; omitted, the client's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
+    /// Optional immutable point-in-time cutoff (RFC 3339 timestamp), pinned
+    /// when the session is created. Only supported for `nanocode` sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -54,9 +58,6 @@ pub struct CreateSessionResponse {
     /// runs on it; requested models and providers are ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub persona_model: Option<String>,
-    /// Thinking level (reasoning effort) pinned by the session's bot.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pinned_thinking_level: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -155,6 +156,13 @@ pub struct ExecuteSessionResponse {
     pub execution_id: String,
     pub thread_key: ThreadKey,
     pub status: String,
+    /// Model resolved by the API or brain for this execution, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning effort / thinking level resolved by the API or brain for this
+    /// execution, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

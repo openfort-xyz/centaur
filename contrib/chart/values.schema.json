@@ -848,6 +848,7 @@
           "properties": {
             "enabled": { "type": "boolean" },
             "namespace": { "type": "string" },
+            "podSelector": { "type": "object" },
             "port": { "type": "integer" }
           }
         },

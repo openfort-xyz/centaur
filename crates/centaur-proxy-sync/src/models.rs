@@ -33,7 +33,11 @@ pub(crate) struct ProxyRecord {
     pub(crate) name: String,
     pub(crate) labels: Value,
     pub(crate) principal_id: Option<i64>,
+    pub(crate) fallback_principal_id: Option<i64>,
     pub(crate) requester_principal_id: Option<i64>,
+    /// Named Slack bot turns never receive `console.delegate` even when the
+    /// primary principal is a linked Console admin's `slack_dm`.
+    pub(crate) suppress_console_delegate: bool,
     pub(crate) principal_assigned_at: Option<DateTime<Utc>>,
     pub(crate) requester_principal_assigned_at: Option<DateTime<Utc>>,
     pub(crate) principal_cache_version: Option<i64>,
@@ -60,8 +64,14 @@ impl ProxyRecord {
             .unwrap_or(&Value::Null)
     }
 
+    /// The same rule api-rs re-checks live: a Slack DM in the bot's home
+    /// workspace, or a verified Google Chat delegate, linked to an active
+    /// Console admin may act as that admin on the Console API. Named Slack
+    /// bots never receive `console.delegate`.
     pub(crate) fn console_delegate(&self) -> bool {
-        self.console_user_admin
+        !self.suppress_console_delegate
+            && self.fallback_principal_id.is_none()
+            && self.console_user_admin
             && self.console_user_status.as_deref() == Some("active")
             && (self.google_chat_delegate
                 || (self.principal_field("kind").as_str() == Some("slack_dm")
@@ -82,4 +92,62 @@ pub(crate) struct GoogleChatClaims {
     pub(crate) dm_setup_targets: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) reader_subjects: BTreeMap<String, String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{GoogleChatClaims, ProxyRecord};
+
+    fn admin_dm() -> ProxyRecord {
+        ProxyRecord {
+            id: 0,
+            name: "codemode".to_owned(),
+            labels: json!({}),
+            principal_id: Some(11),
+            fallback_principal_id: None,
+            requester_principal_id: None,
+            suppress_console_delegate: false,
+            principal_assigned_at: None,
+            requester_principal_assigned_at: None,
+            principal_cache_version: None,
+            principal: Some(json!({ "id": 11, "kind": "slack_dm" })),
+            console_user_email: Some("admin@example.com".to_owned()),
+            console_user_id: Some(1),
+            console_user_admin: true,
+            console_user_status: Some("active".to_owned()),
+            slack_bot_home_team: true,
+            slack_history_channel_ids: json!([]),
+            google_chat: GoogleChatClaims::default(),
+            google_chat_delegate: false,
+            has_owner_only_grant: false,
+        }
+    }
+
+    #[test]
+    fn named_bots_never_receive_console_delegate() {
+        let mut record = admin_dm();
+        assert!(record.console_delegate());
+
+        record.suppress_console_delegate = true;
+        assert!(!record.console_delegate());
+
+        record.suppress_console_delegate = false;
+        record.fallback_principal_id = Some(99);
+        assert!(!record.console_delegate());
+    }
+
+    #[test]
+    fn google_chat_delegates_need_an_active_admin() {
+        let mut record = admin_dm();
+        record.principal = Some(json!({ "id": 11, "kind": "gchat_dm" }));
+        assert!(!record.console_delegate());
+
+        record.google_chat_delegate = true;
+        assert!(record.console_delegate());
+
+        record.console_user_status = Some("suspended".to_owned());
+        assert!(!record.console_delegate());
+    }
 }

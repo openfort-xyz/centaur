@@ -5,7 +5,7 @@ use std::{convert::Infallible, time::Duration};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
-    http::{StatusCode, header::AUTHORIZATION},
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     middleware::{self, Next},
     response::{
         IntoResponse, Response,
@@ -136,16 +136,24 @@ struct SubmitRequest {
     /// blank when it has none. The thread's first turn pins it for life.
     #[serde(default)]
     system_prompt: Option<String>,
+    /// Caller-supplied execution metadata for telemetry attribution.
+    #[serde(default)]
+    metadata: Option<Value>,
 }
 
 async fn submit(
     State(state): State<AppState>,
     Path(thread_key): Path<String>,
+    headers: HeaderMap,
     Json(request): Json<SubmitRequest>,
 ) -> Response {
     if request.request_id.trim().is_empty() {
         return error(StatusCode::BAD_REQUEST, "request_id is required");
     }
+    let traceparent = headers
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     // Checked before anything is stored, so a rejected request leaves no
     // trace on the thread.
     let line = match serde_json::to_string(&request.input_line) {
@@ -158,7 +166,15 @@ async fn submit(
         Err(failure) => return error(StatusCode::BAD_REQUEST, &failure),
     }
     let tool_token = verified_token(&state, &thread_key, request.tool_token.as_deref());
-    let hands_token = verified_hands_token(&state, &thread_key, request.hands_token.as_deref());
+    let hands_token = if tool_token
+        .as_ref()
+        .and_then(|token| token.as_of.as_deref())
+        .is_some()
+    {
+        None
+    } else {
+        verified_hands_token(&state, &thread_key, request.hands_token.as_deref())
+    };
     // The thread's first turn pins its custom system prompt for life.
     let system_prompt = crate::prompt::custom(request.system_prompt.as_deref());
     let thread = match state
@@ -175,6 +191,8 @@ async fn submit(
         steer: request.steer,
         tool_token,
         hands_token,
+        metadata: request.metadata,
+        traceparent,
         reply,
     })
     .await;
@@ -184,6 +202,8 @@ async fn submit(
             "status": submitted.status,
             "created": submitted.created,
             "steered": submitted.steered,
+            "model": submitted.model,
+            "reasoning": submitted.reasoning,
         }))
         .into_response(),
         Some(Err(SubmitError::BadRequest(message))) => error(StatusCode::BAD_REQUEST, &message),
@@ -230,6 +250,7 @@ fn verified_token(state: &AppState, thread_key: &str, token: Option<&str>) -> Op
     Some(TurnToken {
         token,
         expires_at: claims.exp,
+        as_of: claims.as_of,
     })
 }
 
@@ -461,6 +482,15 @@ mod tests {
         code_mode_url: &str,
         hands: Option<std::sync::Arc<crate::hands::Hands>>,
     ) -> Brain {
+        brain_with_tracer(model_url, code_mode_url, hands, None).await
+    }
+
+    async fn brain_with_tracer(
+        model_url: &str,
+        code_mode_url: &str,
+        hands: Option<std::sync::Arc<crate::hands::Hands>>,
+        tracer: Option<opentelemetry_sdk::trace::SdkTracer>,
+    ) -> Brain {
         let (private, public) = keys::pair();
         let (commands, receiver) = mpsc::unbounded_channel();
         let code_mode = std::sync::Arc::new(
@@ -483,6 +513,9 @@ mod tests {
                 gemini_base_url: Some(model_url.into()),
                 code_mode,
                 activity_events: None,
+                tracer,
+                capture_transcripts: false,
+                capture_tool_traces: false,
             },
             receiver,
         )
@@ -508,12 +541,23 @@ mod tests {
 
     impl Brain {
         fn token(&self, thread_key: &str, issued_at: i64) -> (String, i64) {
+            self.token_with_as_of(thread_key, issued_at, None)
+        }
+
+        fn token_with_as_of(
+            &self,
+            thread_key: &str,
+            issued_at: i64,
+            as_of: Option<&str>,
+        ) -> (String, i64) {
             let grant = TurnGrant {
                 principal: "prn_channel".into(),
+                fallback_principal: None,
                 requester: None,
                 thread_key: thread_key.into(),
                 execution_id: "exe_1".into(),
                 tools: ToolPolicy::default(),
+                as_of: as_of.map(ToOwned::to_owned),
             };
             let (token, claims) = self.signer.sign(&grant, issued_at).unwrap();
             (token, claims.exp)
@@ -569,10 +613,12 @@ mod tests {
         let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
         let grant = TurnGrant {
             principal: "prn_channel".into(),
+            fallback_principal: None,
             requester: Some("prn_user".into()),
             thread_key: "slack:T:C:1".into(),
             execution_id: "exe_1".into(),
             tools: ToolPolicy::default(),
+            as_of: None,
         };
         let (token, claims) = signer.sign_for(&grant, now(), HANDS_AUDIENCE).unwrap();
         let (commands, _receiver) = mpsc::unbounded_channel();
@@ -631,10 +677,12 @@ mod tests {
             .sign(
                 &TurnGrant {
                     principal: "prn_channel".into(),
+                    fallback_principal: None,
                     requester: None,
                     thread_key: "slack:T:C:1".into(),
                     execution_id: "exe_1".into(),
                     tools: ToolPolicy::default(),
+                    as_of: None,
                 },
                 now(),
             )
@@ -1215,6 +1263,14 @@ mod tests {
             )
             .await;
         assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["model"], "gpt-6.1-terra",
+            "submit response reports resolved model"
+        );
+        assert_eq!(
+            body["reasoning"], "high",
+            "submit response reports resolved reasoning"
+        );
         events(&brain, thread, "exe_1").await;
         let bodies = bodies.lock().unwrap();
         let last = bodies.last().unwrap();
@@ -1411,6 +1467,92 @@ mod tests {
         );
     }
 
+    /// A Claude turn with an `as_of` cutoff omits nanocode's built-in
+    /// `WebSearch` and `WebFetch` tools (which bypass time-bounded connectors)
+    /// and pins the environment date to the cutoff day.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_claude_as_of_turn_omits_web_tools_and_pins_date() {
+        use axum::{extract::State as Shared, response::IntoResponse};
+        type Bodies = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+        async fn messages(
+            Shared(bodies): Shared<Bodies>,
+            Json(body): Json<Value>,
+        ) -> impl IntoResponse {
+            bodies.lock().unwrap().push(body);
+            let events = [
+                (
+                    "message_start",
+                    json!({"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 1}}}),
+                ),
+                (
+                    "content_block_start",
+                    json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                ),
+                (
+                    "content_block_delta",
+                    json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}}),
+                ),
+                (
+                    "content_block_stop",
+                    json!({"type": "content_block_stop", "index": 0}),
+                ),
+                (
+                    "message_delta",
+                    json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 1}}),
+                ),
+                ("message_stop", json!({"type": "message_stop"})),
+            ];
+            let stream = events
+                .into_iter()
+                .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
+                .collect::<String>();
+            ([("content-type", "text/event-stream")], stream)
+        }
+        let bodies = Bodies::default();
+        let model = Router::new()
+            .route("/v1/messages", post(messages))
+            .with_state(std::sync::Arc::clone(&bodies));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, model).await });
+        let brain = brain_with(&model_url, "http://127.0.0.1:9", None).await;
+        let thread = "slack:T:C:78";
+        let (token, _) = brain.token_with_as_of(thread, now(), Some("2025-06-15T00:00:00Z"));
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_1",
+                    "input_line": {"type": "user", "model": "claude-opus-5-5", "message": {"content": [{"type": "text", "text": "hi"}]}},
+                    "tool_token": token,
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        tokio::time::timeout(Duration::from_secs(30), events(&brain, thread, "exe_1"))
+            .await
+            .expect("the Claude as_of turn finishes");
+
+        let bodies = bodies.lock().unwrap();
+        let request = bodies.first().expect("the turn reaches the model");
+        let tools: Vec<&str> = request["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(tools.contains(&"centaur_execute"), "{tools:?}");
+        assert!(!tools.contains(&"WebSearch"), "{tools:?}");
+        assert!(!tools.contains(&"WebFetch"), "{tools:?}");
+        assert!(
+            request.to_string().contains("2025-06-15"),
+            "expected as_of date in Claude request: {request}"
+        );
+    }
+
     /// A `neon` / `gemini-4-neon` turn runs on nanocode's Antigravity harness
     /// with Centaur's system instructions and only the Code Mode tools (never
     /// local shell or filesystem tools).
@@ -1517,6 +1659,107 @@ mod tests {
         assert_eq!(
             actual, expected,
             "Antigravity turn must expose only Code Mode tools"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_turn_exports_otlp_spans_and_propagates_traceparent() {
+        use opentelemetry::trace::TracerProvider as _;
+        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let tracer = provider.tracer("centaur-brain");
+
+        let seen_traceparent = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let seen_tp = std::sync::Arc::clone(&seen_traceparent);
+        let executor_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let executor_url = format!("http://{}", executor_listener.local_addr().unwrap());
+        let executor_app = Router::new().route(
+            "/v1/exec",
+            post(move |headers: HeaderMap| {
+                let seen_tp = std::sync::Arc::clone(&seen_tp);
+                async move {
+                    *seen_tp.lock().unwrap() = headers
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    Json(json!({"ok": true, "result": 1, "logs": []}))
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(executor_listener, executor_app).await });
+
+        let (model_url, _) = model_server(None).await;
+        let brain = brain_with_tracer(&model_url, &executor_url, None, Some(tracer)).await;
+        let thread = "slack:T:C:otel";
+        let (token, _) = brain.token(thread, now());
+        let incoming_tp = "00-abcdef0123456789abcdef0123456789-2222222222222222-01";
+        let response = brain
+            .client
+            .post(format!("{}/v1/threads/{thread}/turns", brain.url))
+            .header(AUTHORIZATION, brain.auth_header(thread))
+            .header("traceparent", incoming_tp)
+            .json(&json!({
+                "request_id": "exe_otel",
+                "input_line": {
+                    "type": "user",
+                    "thread_key": thread,
+                    "message": {"role": "user", "content": [{"type": "text", "text": "go"}]},
+                },
+                "tool_token": token,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+
+        let stream = events(&brain, thread, "exe_otel").await;
+        assert!(stream.contains("The answer is 42."), "{stream}");
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let turn = spans
+            .iter()
+            .find(|s| s.name == "centaur.brain.turn")
+            .expect("turn span");
+        let llm_spans: Vec<_> = spans
+            .iter()
+            .filter(|s| s.name == "nanocode.model.call")
+            .collect();
+        let tool = spans
+            .iter()
+            .find(|s| s.name == "nanocode.tool.centaur_execute")
+            .expect("tool span");
+
+        assert_eq!(
+            turn.span_context.trace_id().to_string(),
+            "abcdef0123456789abcdef0123456789"
+        );
+        assert_eq!(turn.parent_span_id.to_string(), "2222222222222222");
+        assert!(
+            !llm_spans.is_empty(),
+            "expected at least one nanocode.model.call span"
+        );
+        for llm in &llm_spans {
+            assert_eq!(llm.parent_span_id, turn.span_context.span_id());
+        }
+        assert_eq!(tool.parent_span_id, turn.span_context.span_id());
+
+        let forwarded = seen_traceparent
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("executor should receive traceparent header");
+        let expected_tp = format!(
+            "00-{}-{}-01",
+            turn.span_context.trace_id(),
+            turn.span_context.span_id()
+        );
+        assert_eq!(
+            forwarded, expected_tp,
+            "forwarded traceparent should parent executor spans to the turn span"
         );
     }
 }

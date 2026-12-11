@@ -155,6 +155,31 @@ preceding gate to pass on the same evidence identifier.
 
 ## Upstream sync windows
 
+### 2026-12-11 — 36 upstream commits, `1bd3bb19..90dcc1b7`
+
+Conflicts: optional-Slack persona bots (#2449) and bot editors (#2450) rewrote
+the bots area the fork's named Chat bots extend. The fork takes upstream's bots
+code and re-adds `platform`: a Chat bot keeps a dedicated principal, refuses
+Slack credentials, and admits callers by space and requester roles. #2471
+deleted iron-control's `database.rs`; the Chat requester identity checks now
+call console-db from `client.rs`. #2473 replaced `invalidate::` calls with
+triggers, so `0012_google_chat_permission_cache_triggers` puts the same
+triggers on both Chat permission tables. Console-db migrations: upstream
+`0008`–`0010` become `0009`–`0011` after the fork's `0008_bots_platform`;
+`0013` swaps the fork's Slack-credential check for a Chat-identity check.
+SQLx: upstream `0062_session_as_of` becomes `0066`.
+
+| Upstream change | Google Chat disposition |
+| --- | --- |
+| Optional-Slack bots and per-principal default bots (#2449), bot editors and `centaur_console` bot management (#2450, #2451) | **Shared.** Chat bots keep `platform = google_chat`; the Console form offers a Google Chat bot next to the optional Slack app. |
+| Named Slack bot DMs union user and bot principals (#2463), `console.delegate` never for named bots (#2463) | **Shared rule.** proxy-sync `console_delegate` keeps the Chat delegate branch under upstream's named-bot guard. |
+| Sync config cache via Postgres triggers (#2473), iron-control indirection removed (#2471) | **Shared.** Chat permission tables get triggers; the removed shadow-diff checks take the fork's Chat email linking with them, which Console's principal write never used. |
+| Gmail sends via `messages.send` (#2476) | **Upstream now carries fork #231.** The fork keeps only #232's optional `from`. |
+| Brain OTLP spans and caller identity (#2461, #2470, #2474), `as_of` cutoffs (#2489, #2494), gcloud connector (#2485), public OAuth PKCE clients (#2477) | **Shared.** No Chat code change. |
+| Slack activity blocks, footer model, `SLACK_BOT_TOKEN` optional (#2453, #2452, #2455, #2495) | **Platform-specific.** |
+| sqlx 0.9.1 and Rust dependency bumps (#2464, #2460, #2480) | **Fork code.** Fork dynamic SQL is wrapped in `AssertSqlSafe`. googlechatbot `hono` follows the other bots to `^4.13.23`. |
+| CI aggregator jobs on `ubuntu-slim` (#2478) | **Fork infrastructure.** Takes upstream's runner. |
+
 ### 2026-12-05 — 52 upstream commits, `fa63ec7f..1bd3bb19`
 
 Conflicts: scheduled tasks (#2391) met the fork's Chat delivery in

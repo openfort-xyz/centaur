@@ -1,18 +1,18 @@
 WITH candidate_grants AS (
-    SELECT g.*
+    SELECT g.*, 1 AS tier
     FROM grants AS g
     WHERE g.principal_id = $1
 
     UNION ALL
 
-    SELECT g.*
+    SELECT g.*, 1 AS tier
     FROM principal_roles AS pr
     JOIN grants AS g ON g.role_id = pr.role_id
     WHERE pr.principal_id = $1
 
     UNION ALL
 
-    SELECT g.*
+    SELECT g.*, 1 AS tier
     FROM grants AS g
     JOIN static_secrets AS ss ON ss.id = g.static_secret_id
     JOIN broker_credentials AS bc ON bc.id = ss.broker_credential_id
@@ -29,12 +29,27 @@ WITH candidate_grants AS (
 
     -- Google Chat's space principal cannot hold the sender's personal statics.
     -- Only its verified gchat_user requester may contribute direct non-broker grants.
-    SELECT g.*
+    SELECT g.*, 1 AS tier
     FROM grants AS g
     JOIN principals AS requester ON requester.id = g.principal_id AND requester.kind = 'gchat_user'
     JOIN static_secrets AS ss ON ss.id = g.static_secret_id AND ss.broker_credential_id IS NULL
     JOIN secret_sources AS source ON source.static_secret_id = ss.id AND source.source_type <> 'token_broker'
     WHERE $2::bigint IS NOT NULL AND g.principal_id = $2 AND g.role_id IS NULL
+
+    UNION ALL
+
+    SELECT g.*, 0 AS tier
+    FROM grants AS g
+    WHERE $3::bigint IS NOT NULL
+      AND g.principal_id = $3
+
+    UNION ALL
+
+    SELECT g.*, 0 AS tier
+    FROM principal_roles AS pr
+    JOIN grants AS g ON g.role_id = pr.role_id
+    WHERE $3::bigint IS NOT NULL
+      AND pr.principal_id = $3
 ),
 -- An owner-only app's token serves only its owner, through the owner's own
 -- direct grant, whichever principal the turn runs as. The owner is the
@@ -74,10 +89,11 @@ effective_grants AS (
     )
 ),
 credential_refs AS (
-    SELECT
+    SELECT DISTINCT ON (ref.kind, ref.credential_id)
         ref.kind,
         ref.credential_id,
-        MAX(g.priority) AS effective_priority
+        g.tier AS effective_tier,
+        g.priority AS effective_priority
     FROM effective_grants AS g
     CROSS JOIN LATERAL (
         VALUES
@@ -90,7 +106,7 @@ credential_refs AS (
             ('hmac',         g.hmac_secret_id)
     ) AS ref(kind, credential_id)
     WHERE ref.credential_id IS NOT NULL
-    GROUP BY ref.kind, ref.credential_id
+    ORDER BY ref.kind, ref.credential_id, g.tier DESC, g.priority DESC
 ),
 credentials AS (
     SELECT r.*, to_jsonb(s) AS credential
@@ -188,6 +204,7 @@ rules AS (
 SELECT
     c.kind,
     c.credential_id,
+    c.effective_tier,
     c.effective_priority,
     c.credential,
     COALESCE(s.sources, '[]'::jsonb) AS sources,
@@ -195,4 +212,4 @@ SELECT
 FROM credentials AS c
 LEFT JOIN sources AS s ON s.kind = c.kind AND s.credential_id = c.credential_id
 LEFT JOIN rules AS r ON r.kind = c.kind AND r.credential_id = c.credential_id
-ORDER BY c.effective_priority, c.kind, c.credential_id
+ORDER BY c.effective_tier, c.effective_priority, c.kind, c.credential_id
