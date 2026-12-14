@@ -17,6 +17,7 @@ permissions:
 jobs:
   ci_changes:
     name: Detect CI changes
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     outputs:
       migration_order: ${{ steps.filter.outputs.migration_order }}
@@ -190,6 +191,7 @@ jobs:
 
   migration-order:
     name: Migration order
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     needs: ci_changes
     if: needs.ci_changes.outputs.migration_order == 'true'
@@ -204,6 +206,7 @@ jobs:
 
   rust-checks:
     name: Rust fmt and clippy
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     needs: ci_changes
     if: needs.ci_changes.outputs.rust_checks == 'true'
@@ -236,6 +239,7 @@ jobs:
 
   harness-server-checks:
     name: Harness server tests
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     needs: ci_changes
     if: needs.ci_changes.outputs.harness_server_checks == 'true'
@@ -257,6 +261,7 @@ jobs:
 
   harness-server-conformance:
     name: Harness server Codex protocol conformance
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     needs: ci_changes
     if: needs.ci_changes.outputs.harness_server_checks == 'true'
@@ -291,6 +296,7 @@ jobs:
 
   company-context-checks:
     name: Company context tests
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     needs: ci_changes
     if: needs.ci_changes.outputs.company_context_checks == 'true'
@@ -327,6 +333,7 @@ jobs:
 
   proxy-sync-checks:
     name: Proxy sync tests
+    timeout-minutes: 60
     runs-on: ubuntu-24.04
     needs: ci_changes
     if: needs.ci_changes.outputs.proxy_sync_checks == 'true'
@@ -366,6 +373,7 @@ jobs:
 
   token-broker-checks:
     name: Token broker tests
+    timeout-minutes: 60
     runs-on: ubuntu-24.04
     needs: ci_changes
     if: needs.ci_changes.outputs.token_broker_checks == 'true'
@@ -397,6 +405,7 @@ jobs:
 
   rust-api:
     name: Rust API tests
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     needs: ci_changes
     if: needs.ci_changes.outputs.rust_api == 'true'
@@ -469,6 +478,7 @@ jobs:
 
   rust-api-postgres:
     name: Rust API migrations on PostgreSQL
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     needs: ci_changes
     if: needs.ci_changes.outputs.rust_api == 'true'
@@ -501,6 +511,7 @@ jobs:
 
   sandbox-tests:
     name: Sandbox Python tests
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     needs: ci_changes
     if: needs.ci_changes.outputs.sandbox_tests == 'true'
@@ -527,6 +538,7 @@ jobs:
 
   workflow-python-tests:
     name: Workflow Python tests
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     needs: ci_changes
     if: needs.ci_changes.outputs.workflow_python_tests == 'true'
@@ -559,6 +571,7 @@ jobs:
 
   tool-tests:
     name: Tool tests
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     needs: ci_changes
     if: needs.ci_changes.outputs.tool_tests == 'true'
@@ -587,6 +600,7 @@ jobs:
 
   slackbotv2-tests:
     name: Slackbot v2 tests
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     needs: ci_changes
     if: needs.ci_changes.outputs.slackbotv2_tests == 'true'
@@ -615,6 +629,7 @@ jobs:
 
   linearbot-tests:
     name: Linearbot typecheck and tests
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -645,6 +660,7 @@ jobs:
 
   discordbot-checks:
     name: Discordbot typecheck and tests
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     needs: ci_changes
     if: needs.ci_changes.outputs.discordbot_checks == 'true'
@@ -679,6 +695,7 @@ jobs:
 
   googlechatbot-tests:
     name: Googlechatbot typecheck and tests
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     needs: ci_changes
     if: needs.ci_changes.outputs.googlechatbot_tests == 'true'
@@ -737,6 +754,7 @@ jobs:
 
   githubbot-checks:
     name: Githubbot typecheck and tests
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     needs: ci_changes
     if: needs.ci_changes.outputs.githubbot_checks == 'true'
@@ -771,6 +789,7 @@ jobs:
 
   teamsbot-checks:
     name: Teamsbot typecheck and tests
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     needs: ci_changes
     if: needs.ci_changes.outputs.teamsbot_checks == 'true'
@@ -803,6 +822,7 @@ jobs:
 
   connector-checks:
     name: Code Mode connectors lint, typecheck, and tests
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     needs: ci_changes
     if: needs.ci_changes.outputs.connector_checks == 'true'
