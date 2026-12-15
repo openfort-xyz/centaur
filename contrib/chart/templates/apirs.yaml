@@ -1,4 +1,5 @@
 {{- if .Values.apiRs.enabled }}
+{{- $work := .Values.apiRs.workCommand }}
 {{- if and .Values.hands.enabled (not .Values.brain.enabled) }}
 {{- fail "hands.enabled requires brain.enabled: only brain turns check out hands" }}
 {{- end }}
@@ -183,6 +184,38 @@ spec:
       {{- end }}
 {{- include "centaur.podScheduling" (dict "values" .Values.apiRs "indent" 6) }}
       containers:
+{{- if $work.image }}
+        - name: work-command
+          image: {{ $work.image | quote }}
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "centaur.secretEnvName" . }}
+                  key: {{ printf "%sDATABASE_URL" .Values.secretManager.envPrefix }}
+            - name: WORK_DEPLOYMENT
+              value: {{ required "workCommand.deployment is required" $work.deployment | quote }}
+            - name: WORK_HARNESS
+              value: {{ required "workCommand.harness is required" $work.harness | quote }}
+          volumeMounts:
+            - name: no-api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            - name: work-socket
+              mountPath: /run/centaur-work
+          readinessProbe:
+            exec:
+              command: ["test", "-S", "/run/centaur-work/command.sock"]
+          securityContext:
+{{ toYaml .Values.containerSecurityContext | nindent 12 }}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+{{- end }}
         - name: api-rs
           image: {{ printf "%s:%s" .Values.apiRs.image.repository .Values.apiRs.image.tag | quote }}
           imagePullPolicy: {{ .Values.apiRs.image.pullPolicy }}
@@ -812,14 +845,25 @@ spec:
 {{ toYaml .Values.containerSecurityContext | nindent 12 }}
           resources:
 {{ toYaml .Values.apiRs.resources | nindent 12 }}
-{{- if $useOverlayRepoCache }}
+{{- if or $useOverlayRepoCache $work.image }}
           volumeMounts:
+{{- if $work.image }}
+            - name: work-socket
+              mountPath: /run/centaur-work
+{{- end }}
+{{- if $useOverlayRepoCache }}
             - name: repo-cache
               mountPath: {{ .Values.repoCache.hostPath | quote }}
               readOnly: true
 {{- end }}
-{{- if $useOverlayRepoCache }}
       volumes:
+{{- if $work.image }}
+        - name: no-api-token
+          emptyDir: {}
+        - name: work-socket
+          emptyDir: {}
+{{- end }}
+{{- if $useOverlayRepoCache }}
         - name: repo-cache
 {{- if $repoCacheUsePvc }}
           persistentVolumeClaim:
@@ -829,6 +873,7 @@ spec:
           hostPath:
             path: {{ .Values.repoCache.hostPath | quote }}
             type: DirectoryOrCreate
+{{- end }}
 {{- end }}
 {{- end }}
 ---

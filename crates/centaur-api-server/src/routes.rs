@@ -367,6 +367,11 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             [(Method::GET, Capability::WorkflowsRead)],
         )
         .methods(
+            "/api/work",
+            post(work_command).layer(DefaultBodyLimit::max(16 * 1024)),
+            [(Method::POST, Capability::WorkflowsWrite)],
+        )
+        .methods(
             "/api/workflows/runs",
             post(create_workflow_run).get(list_workflow_runs),
             [
@@ -1745,6 +1750,59 @@ async fn invoke_workflow_button(
         .create_button_run(verified.request, feedback)
         .await?;
     Ok(Json(serde_json::to_value(run)?))
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkCommand {
+    op: String,
+    thread_key: String,
+    args: serde_json::Map<String, Value>,
+    request_id: Option<String>,
+    #[serde(skip_deserializing)]
+    principal: Option<String>,
+}
+
+async fn work_command(
+    State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
+    Json(mut command): Json<WorkCommand>,
+) -> Result<Json<Value>, ApiError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if caller.class() != CallerClass::Principal
+        || !caller.has_capability(Capability::WorkflowsRead)
+        || !command.thread_key.starts_with("chat:")
+    {
+        return Err(ApiError::Forbidden("work requires a chat principal".into()));
+    }
+    let principal = caller
+        .principal_subject()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| ApiError::Forbidden("missing work identity".into()))?;
+    command.principal = Some(principal.to_owned());
+    let thread = ThreadKey::try_from(command.thread_key.clone())?;
+    authorize_principal_session_read(&state.runtime()?, &caller, &thread).await?;
+    let mut body = serde_json::to_vec(&command)?;
+    body.push(b'\n');
+    let reply = tokio::time::timeout(Duration::from_secs(4), async {
+        let mut socket = tokio::net::UnixStream::connect("/run/centaur-work/command.sock").await?;
+        socket.write_all(&body).await?;
+        let mut bytes = Vec::new();
+        socket.take(8 * 1024 * 1024).read_to_end(&mut bytes).await?;
+        Ok::<_, std::io::Error>(bytes)
+    })
+    .await
+    .map_err(|_| ApiError::Internal("work command timeout".into()))?
+    .map_err(|_| ApiError::Internal("work command unavailable".into()))?;
+    Ok(Json(serde_json::from_slice(&reply)?))
+}
+
+#[test]
+fn work_identity_is_bound_at_ingress() {
+    let mut message = json!({"thread_key":"chat:spaces:A:threads:B","op":"list","args":{}});
+    assert!(serde_json::from_value::<WorkCommand>(message.clone()).is_ok());
+    message["principal"] = json!("prn_other");
+    assert!(serde_json::from_value::<WorkCommand>(message).is_err());
 }
 
 async fn create_workflow_run(

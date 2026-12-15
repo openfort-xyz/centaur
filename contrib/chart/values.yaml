@@ -739,6 +739,10 @@ companyContext:
 # sandboxes (via the agents.x-k8s.io Sandbox CRD), and the per-sandbox
 # iron-proxy/firewall.
 apiRs:
+  workCommand:
+    image: ""
+    deployment: ""
+    harness: ""
   enabled: true
   replicaCount: 1
   # Node steering for api-rs pods. Use tolerations with a matching nodeSelector
