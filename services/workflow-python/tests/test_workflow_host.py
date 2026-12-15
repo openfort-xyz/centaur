@@ -573,8 +573,8 @@ class WorkflowHostTests(unittest.TestCase):
         sleeps = []
         pool = FakePool()
 
-        async def create_pool(database_url):
-            calls.append(database_url)
+        async def create_pool(database_url, *, min_size):
+            calls.append((database_url, min_size))
             if len(calls) < 3:
                 raise ConnectionRefusedError("postgres is still starting")
             return pool
@@ -592,7 +592,7 @@ class WorkflowHostTests(unittest.TestCase):
             result = asyncio.run(host.create_pool())
 
         self.assertIs(result, pool)
-        self.assertEqual(calls, ["postgresql://example/db"] * 3)
+        self.assertEqual(calls, [("postgresql://example/db", 1)] * 3)
         self.assertEqual(sleeps, [0.25, 0.5])
 
     def test_workflow_result_includes_grouping_identifiers(self) -> None:
