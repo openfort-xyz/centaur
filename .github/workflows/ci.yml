@@ -36,30 +36,28 @@ jobs:
       teamsbot_checks: ${{ steps.filter.outputs.teamsbot_checks }}
       connector_checks: ${{ steps.filter.outputs.connector_checks }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: github.event_name != 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 2
           persist-credentials: false
 
       - id: filter
         name: Detect changed paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            base="${{ github.event.pull_request.base.sha }}"
-            changed_files="$(git diff --name-only "${base}...HEAD")"
-          elif [[ "${{ github.event_name }}" == "push" ]]; then
-            base="${{ github.event.before }}"
-            changed_files="$(git diff --name-only "${base}...HEAD")"
-          else
-            git fetch --no-tags --depth=1 origin main
-            base="origin/main"
-            changed_files="$(git diff --name-only "${base}...HEAD")"
+          # Pushes run every job. A missing base or failed diff must do the same.
+          full=false
+          if [[ -z "$BASE" ]] || ! changed_files="$(git diff --no-renames --name-only "$BASE...HEAD")" ||
+             [[ "$changed_files" == *'"'* ]]; then
+            full=true
           fi
 
           matches() {
             local pattern
             for pattern in "$@"; do
-              if printf '%s\n' "${changed_files}" | grep -Eq "${pattern}"; then
+              if grep -Eq "${pattern}" <<< "$changed_files"; then
                 return 0
               fi
             done
@@ -69,7 +67,7 @@ jobs:
           set_output() {
             local name="$1"
             shift
-            if [[ "${{ github.event_name }}" == "push" ]] || matches "$@"; then
+            if [[ "$full" == true ]] || matches "$@"; then
               echo "${name}=true" >>"${GITHUB_OUTPUT}"
             else
               echo "${name}=false" >>"${GITHUB_OUTPUT}"
