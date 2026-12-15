@@ -198,6 +198,9 @@ spec:
             - name: WORK_HARNESS
               value: {{ required "workCommand.harness is required" $work.harness | quote }}
           volumeMounts:
+            - name: no-api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
             - name: work-socket
               mountPath: /run/centaur-work
           readinessProbe:
@@ -855,6 +858,8 @@ spec:
 {{- end }}
       volumes:
 {{- if $work.image }}
+        - name: no-api-token
+          emptyDir: {}
         - name: work-socket
           emptyDir: {}
 {{- end }}
