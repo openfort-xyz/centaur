@@ -2748,6 +2748,7 @@ async fn run_python_workflow_host_in_sandbox(
     spec = spec
         // Also mask inheritance from the development-only local process backend.
         .env("CENTAUR_JWT_SIGNING_SECRET", "")
+        .label(centaur_sandbox_core::WORKFLOW_RUN_ID_LABEL, ctx.run_id())
         .env("WORKFLOW_RUN_ID", ctx.run_id())
         .env("WORKFLOW_TASK_ID", ctx.task_id())
         .env("WORKFLOW_NAME", input.workflow_name.clone());

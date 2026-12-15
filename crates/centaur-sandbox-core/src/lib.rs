@@ -15,6 +15,8 @@ pub const SANDBOX_AGENT_HOME: &str = "/home/agent";
 
 /// Label naming the kind of workload a sandbox runs.
 pub const WORKLOAD_LABEL: &str = "centaur.ai/workload";
+/// The exact workflow attempt that owns a host. Retries have distinct run IDs.
+pub const WORKFLOW_RUN_ID_LABEL: &str = "centaur.ai/workflow-run-id";
 /// [`WORKLOAD_LABEL`] value for per-principal MCP Code Mode sandboxes.
 pub const CODEMODE_WORKLOAD: &str = "codemode";
 /// Label carrying the hashed principal a Code Mode sandbox serves.

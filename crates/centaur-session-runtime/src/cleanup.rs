@@ -1,6 +1,9 @@
 use std::{collections::BTreeSet, time::Duration};
 
-use centaur_sandbox_core::{ObservedSandbox, SandboxError, SandboxId, SandboxStatus};
+use centaur_sandbox_core::{
+    ObservedSandbox, SandboxError, SandboxId, SandboxStatus, WORKFLOW_RUN_ID_LABEL,
+};
+use centaur_session_sqlx::{PgSessionStore, SessionStoreError};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{info, warn};
 
@@ -84,10 +87,20 @@ impl SessionSandboxCleanupWorker {
             .into_iter()
             .collect::<BTreeSet<_>>();
         let observed = self.ctx.manager.list_observed().await?;
-        let candidates =
+        let orphans =
             select_orphan_reap_candidates(&observed, &referenced, &mut self.pending_orphans);
+        let hosts = terminal_workflow_hosts(&self.ctx.store, &observed, &referenced)
+            .await
+            .unwrap_or_else(|error| {
+                warn!(%error, "failed to check workflow host ownership");
+                Vec::new()
+            });
 
-        for sandbox_id in candidates {
+        for (sandbox_id, reason) in orphans
+            .into_iter()
+            .map(|id| (id, "unreferenced"))
+            .chain(hosts.into_iter().map(|id| (id, "workflow_run_terminal")))
+        {
             let id = SandboxId::new(sandbox_id.clone());
             match self.ctx.manager.stop(&id).await {
                 Ok(()) | Err(SandboxError::NotFound(_)) => {
@@ -96,8 +109,7 @@ impl SessionSandboxCleanupWorker {
                     report.stopped_orphans += 1;
                     info!(
                         sandbox_id,
-                        reason = "unreferenced",
-                        "session sandbox cleanup worker stopped orphaned sandbox"
+                        reason, "session sandbox cleanup worker stopped orphaned sandbox"
                     );
                 }
                 Err(error) => {
@@ -151,6 +163,42 @@ impl SessionSandboxCleanupWorker {
         }
         Ok(())
     }
+}
+
+/// A worker restart loses the host's stdio handle, but not its attempt label.
+async fn terminal_workflow_hosts(
+    store: &PgSessionStore,
+    observed: &[ObservedSandbox],
+    referenced: &BTreeSet<String>,
+) -> Result<Vec<String>, SessionStoreError> {
+    let hosts = observed.iter().filter_map(|sandbox| {
+        if sandbox.labels.get(COMPONENT_LABEL)?.as_str() != WORKFLOW_RUN_COMPONENT
+            || centaur_sandbox_core::is_codemode_workload(&sandbox.labels)
+            || !matches!(
+                sandbox.status,
+                SandboxStatus::Running | SandboxStatus::Stopped
+            )
+            || referenced.contains(sandbox.id.as_str())
+        {
+            return None;
+        }
+        let run = sandbox.labels.get(WORKFLOW_RUN_ID_LABEL)?;
+        uuid::Uuid::try_parse(run).ok()?;
+        Some((run.as_str(), sandbox.id.as_str()))
+    });
+    let runs = hosts.clone().map(|(run, _)| run).collect::<Vec<_>>();
+    if runs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let terminal = store
+        .terminal_workflow_run_ids(&runs)
+        .await?
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    Ok(hosts
+        .filter(|(run, _)| terminal.contains(*run))
+        .map(|(_, id)| id.to_owned())
+        .collect())
 }
 
 fn select_orphan_reap_candidates(
@@ -304,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn workflow_sandbox_is_not_owned_by_session_cleanup() {
+    fn unlabelled_workflow_hosts_are_not_session_orphans() {
         let observed = [workflow_observed("asbx-workflow", SandboxStatus::Running)];
         let mut pending = BTreeSet::new();
 
@@ -315,6 +363,61 @@ mod tests {
             select_orphan_reap_candidates(&observed, &referenced(&[]), &mut pending).is_empty()
         );
         assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reaps_the_timed_out_host_but_not_its_running_retry_after_restart() {
+        let Ok(url) = std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL") else {
+            eprintln!("skipping: SESSION_RUNTIME_TEST_DATABASE_URL not set");
+            return;
+        };
+        let store = PgSessionStore::connect(&url).await.unwrap();
+        store
+            .run_migrations(centaur_session_sqlx::TextSearchBackend::Postgres)
+            .await
+            .unwrap();
+        let task = uuid::Uuid::new_v4().to_string();
+        let failed = uuid::Uuid::new_v4().to_string();
+        let retry = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            r#"
+            insert into absurd.r_centaur_workflows
+                (task_id, run_id, attempt, state, available_at, claim_expires_at, failure_reason)
+            values
+                ($1::uuid, $2::uuid, 1, 'failed', now(), now() - interval '1 minute', '{"name":"$ClaimTimeout"}'),
+                ($1::uuid, $3::uuid, 2, 'running', now(), now() - interval '1 second', null)
+            "#,
+        )
+        .bind(&task)
+        .bind(&failed)
+        .bind(&retry)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let host = |id, run: &str| {
+            let mut sandbox = workflow_observed(id, SandboxStatus::Running);
+            sandbox
+                .labels
+                .insert(WORKFLOW_RUN_ID_LABEL.into(), run.into());
+            sandbox
+        };
+        let observed = [
+            host("old", &failed),
+            host("retry", &retry),
+            host("referenced", &failed),
+            host("missing", &uuid::Uuid::new_v4().to_string()),
+            host("malformed", "bad-id"),
+            workflow_observed("legacy", SandboxStatus::Running),
+        ];
+        let result = terminal_workflow_hosts(&store, &observed, &referenced(&["referenced"])).await;
+
+        sqlx::query("delete from absurd.r_centaur_workflows where task_id = $1::uuid")
+            .bind(task)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap(), ["old"]);
     }
 
     #[test]

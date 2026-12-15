@@ -289,29 +289,32 @@ async def create_pool() -> Any:
     except ImportError:
         return None
 
-    last_error: Exception | None = None
-    for attempt in range(1, DATABASE_CONNECT_ATTEMPTS + 1):
-        try:
-            # Each run owns a pool, including while it waits on agent turns.
-            return await asyncpg.create_pool(database_url, min_size=1)
-        except Exception as exc:
-            last_error = exc
-            if attempt == DATABASE_CONNECT_ATTEMPTS:
-                break
-            delay = min(
-                DATABASE_CONNECT_BACKOFF_MAX_SECONDS,
-                DATABASE_CONNECT_BACKOFF_SECONDS * (2 ** (attempt - 1)),
-            )
-            print(
-                "workflow_database_connect_retry "
-                f"attempt={attempt} attempts={DATABASE_CONNECT_ATTEMPTS} "
-                f"delay_seconds={delay} "
-                f"error={type(exc).__name__}: {exc}",
-                file=sys.stderr,
-            )
-            await asyncio.sleep(delay)
-    assert last_error is not None
-    raise last_error
+    async def connect(*args: Any, **kwargs: Any) -> Any:
+        for attempt in range(1, DATABASE_CONNECT_ATTEMPTS + 1):
+            try:
+                return await asyncpg.connect(*args, **kwargs)
+            except (
+                OSError,
+                asyncpg.PostgresConnectionError,
+                asyncpg.CannotConnectNowError,
+                asyncpg.TooManyConnectionsError,
+            ) as exc:
+                if attempt == DATABASE_CONNECT_ATTEMPTS:
+                    raise
+                delay = min(
+                    DATABASE_CONNECT_BACKOFF_MAX_SECONDS,
+                    DATABASE_CONNECT_BACKOFF_SECONDS * (2 ** (attempt - 1)),
+                )
+                print(
+                    "workflow_database_connect_retry "
+                    f"attempt={attempt} attempts={DATABASE_CONNECT_ATTEMPTS} "
+                    f"delay_seconds={delay} error={type(exc).__name__}",
+                    file=sys.stderr,
+                )
+                await asyncio.sleep(delay)
+
+    # A host can spend the entire run waiting on agent turns without using Postgres.
+    return await asyncpg.create_pool(database_url, min_size=0, max_size=10, connect=connect)
 
 
 def jsonable(value: Any) -> Any:

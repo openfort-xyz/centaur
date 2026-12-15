@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import types
 import unittest
 import urllib.error
 import urllib.request
@@ -567,33 +566,31 @@ class WorkflowHostTests(unittest.TestCase):
         self.assertEqual(len(post_buttons), 1)
         self.assertEqual(post_buttons[0]["args"]["bot_id"], "deploy-bot")
 
-    def test_create_pool_retries_transient_connection_failure(self) -> None:
+    def test_pool_connects_only_on_acquire_and_retries_transient_failures(self) -> None:
+        import asyncpg
+
         host = load_workflow_host()
-        calls = []
-        sleeps = []
-        pool = FakePool()
 
-        async def create_pool(database_url, *, min_size):
-            calls.append((database_url, min_size))
-            if len(calls) < 3:
-                raise ConnectionRefusedError("postgres is still starting")
-            return pool
-
-        async def sleep(delay):
-            sleeps.append(delay)
-
-        fake_asyncpg = types.SimpleNamespace(create_pool=create_pool)
+        async def exercise():
+            pool = await host.create_pool()
+            try:
+                self.assertEqual(pool.get_size(), 0)
+                self.assertEqual(pool.get_min_size(), 0)
+                connect.assert_not_called()
+                with self.assertRaises(ConnectionRefusedError):
+                    await pool.acquire()
+            finally:
+                await pool.close()
 
         with (
-            patch.dict(os.environ, {"DATABASE_URL": "postgresql://example/db"}, clear=False),
-            patch.dict(sys.modules, {"asyncpg": fake_asyncpg}),
-            patch.object(host.asyncio, "sleep", sleep),
+            patch.dict(os.environ, {"DATABASE_URL": "postgresql://example/db"}),
+            patch.object(asyncpg, "connect", side_effect=ConnectionRefusedError) as connect,
+            patch.object(host.asyncio, "sleep") as sleep,
         ):
-            result = asyncio.run(host.create_pool())
+            asyncio.run(exercise())
 
-        self.assertIs(result, pool)
-        self.assertEqual(calls, [("postgresql://example/db", 1)] * 3)
-        self.assertEqual(sleeps, [0.25, 0.5])
+        self.assertEqual(connect.await_count, 5)
+        self.assertEqual([call.args[0] for call in sleep.await_args_list], [0.25, 0.5, 1.0, 2.0])
 
     def test_workflow_result_includes_grouping_identifiers(self) -> None:
         host = load_workflow_host()

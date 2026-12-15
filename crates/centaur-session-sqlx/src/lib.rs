@@ -1380,6 +1380,25 @@ impl PgSessionStore {
         Ok(exists)
     }
 
+    /// Only Absurd can declare an attempt terminal. A late heartbeat can still renew
+    /// a running claim, and the task's latest attempt can already be a retry.
+    pub async fn terminal_workflow_run_ids(
+        &self,
+        run_ids: &[&str],
+    ) -> Result<Vec<String>, SessionStoreError> {
+        Ok(sqlx::query_scalar(
+            r#"
+            select run_id::text
+            from absurd.r_centaur_workflows
+            where run_id = any($1::text[]::uuid[])
+              and state in ('failed', 'cancelled', 'completed')
+            "#,
+        )
+        .bind(run_ids)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     pub async fn list_referenced_sandbox_ids(&self) -> Result<Vec<String>, SessionStoreError> {
         let rows = sqlx::query_scalar::<_, String>(
             r#"
