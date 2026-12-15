@@ -1643,7 +1643,7 @@ mod session_authorization_tests {
     }
 
     #[tokio::test]
-    async fn chat_proxy_routes_require_an_authenticated_sandbox() {
+    async fn internal_chat_routes_require_authentication() {
         use axum::{
             body::Body,
             http::{Method, Request, StatusCode},
@@ -1661,6 +1661,7 @@ mod session_authorization_tests {
             );
         let app = super::build_router_with_app_state(state);
         for (method, path) in [
+            (Method::POST, "/api/work"),
             (Method::GET, "/api/slack/channels"),
             (Method::GET, "/api/google-chat/spaces"),
             (Method::POST, "/api/google-chat/spaces/space-test/messages"),

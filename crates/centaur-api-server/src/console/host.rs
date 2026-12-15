@@ -121,7 +121,7 @@ fn canonical_public_host(host: &Host<&str>) -> String {
 fn is_api_rs_only(path: &str) -> bool {
     matches!(
         path,
-        "/healthz" | "/readyz" | "/metrics" | "/mcp" | "/oauth/token"
+        "/healthz" | "/readyz" | "/metrics" | "/mcp" | "/oauth/token" | "/api/work"
     ) || path == "/.well-known/oauth-protected-resource"
         || path.starts_with("/.well-known/oauth-protected-resource/")
         || API_RS_PREFIXES
