@@ -16,23 +16,17 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 2
           persist-credentials: false
 
       - id: filter
         name: Detect changed paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: |
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            base="${{ github.event.pull_request.base.sha }}"
-            changed_files="$(git diff --name-only "${base}...HEAD")"
-          elif [[ "${{ github.event_name }}" == "push" ]]; then
-            changed_files="$(git diff --name-only "${{ github.event.before }}...HEAD")"
-          else
-            git fetch --no-tags --depth=1 origin main
-            changed_files="$(git diff --name-only origin/main...HEAD)"
-          fi
-
-          if printf '%s\n' "${changed_files}" | grep -Eq '^(services/console/|\.github/workflows/console-ci\.yml$|pnpm-lock\.yaml$|package\.json$|pnpm-workspace\.yaml$)'; then
+          if [[ -z "$BASE" ]] || ! changed_files="$(git diff --no-renames --name-only "$BASE...HEAD")" ||
+             [[ "$changed_files" == *'"'* ]] ||
+             grep -Eq '^(services/console/|\.github/workflows/console-ci\.yml$|pnpm-lock\.yaml$|package\.json$|pnpm-workspace\.yaml$)' <<< "$changed_files"; then
             echo "relevant=true" >>"${GITHUB_OUTPUT}"
           else
             echo "relevant=false" >>"${GITHUB_OUTPUT}"
