@@ -292,7 +292,8 @@ async def create_pool() -> Any:
     last_error: Exception | None = None
     for attempt in range(1, DATABASE_CONNECT_ATTEMPTS + 1):
         try:
-            return await asyncpg.create_pool(database_url)
+            # Each run owns a pool, including while it waits on agent turns.
+            return await asyncpg.create_pool(database_url, min_size=1)
         except Exception as exc:
             last_error = exc
             if attempt == DATABASE_CONNECT_ATTEMPTS:
