@@ -190,11 +190,14 @@ pub fn spawn(
 }
 
 async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> Result<(), Error> {
+    let (openai_base_url, openai_api_key) =
+        openai_route(config.openai_base_url, |name| std::env::var(name).ok())?;
     let brain = Arc::new(Brain {
         thread_logs: thread_logs(log_host(config.database_url.as_deref()).await?),
         default_model: parse_model(&config.default_model)?,
         thinking: config.thinking.parse()?,
-        openai_base_url: config.openai_base_url,
+        openai_base_url,
+        openai_api_key,
         anthropic_base_url: config.anthropic_base_url,
         gemini_base_url: config.gemini_base_url,
         code_mode: config.code_mode,
@@ -235,6 +238,7 @@ struct Brain {
     default_model: ModelSelection,
     thinking: Thinking,
     openai_base_url: Option<String>,
+    openai_api_key: String,
     anthropic_base_url: Option<String>,
     gemini_base_url: Option<String>,
     code_mode: Arc<CodeMode>,
@@ -572,6 +576,7 @@ impl Brain {
         let mut builder = Nanocode::builder()
             .openai(openai(
                 self.openai_base_url.as_deref(),
+                &self.openai_api_key,
                 Arc::clone(&instructions),
             )?)
             .claude(claude(
@@ -1261,11 +1266,35 @@ async fn last_seq(log: &OneLog) -> Result<u64, Error> {
     }
 }
 
+// Keep the model endpoint and credential together so a partial override never
+// forwards the activity summary key to another provider.
+fn openai_route(
+    base_url: Option<String>,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<(Option<String>, String), &'static str> {
+    match (
+        get("NANOCODE_OPENAI_BASE_URL"),
+        get("NANOCODE_OPENAI_API_KEY"),
+    ) {
+        (None, None) => Ok((
+            base_url,
+            get("OPENAI_API_KEY").unwrap_or_else(|| "OPENAI_API_KEY".into()),
+        )),
+        (Some(url), Some(key)) if !url.trim().is_empty() && !key.trim().is_empty() => {
+            Ok((Some(url), key))
+        }
+        _ => Err("set NANOCODE_OPENAI_BASE_URL and NANOCODE_OPENAI_API_KEY together"),
+    }
+}
+
 /// HTTPS SSE: the WebSocket transport does not follow a regional
 /// `OPENAI_BASE_URL`. The thread's instructions follow nanocode's base system
 /// prompt as its additional (developer) instructions.
-fn openai(base_url: Option<&str>, instructions: Arc<str>) -> Result<CodexHarness, Error> {
-    let key = std::env::var("OPENAI_API_KEY").unwrap_or_else(|_| "OPENAI_API_KEY".to_owned());
+fn openai(
+    base_url: Option<&str>,
+    key: &str,
+    instructions: Arc<str>,
+) -> Result<CodexHarness, Error> {
     let mut builder = OpenAi::builder(key)
         .transport(nanocode::oai::transport::ResponsesTransport::Https)
         .websocket_warmup(false);
@@ -1537,6 +1566,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nanocode_openai_route_keeps_credentials_paired() {
+        let route = |url: Option<&str>, key: Option<&str>| {
+            openai_route(
+                Some("https://direct.example/v1".into()),
+                |name| match name {
+                    "NANOCODE_OPENAI_BASE_URL" => url.map(str::to_owned),
+                    "NANOCODE_OPENAI_API_KEY" => key.map(str::to_owned),
+                    "OPENAI_API_KEY" => Some("direct".into()),
+                    _ => None,
+                },
+            )
+        };
+        let proxy = Some("https://proxy.example/v1");
+        assert_eq!(
+            route(None, None).unwrap(),
+            (Some("https://direct.example/v1".into()), "direct".into())
+        );
+        assert_eq!(
+            route(proxy, Some("pool")).unwrap(),
+            (proxy.map(str::to_owned), "pool".into())
+        );
+        assert!(route(proxy, None).is_err());
+        assert!(route(None, Some("pool")).is_err());
+        assert!(route(proxy, Some(" ")).is_err());
+    }
+
+    #[test]
     fn parse_model_routes_neon_and_gemini_to_antigravity() {
         let neon = parse_model("neon").unwrap();
         assert_eq!(neon.backend.as_str(), antigravity::FAMILY);
@@ -1556,6 +1612,9 @@ mod tests {
 
         let luna = parse_model("luna").unwrap();
         assert_eq!(luna.backend.as_str(), "codex");
+
+        let astra = parse_model("gpt-6.3-astra").unwrap();
+        assert_eq!(astra.as_codex().unwrap().as_str(), "gpt-6.3-astra");
 
         let claude = parse_model("claude-sonnet-4-6").unwrap();
         assert_eq!(claude.backend.as_str(), "claude");

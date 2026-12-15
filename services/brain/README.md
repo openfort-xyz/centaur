@@ -194,6 +194,9 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
   `AGY_LLM_GATEWAY_URL` — Google / Antigravity credentials for Gemini models
   (such as `neon` / `gemini-4-neon`), supplied through `brain.extraEnv`.
   `GEMINI_BASE_URL` optionally overrides the Gemini API base URL.
+- Set `NANOCODE_OPENAI_BASE_URL` and `NANOCODE_OPENAI_API_KEY` together in
+  `brain.extraEnv` to route only Nanocode OpenAI model calls through a separate
+  endpoint. Activity summaries keep using the shared OpenAI settings.
 - `OPENAI_BASE_URL` — optional API base override, from `brain.openaiBaseUrl`.
   Empty uses the provider default, `https://api.openai.com/v1`, and nanocode
   calls its Responses API over HTTPS with SSE (`{base}/responses`,
