@@ -132,6 +132,26 @@ describe('api-rs-only /api/chat routes', () => {
     expect(JSON.stringify(logged)).not.toContain('filter rejected')
   })
 
+  test('reports a DM that app auth may not read as a refusal, not an upstream fault', async () => {
+    const bot = appWith({ GOOGLECHATBOT_INTERNAL_API_KEY: 'secret' })
+    bot.client.listMessages = async () => {
+      throw new ChatApiError(
+        'GET', 'spaces/DM1/messages', 400,
+        'DMs are not supported for methods requiring app authentication'
+      )
+    }
+    const realError = console.error
+    console.error = () => {}
+    try {
+      const res = await bot.app.request('/api/chat/spaces/DM1/messages', {
+        headers: { Authorization: 'Bearer secret' }
+      })
+      expect(res.status).toBe(403)
+    } finally {
+      console.error = realError
+    }
+  })
+
   test('binds the route space and rejects invalid resource names and bodies', async () => {
     const bot = appWith({ GOOGLECHATBOT_INTERNAL_API_KEY: 'secret' })
     const headers = { Authorization: 'Bearer secret' }

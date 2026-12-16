@@ -784,22 +784,11 @@ export class ChatEdgeClient {
     } catch (error) {
       // DMs reject app auth; retry as the requesting human, the only member who
       // can read the DM. No subject (e.g. out-of-domain requester) → give up.
-      if (!this.isAppAuthDmError(error) || !opts.impersonateSubject) throw error
+      if (!isAppAuthDmError(error) || !opts.impersonateSubject) throw error
       const userToken = await this.getUserReadToken(opts.impersonateSubject)
       if (!userToken) throw error
       return await this.request('GET', path, undefined, { token: userToken })
     }
-  }
-
-  /**
-   * True for the specific Google Chat failure where app auth is refused on a DM
-   * space. The message is stable ("DMs are not supported for methods requiring
-   * app authentication...") and rides a 400; match on it so we only fall back to
-   * the heavier user-impersonation path for this case, not for every read error.
-   */
-  private isAppAuthDmError(error: unknown): boolean {
-    const message = error instanceof Error ? error.message : String(error)
-    return message.includes('DMs are not supported')
   }
 
   /**
@@ -1362,6 +1351,17 @@ export class DriveApiError extends Error {
   constructor(readonly operation: string, readonly status: number, detail: string) {
     super(`Drive API ${operation} failed: ${status}${detail ? ` ${detail}` : ''}`)
   }
+}
+
+/**
+ * True for the specific Google Chat failure where app auth is refused on a DM
+ * space. The message is stable ("DMs are not supported for methods requiring
+ * app authentication...") and rides a 400; match on it so only this case falls
+ * back to user impersonation, and so callers can report it as a refusal.
+ */
+export function isAppAuthDmError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return message.includes('DMs are not supported')
 }
 
 export class ChatApiError extends Error {
