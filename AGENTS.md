@@ -145,6 +145,13 @@ boundaries. Rust, TypeScript, shell, and image-only services have their
 own commands in local guides; there is no single repository-wide lint command
 that accurately validates every service.
 
+## Agent Inbox
+
+Before changing reminder or follow-up routing, read the **Agent Inbox contract**
+in the deployment's shared engine checkout. Find it from this repository with
+`rg -l '^# Agent Inbox contract$' ../*/AGENTS.md` when the checkouts are siblings.
+Keep caller and thread verification in the gateway and shared behavior in the engine.
+
 ## Tools and workflows
 
 Tool plugins under `tools/` are independently packaged CLIs. Keep secret access
