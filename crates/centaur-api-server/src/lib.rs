@@ -295,6 +295,16 @@ mod tests {
                 .uri("/api/workflows/runs")
                 .body(Body::empty())
                 .unwrap(),
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/workflows/runs")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"workflow_name":"echo","input":{}}"#))
+                .unwrap(),
+            Request::builder()
+                .uri("/api/workflows/runs/run-1")
+                .body(Body::empty())
+                .unwrap(),
         ] {
             let response = build_router_with_app_state(AppState::unready(test_auth()))
                 .oneshot(request)
@@ -464,6 +474,33 @@ mod tests {
             ),
             (
                 Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/workflows/runs")
+                    .header(header::AUTHORIZATION, &authorized)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"workflow_name":"echo","input":{}}"#))
+                    .unwrap(),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Request::builder()
+                    .uri("/api/workflows/runs/run-1")
+                    .header(header::AUTHORIZATION, &authorized)
+                    .body(Body::empty())
+                    .unwrap(),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/workflows/runs/run-1/cancel")
+                    .header(header::AUTHORIZATION, &authorized)
+                    .body(Body::empty())
+                    .unwrap(),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Request::builder()
                     .uri("/api/slack/channels")
                     .header(header::AUTHORIZATION, &authorized)
                     .body(Body::empty())
@@ -604,6 +641,7 @@ mod tests {
             (Method::GET, "/api/slack/users"),
             (Method::GET, "/api/slack/users?limit=10&cursor=next"),
             (Method::GET, "/api/slack/users/U123456789"),
+            (Method::GET, "/api/slack/users/U123456789/profile"),
             (
                 Method::GET,
                 "/api/slack/channels/C123456789/messages/1700000000.000001/permalink",

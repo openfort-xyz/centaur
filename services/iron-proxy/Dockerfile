@@ -1,14 +1,14 @@
 # syntax=docker/dockerfile:1.7
 
-# The published v0.61.0 binary is built against go-jose 4.1.4, x/net 0.58.0 and
+# The published v0.65.0 binary is built against go-jose 4.1.4, x/net 0.58.0 and
 # grpc 1.83.1, which carry HIGH CVEs. Rebuild the same tagged source with patched
 # modules, the way upstream's goreleaser does (CGO off, version ldflag). Drop this
 # stage once a release ships the fixes.
 FROM --platform=$BUILDPLATFORM golang:1.27.3-alpine@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS iron-proxy-build
 ARG TARGETOS
 ARG TARGETARCH
-ARG IRON_PROXY_VERSION=0.61.0
-ARG IRON_PROXY_COMMIT=0250cd313d24e45a8f244aed14679cab2bf9c6ce
+ARG IRON_PROXY_VERSION=0.65.0
+ARG IRON_PROXY_COMMIT=296bde861b9431940d6945ef15b91bd284d97d52
 RUN apk add --no-cache git
 WORKDIR /src
 RUN git init . \
@@ -21,7 +21,7 @@ RUN git init . \
       -ldflags "-s -w -X github.com/ironsh/iron-proxy/internal/version.Version=${IRON_PROXY_VERSION}" \
       -o /out/iron-proxy ./cmd/iron-proxy
 
-FROM ironsh/iron-proxy:0.61.0@sha256:973b7adf44a12ded3b58cf67af35a80a8304d82bef0fb943e6467fe4f4020573
+FROM ironsh/iron-proxy:0.65.0@sha256:f27364d022e255a3454f997679f1d8a0eb103eeac56bd58735e20a46ac9488fe
 
 USER root
 RUN --mount=type=cache,target=/var/cache/apk,sharing=locked \

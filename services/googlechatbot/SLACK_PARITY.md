@@ -155,6 +155,34 @@ preceding gate to pass on the same evidence identifier.
 
 ## Upstream sync windows
 
+### 2026-12-19 — 53 upstream commits, `90dcc1b7..9726372e`
+
+Conflicts: MCP-only `nanocode` subagents (#2542) added `SessionTarget::McpSubagent`
+and `resolve_principal_caller_roles` alongside the fork's `SessionTarget::Bot`
+and `principal_role_ids` in `routes.rs` and `bots.rs`; both stay, and
+`Capability::ALL` grows to 24. `centaur-brain/src/worker.rs` keeps the fork's
+paired `openai_route` check alongside upstream's nanocode 1.0.0 storage setup
+(#2506/#2537). `centaur-proxy-sync` keeps `google_chat` and
+`google_chat_delegate` alongside `actor_email`, `slack_channel_active`, and
+`autonomous_channel_turn`, grouping the Chat and token-window pairs in
+`generation_fingerprint` so serde stays within its 16-element tuple bound.
+`services/iron-proxy/Dockerfile` bumps to `0.65.0` while keeping the source
+rebuild stage because `v0.65.0` still pins vulnerable `go-jose`, `x/net`, and
+`gRPC`. Console-db migrations: upstream `0011_system_settings_model_routing`
+and `0012_broker_credential_private_key` become `0014` and `0015` after the
+fork's `0013_bots_platform_persona_bots`. SQLx adds no numbered migrations.
+
+| Upstream change | Google Chat disposition |
+| --- | --- |
+| MCP-only `centaur_subagents` connector and `/api/v1/sandbox/subagents` (#2542), nanocode 1.0.0 (#2506, #2537), nanocode subagents (#2518, #2521) | **Shared.** API clients cannot access named Chat bot or MCP subagent sessions. |
+| LLM-classified model routing for new `nanocode` threads (#2513, #2515), GPT-6.3 Astra (#2511), Gemini 4 Hydrogen (#2516) | **Shared in brain/Console.** Console bot models include GPT-6.3 Astra and Gemini 4 Hydrogen; googlechatbot override aliases stay unchanged in this sync. |
+| Named-bot DM bot vs. user credential selection (#2520) | **Shared.** `brain_bot_tool_token` uses `fallback_principal`, which named Chat bot DMs also populate. |
+| Workflow `WORKFLOW_STARTERS` and run ownership (#2519), GitHub Dependabot and secret scanning endpoints (#2547, #2548), `google_calendar` recurrence (#2538), `github_app` and `gcp_workload_identity` token-broker grants (#2543, #2544, #2545, #2555) | **Shared.** No Chat code change. |
+| Signed `X-Centaur-Id-Token` assertions (#2524, #2528, #2540) | **Platform-specific (off by default).** `CENTAUR_ID_TOKEN_AUDIENCES` is empty unless configured. |
+| Channel scheduled tasks and skill authoring via Code Mode turn requester (#2512, #2514) | **Slack-specific.** `channel_requester` and `sandbox_skill_author` target `slack_channel` and `slack_dm` principals. |
+| Slack proactivity policy enum (#2499), multi-word stop commands (#2550), group DMs in channel catalog (#2529), `users.profile.get` (#2523) | **Platform-specific.** |
+| Dependency, Chrome, toolchain, and CI updates (#2508, #2509, #2510, #2522, #2532, #2536, #2551, #2552) | **Fork infrastructure.** `googlechatbot-tests` in `ci.yml` updates `actions/setup-node` to `v7.2.0` to match the other Node jobs. |
+
 ### 2026-12-11 — 36 upstream commits, `1bd3bb19..90dcc1b7`
 
 Conflicts: optional-Slack persona bots (#2449) and bot editors (#2450) rewrote
