@@ -297,7 +297,7 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
     // Every protected route declares the capability it requires. The builder
     // attaches the unified authorization layer together with the declaration,
     // so a route cannot be added without one.
-    use crate::console::guard::GuardedRoutes;
+    use crate::console::guard::{GuardedRoutes, RouteRequirement};
     let protected = GuardedRoutes::new(state.clone())
         .methods(
             "/api/session/{thread_key}",
@@ -375,14 +375,17 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             "/api/workflows/runs",
             post(create_workflow_run).get(list_workflow_runs),
             [
-                (Method::GET, Capability::WorkflowsRead),
-                (Method::POST, Capability::WorkflowsWrite),
+                (
+                    Method::GET,
+                    RouteRequirement::Capability(Capability::WorkflowsRead),
+                ),
+                (Method::POST, RouteRequirement::AuthenticatedApiRs),
             ],
         )
         .methods(
             "/api/workflows/runs/{run_id}",
             get(get_workflow_run),
-            [(Method::GET, Capability::WorkflowsRead)],
+            [(Method::GET, RouteRequirement::AuthenticatedApiRs)],
         )
         .methods(
             "/api/workflows/runs/{run_id}/cancel",
@@ -637,12 +640,20 @@ async fn create_or_get_session(
     let mut bot_model: Option<String> = None;
     let outcome = match api_client {
         Some(Extension(client)) => {
-            if let SessionTarget::Bot { platform, .. } = target {
-                return Err(ApiError::Forbidden(format!(
-                    "named {} bot sessions may only be created by {} ingress",
-                    platform.label(),
-                    platform.label()
-                )));
+            match target {
+                SessionTarget::Bot { platform, .. } => {
+                    return Err(ApiError::Forbidden(format!(
+                        "named {} bot sessions may only be created by {} ingress",
+                        platform.label(),
+                        platform.label()
+                    )));
+                }
+                SessionTarget::McpSubagent => {
+                    return Err(ApiError::Forbidden(
+                        "MCP subagent sessions are not accessible to API clients".to_owned(),
+                    ));
+                }
+                SessionTarget::Default => {}
             }
             let bound = match runtime.session(&thread_key).await {
                 Ok(session) => session.iron_control_principal,
@@ -1074,6 +1085,7 @@ enum SessionTarget<'a> {
         slug: &'a str,
         platform: BotPlatform,
     },
+    McpSubagent,
 }
 
 struct AdmittedBotCaller {
@@ -1089,6 +1101,9 @@ impl AdmittedBotCaller {
 
 impl<'a> SessionTarget<'a> {
     fn from_thread_key(thread_key: &'a ThreadKey) -> Self {
+        if thread_key.as_str().starts_with("mcp-subagent:") {
+            return Self::McpSubagent;
+        }
         match thread_key.bot_slug() {
             Some(slug) => Self::Bot {
                 slug,
@@ -1099,19 +1114,25 @@ impl<'a> SessionTarget<'a> {
     }
 
     fn admit_ingress_only(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
-        let Self::Bot { platform, .. } = *self else {
-            return Ok(());
-        };
-        if caller.class() != CallerClass::Ingress
-            || caller.identity() != platform.ingress_identity()
-        {
-            return Err(ApiError::Forbidden(format!(
-                "named {} bot sessions may only be accessed by {} ingress",
-                platform.label(),
-                platform.label()
-            )));
+        match *self {
+            Self::Default => Ok(()),
+            Self::McpSubagent => Err(ApiError::Forbidden(
+                "MCP subagent sessions may only be accessed via /api/v1/sandbox/subagents"
+                    .to_owned(),
+            )),
+            Self::Bot { platform, .. } => {
+                if caller.class() != CallerClass::Ingress
+                    || caller.identity() != platform.ingress_identity()
+                {
+                    return Err(ApiError::Forbidden(format!(
+                        "named {} bot sessions may only be accessed by {} ingress",
+                        platform.label(),
+                        platform.label()
+                    )));
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     async fn admit(
@@ -1122,22 +1143,27 @@ impl<'a> SessionTarget<'a> {
         metadata: Option<&Value>,
         stage: AdmissionStage,
     ) -> Result<Option<AdmittedBotCaller>, ApiError> {
-        let Self::Bot { slug, platform } = *self else {
-            return Ok(None);
-        };
-        self.admit_ingress_only(caller)?;
-        admit_bot(state, slug, platform, thread_key, metadata, stage)
-            .await
-            .map(Some)
+        match *self {
+            Self::Default => Ok(None),
+            Self::McpSubagent => {
+                self.admit_ingress_only(caller)?;
+                Ok(None)
+            }
+            Self::Bot { slug, platform } => {
+                self.admit_ingress_only(caller)?;
+                admit_bot(state, slug, platform, thread_key, metadata, stage)
+                    .await
+                    .map(Some)
+            }
+        }
     }
 
     fn admit_read(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
-        let Self::Bot { .. } = *self else {
-            return Ok(());
-        };
-        if matches!(caller.class(), CallerClass::ApiClient) {
+        if matches!(self, Self::Bot { .. } | Self::McpSubagent)
+            && matches!(caller.class(), CallerClass::ApiClient)
+        {
             return Err(ApiError::Forbidden(
-                "named bot sessions are not accessible to API clients".to_owned(),
+                "named bot and MCP subagent sessions are not accessible to API clients".to_owned(),
             ));
         }
         Ok(())
@@ -1297,10 +1323,12 @@ fn sanitize_execute_metadata(
 
 async fn interrupt_session_execution(
     State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<InterruptSessionExecutionRequest>,
 ) -> Result<Json<InterruptSessionExecutionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+    SessionTarget::from_thread_key(&thread_key).admit_ingress_only(&caller)?;
     let reason = request
         .reason
         .as_deref()
@@ -1505,6 +1533,42 @@ pub(crate) fn caller_may_start_workflow(
     starters.is_none_or(|starters| starters.contains(caller.as_str()))
 }
 
+/// Whether `caller` may start a workflow declaring `starters`.
+///
+/// Workflows that explicitly opt in via `WORKFLOW_STARTERS = {"principal"}`
+/// allow any authenticated principal without global `workflows.write`. All
+/// other workflows still require `workflows.write`, and any declared
+/// `WORKFLOW_STARTERS` set still restricts which caller classes may start it.
+pub(crate) fn caller_may_start_workflow_with_capabilities(
+    starters: Option<&BTreeSet<String>>,
+    caller: &AuthenticatedCaller,
+) -> bool {
+    let opted_in_principal = caller.class() == CallerClass::Principal
+        && starters.is_some_and(|starters| starters.contains(CallerClass::Principal.as_str()));
+    if opted_in_principal {
+        return true;
+    }
+    caller.has_capability(Capability::WorkflowsWrite)
+        && caller_may_start_workflow(starters, caller.class())
+}
+
+/// Whether `caller` may read a workflow run started by `started_by`.
+///
+/// Callers with global `workflows.read` may read any run; an authenticated
+/// principal without `workflows.read` may read runs it started itself.
+pub(crate) fn caller_may_read_workflow_run(
+    caller: &AuthenticatedCaller,
+    started_by: Option<&str>,
+) -> bool {
+    if caller.has_capability(Capability::WorkflowsRead) {
+        return true;
+    }
+    caller.class() == CallerClass::Principal
+        && caller
+            .principal_subject()
+            .is_some_and(|subject| started_by == Some(subject))
+}
+
 #[cfg(test)]
 mod bot_admission_tests {
     use centaur_console_db::areas::bots::{BotCallerRoles, BotSessionRuntime};
@@ -1542,7 +1606,7 @@ mod bot_admission_tests {
         let target =
             |key: &str| match SessionTarget::from_thread_key(&ThreadKey::parse(key).unwrap()) {
                 SessionTarget::Bot { slug, platform } => Some((slug.to_owned(), platform)),
-                SessionTarget::Default => None,
+                SessionTarget::Default | SessionTarget::McpSubagent => None,
             };
         assert_eq!(
             target("chat:bot:helper:spaces:A:spaces:A:threads:T"),
@@ -1599,8 +1663,9 @@ mod session_authorization_tests {
     use std::collections::BTreeSet;
 
     use super::{
-        CallerClass, caller_may_start_workflow, principal_subject_owns_session,
-        sanitize_execute_metadata,
+        AuthenticatedCaller, CallerClass, Capability, caller_may_read_workflow_run,
+        caller_may_start_workflow, caller_may_start_workflow_with_capabilities,
+        principal_subject_owns_session, sanitize_execute_metadata,
     };
     use serde_json::json;
 
@@ -1626,6 +1691,108 @@ mod session_authorization_tests {
             CallerClass::Console
         ));
         assert!(caller_may_start_workflow(None, CallerClass::Principal));
+    }
+
+    #[test]
+    fn principal_starters_opt_in_authorizes_principal_without_workflows_write() {
+        let principal_no_cap = AuthenticatedCaller::new(
+            CallerClass::Principal,
+            "proxy-1",
+            [],
+            None,
+            Some("prn_owner".to_owned()),
+        );
+        let principal_with_write = AuthenticatedCaller::new(
+            CallerClass::Principal,
+            "proxy-1",
+            [Capability::WorkflowsWrite],
+            None,
+            Some("prn_owner".to_owned()),
+        );
+        let admin_with_write = AuthenticatedCaller::new(
+            CallerClass::Admin,
+            "admin",
+            [Capability::WorkflowsWrite],
+            None,
+            None,
+        );
+        let ingress_no_write =
+            AuthenticatedCaller::new(CallerClass::Ingress, "slack", [], None, None);
+
+        let principal_only = BTreeSet::from(["principal".to_owned()]);
+        let console_only = BTreeSet::from(["console".to_owned()]);
+
+        // Explicit WORKFLOW_STARTERS = {"principal"} allows any principal without workflows.write.
+        assert!(caller_may_start_workflow_with_capabilities(
+            Some(&principal_only),
+            &principal_no_cap
+        ));
+        // Non-principal callers still cannot start a principal-only workflow even with workflows.write.
+        assert!(!caller_may_start_workflow_with_capabilities(
+            Some(&principal_only),
+            &admin_with_write
+        ));
+        // Undeclared workflows still require workflows.write.
+        assert!(!caller_may_start_workflow_with_capabilities(
+            None,
+            &principal_no_cap
+        ));
+        assert!(caller_may_start_workflow_with_capabilities(
+            None,
+            &principal_with_write
+        ));
+        assert!(caller_may_start_workflow_with_capabilities(
+            None,
+            &admin_with_write
+        ));
+        assert!(!caller_may_start_workflow_with_capabilities(
+            None,
+            &ingress_no_write
+        ));
+        // Workflows restricted to another starter class reject principals even with workflows.write.
+        assert!(!caller_may_start_workflow_with_capabilities(
+            Some(&console_only),
+            &principal_no_cap
+        ));
+        assert!(!caller_may_start_workflow_with_capabilities(
+            Some(&console_only),
+            &principal_with_write
+        ));
+    }
+
+    #[test]
+    fn principal_may_read_own_workflow_run_without_workflows_read() {
+        let owner = AuthenticatedCaller::new(
+            CallerClass::Principal,
+            "proxy-1",
+            [],
+            None,
+            Some("prn_owner".to_owned()),
+        );
+        let other = AuthenticatedCaller::new(
+            CallerClass::Principal,
+            "proxy-2",
+            [],
+            None,
+            Some("prn_other".to_owned()),
+        );
+        let reader = AuthenticatedCaller::new(
+            CallerClass::Admin,
+            "admin",
+            [Capability::WorkflowsRead],
+            None,
+            None,
+        );
+        let no_read = AuthenticatedCaller::new(CallerClass::Ingress, "slack", [], None, None);
+
+        assert!(caller_may_read_workflow_run(&owner, Some("prn_owner")));
+        assert!(!caller_may_read_workflow_run(&owner, Some("prn_other")));
+        assert!(!caller_may_read_workflow_run(&owner, None));
+        assert!(!caller_may_read_workflow_run(&other, Some("prn_owner")));
+        assert!(caller_may_read_workflow_run(&reader, Some("prn_owner")));
+        assert!(caller_may_read_workflow_run(&reader, None));
+        assert!(!caller_may_read_workflow_run(&no_read, Some("prn_owner")));
+        assert!(!caller_may_read_workflow_run(&no_read, None));
     }
 
     #[test]
@@ -1811,15 +1978,23 @@ async fn create_workflow_run(
     Extension(caller): Extension<AuthenticatedCaller>,
     Json(request): Json<CreateWorkflowRunRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if caller.class() != CallerClass::Principal
+        && !caller.has_capability(Capability::WorkflowsWrite)
+    {
+        return Err(ApiError::Forbidden(
+            "caller is not authorized for this route".to_owned(),
+        ));
+    }
     let workflows = workflow_runtime(&state)?;
     let starters = workflows.workflow_starters(&request.workflow_name);
-    if !caller_may_start_workflow(starters.as_ref(), caller.class()) {
+    if !caller_may_start_workflow_with_capabilities(starters.as_ref(), &caller) {
         return Err(ApiError::Forbidden(format!(
             "caller is not allowed to start workflow {:?}",
             request.workflow_name.trim()
         )));
     }
-    let run = workflows.create_run(request).await?;
+    let started_by = caller.principal_subject().map(str::to_owned);
+    let run = workflows.create_run_as(request, started_by).await?;
     Ok(Json(serde_json::to_value(run)?))
 }
 
@@ -1844,10 +2019,23 @@ async fn list_workflow_schedules(
 
 async fn get_workflow_run(
     State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     Path(run_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if !caller.has_capability(Capability::WorkflowsRead)
+        && (caller.class() != CallerClass::Principal || caller.principal_subject().is_none())
+    {
+        return Err(ApiError::Forbidden(
+            "caller is not authorized for this route".to_owned(),
+        ));
+    }
     let workflows = workflow_runtime(&state)?;
     let run = workflows.get_run(&run_id).await?;
+    if !caller_may_read_workflow_run(&caller, run.started_by.as_deref()) {
+        return Err(ApiError::Workflow(
+            centaur_workflows::WorkflowRuntimeError::NotFound(run_id),
+        ));
+    }
     Ok(Json(json!({ "ok": true, "run": run })))
 }
 

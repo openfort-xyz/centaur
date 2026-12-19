@@ -3,6 +3,7 @@ mod cleanup;
 mod codemode;
 #[cfg(test)]
 mod fake_brain;
+mod model_router;
 mod retention;
 mod title_generator;
 
@@ -58,11 +59,14 @@ use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec, LinesCodecError};
 use tracing::{Instrument, Span, debug, error, info, info_span, warn};
 
 pub use brain::{
-    BotBrainConfig, BrainByteStream, BrainClient, BrainError, BrainEventStream, PromptSkill,
-    SystemPromptSource, ThreadStatus, TurnInterrupt, TurnSubmitted,
+    BotBrainConfig, BrainByteStream, BrainClient, BrainError, BrainEventStream, ModelRoute,
+    ModelRoutingConfig, PromptSkill, SystemPromptSource, ThreadStatus, TurnInterrupt,
+    TurnSubmitted,
 };
 pub use cleanup::SessionSandboxCleanupConfig;
 pub use codemode::CodemodeEndpoint;
+pub use model_router::{ModelRoutingDecision, ModelRoutingError};
+use model_router::{OpenAiDecisionsModelRouter, extract_routing_input};
 pub use retention::SessionEventRetentionConfig;
 pub use title_generator::SessionTitleGenerationError;
 use title_generator::{
@@ -109,6 +113,15 @@ type SessionTitleThreadSet = Arc<DashSet<ThreadKey>>;
 type SessionTitleGenerator = Arc<
     dyn Fn(String) -> BoxFuture<'static, Result<String, SessionTitleGenerationError>> + Send + Sync,
 >;
+type ModelRouter = Arc<
+    dyn Fn(
+            ModelRoutingConfig,
+            String,
+        ) -> BoxFuture<'static, Result<ModelRoutingDecision, ModelRoutingError>>
+        + Send
+        + Sync,
+>;
+const MAX_ROUTED_BRAIN_THREADS: usize = 10_000;
 
 #[async_trait::async_trait]
 pub trait SessionPrincipalRegistrar: Send + Sync {
@@ -202,6 +215,8 @@ pub struct SessionRuntime {
     session_title_generator: Option<SessionTitleGenerator>,
     session_title_in_flight: SessionTitleThreadSet,
     session_title_rerun_requested: SessionTitleThreadSet,
+    model_router: Option<ModelRouter>,
+    routed_brain_threads: Arc<DashSet<ThreadKey>>,
     capacity: Option<Arc<SandboxCapacityController>>,
     stdout_owner_id: String,
     /// Set once a shutdown handoff begins; fences new stdout-owner claims
@@ -780,6 +795,8 @@ impl SessionRuntime {
             session_title_generator: None,
             session_title_in_flight: Arc::new(DashSet::new()),
             session_title_rerun_requested: Arc::new(DashSet::new()),
+            model_router: None,
+            routed_brain_threads: Arc::new(DashSet::new()),
             capacity: None,
             stdout_owner_id: format!("api-rs-{}", uuid::Uuid::new_v4().simple()),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -860,6 +877,28 @@ impl SessionRuntime {
         self
     }
 
+    pub fn with_model_router<F, Fut>(mut self, router: F) -> Self
+    where
+        F: Fn(ModelRoutingConfig, String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ModelRoutingDecision, ModelRoutingError>> + Send + 'static,
+    {
+        self.model_router = Some(Arc::new(move |config, prompt| {
+            router(config, prompt).boxed()
+        }));
+        self
+    }
+
+    pub fn with_openai_model_router_from_env(mut self) -> Self {
+        let Some(router) = OpenAiDecisionsModelRouter::from_env() else {
+            return self;
+        };
+        self.model_router = Some(Arc::new(move |config, prompt| {
+            let router = router.clone();
+            async move { router.classify(&config, &prompt).await }.boxed()
+        }));
+        self
+    }
+
     pub fn with_personas(mut self, personas: PersonaRegistry) -> Self {
         self.personas = Some(Arc::new(personas));
         self
@@ -911,6 +950,53 @@ impl SessionRuntime {
     /// Load the durable session for API resource authorization.
     pub async fn session(&self, thread_key: &ThreadKey) -> Result<Session, SessionRuntimeError> {
         Ok(self.store.get_session(thread_key).await?)
+    }
+
+    /// Load the persisted JSON metadata for a session.
+    pub async fn session_metadata(
+        &self,
+        thread_key: &ThreadKey,
+    ) -> Result<Value, SessionRuntimeError> {
+        Ok(self.store.get_session_metadata(thread_key).await?)
+    }
+
+    /// Merge top-level fields into a session's persisted JSON metadata.
+    pub async fn merge_session_metadata(
+        &self,
+        thread_key: &ThreadKey,
+        patch: &Value,
+    ) -> Result<(), SessionRuntimeError> {
+        Ok(self.store.merge_session_metadata(thread_key, patch).await?)
+    }
+
+    /// Query `centaur-brain` for a `nanocode` thread's active/unfinished turns.
+    pub async fn brain_thread_status(
+        &self,
+        thread_key: &ThreadKey,
+    ) -> Result<brain::ThreadStatus, SessionRuntimeError> {
+        let brain = self.brain.as_ref().ok_or_else(|| {
+            SessionRuntimeError::BadRequest(
+                "nanocode brain is not configured on this control plane".to_owned(),
+            )
+        })?;
+        Ok(brain.thread_status(thread_key).await?)
+    }
+
+    /// Open a `nanocode` thread's event stream from `centaur-brain`.
+    pub async fn brain_events(
+        &self,
+        thread_key: &ThreadKey,
+        after_event_id: i64,
+        execution_id: Option<&str>,
+    ) -> Result<brain::BrainEventStream, SessionRuntimeError> {
+        let brain = self.brain.as_ref().ok_or_else(|| {
+            SessionRuntimeError::BadRequest(
+                "nanocode brain is not configured on this control plane".to_owned(),
+            )
+        })?;
+        Ok(brain
+            .events(thread_key, after_event_id, execution_id)
+            .await?)
     }
 
     fn resolve_stored_persona(
@@ -2448,7 +2534,18 @@ impl SessionRuntime {
             &SessionTraceContext::for_execution(None, None, Some(&request_id)),
             &line,
         );
-        let input_line = brain_input_line(&line)?;
+        let mut input_line = brain_input_line(&line)?;
+        if let Some(decision) = self.route_brain_first_turn(thread_key, &input_line).await {
+            let routed = input_line_with_pins(
+                serde_json::to_string(&input_line).unwrap_or_else(|_| line.clone()),
+                Some(&decision.model),
+                decision.thinking_level.as_deref(),
+                false,
+            );
+            if let Ok(parsed) = brain_input_line(&routed) {
+                input_line = parsed;
+            }
+        }
         // On a 1:1 DM with a named Slack bot, the session's primary principal is
         // the user's `slack_dm` principal and the bot's principal layers below
         // as a fallback so the union of both applies with the user taking precedence.
@@ -2475,6 +2572,21 @@ impl SessionRuntime {
                 session.as_of.as_deref(),
             )
             .await;
+        // On a 1:1 DM with a named Slack bot, also mint a pure-bot Code Mode
+        // token so the agent can explicitly run a cell with the bot's own
+        // shared credentials when the user's personal credentials conflict.
+        let bot_grant = match fallback_principal {
+            Some(bot_principal) => {
+                self.brain_bot_tool_token(
+                    thread_key,
+                    bot_principal,
+                    &request_id,
+                    session.as_of.as_deref(),
+                )
+                .await
+            }
+            None => None,
+        };
         // Time-bounded sessions do not lease hands: a hand has shell and
         // network access outside the Code Mode cutoff boundary.
         let hands_token = if session.as_of.is_some() {
@@ -2511,12 +2623,17 @@ impl SessionRuntime {
                 input_line,
                 false,
                 grant.as_ref().map(|(token, _)| token.as_str()),
+                bot_grant.as_ref().map(|(token, _)| token.as_str()),
                 hands_token.as_deref(),
                 system_prompt.as_deref(),
                 input.metadata.as_ref(),
                 traceparent.as_deref(),
             )
             .await?;
+        if self.routed_brain_threads.len() >= MAX_ROUTED_BRAIN_THREADS {
+            self.routed_brain_threads.clear();
+        }
+        self.routed_brain_threads.insert(thread_key.clone());
         info!(
             component = COMPONENT_SESSION_RUNTIME,
             event = "session_brain_turn_submitted",
@@ -2535,6 +2652,74 @@ impl SessionRuntime {
         ))
     }
 
+    /// Classifies a new `nanocode` thread's first message against System
+    /// Settings model routing rules. Returns `None` (fail-open to brain
+    /// default) when routing is disabled, unconfigured, already pinned/chosen,
+    /// on follow-up turns, or if the classifier fails or times out.
+    async fn route_brain_first_turn(
+        &self,
+        thread_key: &ThreadKey,
+        input_line: &Value,
+    ) -> Option<ModelRoutingDecision> {
+        let router = self.model_router.as_ref()?;
+        let source = self.system_prompts.as_ref()?;
+        if self.routed_brain_threads.contains(thread_key) {
+            return None;
+        }
+        let has_model = input_line
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|m| !m.is_empty());
+        if has_model {
+            return None;
+        }
+        let config = match source.model_routing().await {
+            Ok(Some(config)) if config.enabled && !config.routes.is_empty() => config,
+            Ok(_) => return None,
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_model_routing_config_failed",
+                    thread_key = %thread_key,
+                    error = %error,
+                    "failed to load model routing config; using default model"
+                );
+                return None;
+            }
+        };
+        let prompt_text = extract_routing_input(input_line)?;
+        let started = Instant::now();
+        match router(config, prompt_text).await {
+            Ok(decision) => {
+                info!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_model_routed",
+                    thread_key = %thread_key,
+                    route = %decision.route_name,
+                    routed_model = %decision.model,
+                    routed_thinking_level = decision.thinking_level.as_deref().unwrap_or(""),
+                    classifier_model = %decision.classifier_model,
+                    confidence = decision.confidence,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "routed new nanocode thread"
+                );
+                Some(decision)
+            }
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_model_routing_failed",
+                    thread_key = %thread_key,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    error = %error,
+                    "model routing classifier failed; falling back to default model"
+                );
+                None
+            }
+        }
+    }
+
     /// Returns `(config, pinned)`, where `pinned = true` for a named Slack or
     /// Google Chat bot (overrides caller model/thinking) and `pinned = false` for a
     /// principal's default bot (only fills in when the caller omitted them).
@@ -2551,6 +2736,31 @@ impl SessionRuntime {
                 .bot_config(slug)
                 .await
                 .map(|cfg| cfg.map(|c| (c, true)))
+                .map_err(|error| {
+                    SessionRuntimeError::SystemPrompt(format!(
+                        "failed to load config for bot {slug:?}: {error}"
+                    ))
+                });
+        }
+        if thread_key.as_str().starts_with("mcp-subagent:")
+            && let Ok(metadata) = self.store.get_session_metadata(thread_key).await
+            && let Some(slug) = metadata
+                .get("bot_slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return source
+                .bot_config(slug)
+                .await
+                .map(|cfg| {
+                    cfg.map(|mut c| {
+                        // MCP subagents always run strictly under the caller's
+                        // principal — never layer the bot's own principal.
+                        c.principal_id = None;
+                        (c, true)
+                    })
+                })
                 .map_err(|error| {
                     SessionRuntimeError::SystemPrompt(format!(
                         "failed to load config for bot {slug:?}: {error}"
@@ -2716,6 +2926,62 @@ impl SessionRuntime {
         }
     }
 
+    /// Mint an alternate Code Mode token bound strictly to a named Slack bot's
+    /// principal (no fallback or requester), for 1:1 DMs where the primary
+    /// token is the user's `slack_dm` principal.
+    async fn brain_bot_tool_token(
+        &self,
+        thread_key: &ThreadKey,
+        bot_principal: &str,
+        execution_id: &str,
+        as_of: Option<&str>,
+    ) -> Option<(String, TurnGrant)> {
+        let signer = self.codemode_token_signer.as_ref()?;
+        let bot_principal = bot_principal.trim();
+        if bot_principal.is_empty() {
+            return None;
+        }
+        let policy = match self
+            .resolve_tool_host_call_policy_with_fallback(bot_principal, None)
+            .await
+        {
+            Ok(policy) => policy,
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_bot_tool_policy_failed",
+                    thread_key = %thread_key,
+                    principal_id = bot_principal,
+                    %error,
+                    "resolving the bot Code Mode tool policy failed; bot credential mode unavailable"
+                );
+                return None;
+            }
+        };
+        let grant = TurnGrant {
+            principal: bot_principal.to_owned(),
+            fallback_principal: None,
+            requester: None,
+            thread_key: thread_key.as_str().to_owned(),
+            execution_id: execution_id.to_owned(),
+            tools: codemode_tool_policy(policy.tool_filter()),
+            as_of: as_of.map(ToOwned::to_owned),
+        };
+        match signer.sign(&grant, unix_now_secs()) {
+            Ok((token, _)) => Some((token, grant)),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_bot_tool_token_failed",
+                    thread_key = %thread_key,
+                    %error,
+                    "signing the bot Code Mode turn token failed; bot credential mode unavailable"
+                );
+                None
+            }
+        }
+    }
+
     /// The hands token for one `nanocode` turn, or `None` when hands are off,
     /// no signer is configured, or the session has no principal.
     ///
@@ -2855,6 +3121,7 @@ impl SessionRuntime {
                     &brain::new_request_id(),
                     input_line,
                     true,
+                    None,
                     None,
                     None,
                     None,
@@ -8569,6 +8836,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nanocode_first_turn_uses_model_routing_and_skips_follow_ups_and_overrides() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct RoutingSource(ModelRoutingConfig);
+
+        #[async_trait::async_trait]
+        impl SystemPromptSource for RoutingSource {
+            async fn system_prompt(&self) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+
+            async fn model_routing(&self) -> Result<Option<ModelRoutingConfig>, String> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let config = ModelRoutingConfig {
+            enabled: true,
+            classifier_model: None,
+            routes: vec![ModelRoute {
+                name: "fast".to_owned(),
+                description: "Quick questions".to_owned(),
+                model: "claude-haiku-5-5".to_owned(),
+                thinking_level: Some("low".to_owned()),
+            }],
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_router = Arc::clone(&calls);
+        let runtime = nanocode_test_runtime(&brain)
+            .with_system_prompt_source(Some(Arc::new(RoutingSource(config))))
+            .with_model_router(move |_cfg, _prompt| {
+                let calls = Arc::clone(&calls_for_router);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(ModelRoutingDecision {
+                        route_name: "fast".to_owned(),
+                        model: "claude-haiku-5-5".to_owned(),
+                        thinking_level: Some("low".to_owned()),
+                        confidence: Some(0.92),
+                        classifier_model: "gpt-6-luna".to_owned(),
+                    })
+                }
+            });
+
+        // First turn on a new thread is routed.
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+        runtime
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("first turn");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fake_brain.recorded_turns()[0].body["input_line"]["model"],
+            "claude-haiku-5-5"
+        );
+        assert_eq!(
+            fake_brain.recorded_turns()[0].body["input_line"]["reasoning"],
+            "low"
+        );
+
+        // Follow-up turn on the same thread skips the classifier.
+        runtime
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("follow-up turn");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Explicit caller model on a brand-new thread skips the classifier.
+        let override_key = ThreadKey::try_from("slack:C123:9999999.000001".to_owned()).unwrap();
+        let override_session = nanocode_test_session(&override_key);
+        let mut override_input = nanocode_turn_input(None);
+        override_input.input_lines = vec![
+            json!({
+                "type": "user",
+                "model": "claude-opus-5-5",
+                "message": { "content": [{ "type": "text", "text": "hello" }] }
+            })
+            .to_string(),
+        ];
+        runtime
+            .submit_brain_turn(&brain, &override_key, &override_session, override_input)
+            .await
+            .expect("override turn");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fake_brain.recorded_turns()[2].body["input_line"]["model"],
+            "claude-opus-5-5"
+        );
+    }
+
+    #[tokio::test]
     async fn nanocode_turns_carry_the_custom_system_prompt() {
         struct Fixed(Result<Option<String>, String>);
 
@@ -8842,12 +9203,23 @@ mod tests {
             .expect("verify dm token");
         assert_eq!(dm_claims.principal(), "prn_user_dm");
         assert_eq!(dm_claims.fallback_principal.as_deref(), Some("prn_bot_ea"));
+        let dm_bot_claims = verifier
+            .verify(
+                turns[0].body["bot_tool_token"]
+                    .as_str()
+                    .expect("dm bot token"),
+            )
+            .expect("verify dm bot token");
+        assert_eq!(dm_bot_claims.principal(), "prn_bot_ea");
+        assert_eq!(dm_bot_claims.fallback_principal, None);
+        assert_eq!(dm_bot_claims.requester, None);
 
         let ch_claims = verifier
             .verify(turns[1].body["tool_token"].as_str().expect("channel token"))
             .expect("verify channel token");
         assert_eq!(ch_claims.principal(), "prn_bot_ea");
         assert_eq!(ch_claims.fallback_principal, None);
+        assert!(turns[1].body.get("bot_tool_token").is_none());
 
         let bot_only_claims = verifier
             .verify(
@@ -8858,6 +9230,7 @@ mod tests {
             .expect("verify bot-only token");
         assert_eq!(bot_only_claims.principal(), "prn_bot_ea");
         assert_eq!(bot_only_claims.fallback_principal, None);
+        assert!(turns[2].body.get("bot_tool_token").is_none());
     }
 
     #[tokio::test]

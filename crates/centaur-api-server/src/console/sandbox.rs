@@ -116,6 +116,11 @@ pub(crate) struct SandboxClaims {
     /// `codemode` for a tool-host token; empty for a proxy token.
     #[serde(default, deserialize_with = "string_claim")]
     pub(crate) binding: String,
+    /// Requesting user's principal (`prn_...`) on a Code Mode shared-channel
+    /// turn; empty for proxy tokens (which read the requester from the proxy
+    /// row) and turns without a requester.
+    #[serde(default, deserialize_with = "string_claim")]
+    pub(crate) requester: String,
     #[serde(default)]
     pub(crate) capabilities: Vec<String>,
     #[serde(default)]
@@ -254,6 +259,13 @@ pub(crate) async fn authenticate_sandbox(
         .iter()
         .filter_map(|name| Capability::from_str(name))
         .filter(|capability| *capability != Capability::ConsoleDelegate)
+        // Re-check live proxy workload binding for MCP-only subagents: never
+        // honor `sandbox.subagents` from a non-codemode proxy or from the
+        // shared multi-tenant executor (`proxy: None`).
+        .filter(|capability| {
+            *capability != Capability::SandboxSubagents
+                || proxy.as_ref().is_some_and(ConsoleProxy::is_mcp_codemode)
+        })
         .collect();
     let identity = if claims.proxy_id.is_empty() {
         claims.sandbox_id.clone()
@@ -565,11 +577,13 @@ mod tests {
             "sub": 7,
             "sandbox_id": false,
             "proxy_id": 9,
+            "requester": 42,
         }));
         let claims = verify_sandbox_token(&malformed_bindings, &config).unwrap();
         assert!(claims.sub.is_empty());
         assert!(claims.sandbox_id.is_empty());
         assert!(claims.proxy_id.is_empty());
+        assert!(claims.requester.is_empty());
         let expired = token(json!({
             "iss": SANDBOX_TOKEN_ISSUER,
             "aud": SANDBOX_TOKEN_AUDIENCE,
@@ -588,6 +602,7 @@ mod tests {
         ConsoleProxy {
             id: 9,
             name: "sandbox-name".to_owned(),
+            labels: serde_json::json!({}),
             principal_id,
         }
     }
@@ -598,6 +613,7 @@ mod tests {
             sandbox_id: "sandbox-name".to_owned(),
             proxy_id: oid("prx", 9),
             binding: String::new(),
+            requester: String::new(),
             capabilities: Vec::new(),
             slack: Default::default(),
             console_delegate: false,

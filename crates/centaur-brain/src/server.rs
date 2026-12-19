@@ -127,6 +127,11 @@ struct SubmitRequest {
     /// retry of a request, which must not look like a different turn.
     #[serde(default)]
     tool_token: Option<String>,
+    /// Optional alternate Code Mode token minted for a named bot's own
+    /// principal on 1:1 Slack DMs, so `centaur_execute` can opt into bot
+    /// credentials when the user's personal credentials conflict.
+    #[serde(default)]
+    bot_tool_token: Option<String>,
     /// The turn's hands token, a separate token for the lease API. The brain
     /// verifies it with the hands audience before storing it, so only a token
     /// minted for this thread and principal can authorize a hand.
@@ -166,6 +171,7 @@ async fn submit(
         Err(failure) => return error(StatusCode::BAD_REQUEST, &failure),
     }
     let tool_token = verified_token(&state, &thread_key, request.tool_token.as_deref());
+    let bot_tool_token = verified_token(&state, &thread_key, request.bot_tool_token.as_deref());
     let hands_token = if tool_token
         .as_ref()
         .and_then(|token| token.as_of.as_deref())
@@ -190,6 +196,7 @@ async fn submit(
         input_line: request.input_line,
         steer: request.steer,
         tool_token,
+        bot_tool_token,
         hands_token,
         metadata: request.metadata,
         traceparent,
@@ -1038,7 +1045,7 @@ mod tests {
                 tool_names.push(tool["name"].as_str().unwrap_or_default().to_owned());
             }
         }
-        // Exactly the Code Mode tools: no nanocode `exec`, no subagents.
+        // Code Mode + nanocode subagent tools: no nanocode `exec`.
         tool_names.sort();
         assert_eq!(
             tool_names,
@@ -1046,6 +1053,14 @@ mod tests {
                 "centaur_catalog_load",
                 "centaur_catalog_search",
                 "centaur_execute",
+                "close_agent",
+                "interrupt_agent",
+                "list_agent_models",
+                "list_agents",
+                "send_agent_message",
+                "spawn_agent",
+                "submit_result",
+                "wait_agent",
             ],
         );
         assert!(
@@ -1459,6 +1474,7 @@ mod tests {
             })
             .unwrap_or_default();
         assert!(tools.contains(&"centaur_execute"), "{tools:?}");
+        assert!(tools.contains(&"spawn_agent"), "{tools:?}");
         assert!(
             !request["messages"]
                 .to_string()
@@ -1533,24 +1549,40 @@ mod tests {
             .await
             .expect("the Claude as_of turn finishes");
 
-        let bodies = bodies.lock().unwrap();
-        let request = bodies.first().expect("the turn reaches the model");
-        let tools: Vec<&str> = request["tools"]
-            .as_array()
-            .map(|tools| {
-                tools
-                    .iter()
-                    .filter_map(|tool| tool["name"].as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
-        assert!(tools.contains(&"centaur_execute"), "{tools:?}");
-        assert!(!tools.contains(&"WebSearch"), "{tools:?}");
-        assert!(!tools.contains(&"WebFetch"), "{tools:?}");
-        assert!(
-            request.to_string().contains("2025-06-15"),
-            "expected as_of date in Claude request: {request}"
-        );
+        {
+            let bodies = bodies.lock().unwrap();
+            let request = bodies.first().expect("the turn reaches the model");
+            let tools: Vec<&str> = request["tools"]
+                .as_array()
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|tool| tool["name"].as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert!(tools.contains(&"centaur_execute"), "{tools:?}");
+            assert!(!tools.contains(&"WebSearch"), "{tools:?}");
+            assert!(!tools.contains(&"WebFetch"), "{tools:?}");
+            assert!(
+                request.to_string().contains("2025-06-15"),
+                "expected as_of date in Claude request: {request}"
+            );
+        }
+
+        // A later turn without the pinned cutoff is rejected.
+        let (no_cutoff_token, _) = brain.token(thread, now());
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_2",
+                    "input_line": {"type": "user", "model": "claude-opus-5-5", "message": {"content": [{"type": "text", "text": "hi again"}]}},
+                    "tool_token": no_cutoff_token,
+                }),
+            )
+            .await;
+        assert_eq!(status, 400, "{body}");
     }
 
     /// A `neon` / `gemini-4-neon` turn runs on nanocode's Antigravity harness
@@ -1640,25 +1672,216 @@ mod tests {
             system_text.contains("Always greet cheerfully."),
             "custom system prompt missing from Antigravity systemInstruction"
         );
-        let tool_names: Vec<&str> = req_body["tools"]
+        let declarations: Vec<&Value> = req_body["tools"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|t| t["functionDeclarations"].as_array())
             .flatten()
+            .collect();
+        let tool_names: Vec<&str> = declarations
+            .iter()
             .filter_map(|d| d["name"].as_str())
             .collect();
         let mut expected = vec![
             centaur_codemode_protocol::tools::EXECUTE,
             centaur_codemode_protocol::tools::LOAD,
             centaur_codemode_protocol::tools::SEARCH,
+            "close_agent",
+            "interrupt_agent",
+            "list_agents",
+            "send_agent_message",
+            "spawn_agent",
+            "submit_result",
+            "wait_agent",
         ];
         expected.sort();
         let mut actual = tool_names;
         actual.sort();
         assert_eq!(
             actual, expected,
-            "Antigravity turn must expose only Code Mode tools"
+            "Antigravity turn must expose Code Mode and subagent tools"
+        );
+        let spawn_decl = declarations
+            .iter()
+            .find(|d| d["name"] == "spawn_agent")
+            .expect("spawn_agent declaration present");
+        let spawn_schema = spawn_decl["parametersJsonSchema"].to_string();
+        assert!(
+            !spawn_schema.contains("$defs") && !spawn_schema.contains("$ref"),
+            "Gemini spawn_agent schema must not contain cyclic $defs/$ref: {spawn_schema}"
+        );
+    }
+
+    /// A root turn can spawn a subagent, finish its first pass while the
+    /// subagent runs a Code Mode cell (inheriting the root turn's token) and
+    /// calls `submit_result`, and then synthesize the final answer in a
+    /// continuation pass—producing one `turn/completed` and one
+    /// `session.execution_completed`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_turn_can_spawn_a_subagent_that_runs_a_cell_and_completes() {
+        use crate::codemode::tests::{Seen, serve};
+        use axum::extract::State;
+
+        type Bodies = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+        type StatePair = (Bodies, std::sync::Arc<tokio::sync::Semaphore>);
+
+        let seen = Seen::default();
+        let executor = serve(
+            vec![(
+                "/v1/exec",
+                200,
+                json!({"ok": true, "result": {"answer": 42}, "logs": []}),
+            )],
+            &seen,
+        )
+        .await;
+
+        async fn responses(
+            State((bodies, root_paused)): State<StatePair>,
+            Json(body): Json<Value>,
+        ) -> ([(&'static str, &'static str); 1], String) {
+            bodies.lock().unwrap().push(body.clone());
+            let input_str = body["input"].to_string();
+            let is_subagent = input_str.contains("Act as a specialist subagent.");
+            let outputs: Vec<&Value> = body["input"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| item["type"] == "function_call_output")
+                .collect();
+
+            let usage = json!({
+                "input_tokens": 10, "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 15
+            });
+            let resp = |status: &str, output: Value| json!({"id": "resp_1", "object": "response", "model": "luna", "status": status, "output": output, "usage": usage});
+            let msg_events = |id: &str, text: &str| {
+                let part = json!({"type": "output_text", "text": text, "annotations": []});
+                let message = |status: &str, content: Value| json!({"type": "message", "id": id, "role": "assistant", "status": status, "content": content});
+                vec![
+                    json!({"type": "response.created", "response": resp("in_progress", json!([]))}),
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": message("in_progress", json!([]))}),
+                    json!({"type": "response.output_text.delta", "item_id": id, "output_index": 0, "content_index": 0, "delta": text}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": message("completed", json!([part]))}),
+                    json!({"type": "response.completed", "response": resp("completed", json!([message("completed", json!([part]))]))}),
+                ]
+            };
+            let call_events = |id: &str, call_id: &str, name: &str, args: Value| {
+                let call = json!({
+                    "type": "function_call", "id": id, "call_id": call_id, "status": "completed",
+                    "name": name, "arguments": args.to_string()
+                });
+                vec![
+                    json!({"type": "response.created", "response": resp("in_progress", json!([]))}),
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": call}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+                    json!({"type": "response.completed", "response": resp("completed", json!([call]))}),
+                ]
+            };
+
+            let events = if is_subagent {
+                if outputs.is_empty() {
+                    // Hold the subagent until the root finishes its first pass,
+                    // exercising the async `subagent-completion:...` continuation.
+                    let _ = root_paused.acquire().await;
+                    call_events(
+                        "fc_sub_1",
+                        "call_sub_cell",
+                        "centaur_execute",
+                        json!({"code": "return 42"}),
+                    )
+                } else if outputs.len() == 1 {
+                    call_events(
+                        "fc_sub_2",
+                        "call_sub_submit",
+                        "submit_result",
+                        json!({"output": {"answer": 42}}),
+                    )
+                } else {
+                    msg_events("msg_sub_done", "Submitted result.")
+                }
+            } else if input_str.contains("Subagent 1") {
+                msg_events("msg_root_final", "Subagent answered 42.")
+            } else if outputs.is_empty() {
+                call_events(
+                    "fc_root_1",
+                    "call_root_spawn",
+                    "spawn_agent",
+                    json!({
+                        "role": "researcher",
+                        "task": "Compute 42 using centaur_execute",
+                        "output_contract": {
+                            "kind": "object",
+                            "fields": [{"name": "answer", "schema": {"kind": "integer"}, "required": true}]
+                        }
+                    }),
+                )
+            } else {
+                let gate = std::sync::Arc::clone(&root_paused);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    gate.add_permits(1);
+                });
+                msg_events("msg_root_wait", "Waiting for researcher.")
+            };
+
+            let stream = events
+                .into_iter()
+                .enumerate()
+                .map(|(sequence, mut event)| {
+                    event["sequence_number"] = json!(sequence);
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    )
+                })
+                .collect::<String>();
+            ([("content-type", "text/event-stream")], stream)
+        }
+
+        let bodies = Bodies::default();
+        let root_paused = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let router = Router::new()
+            .route("/v1/responses", post(responses))
+            .with_state((std::sync::Arc::clone(&bodies), root_paused));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let brain = brain_with(&model_url, &executor, None).await;
+        let thread = "slack:T:C:subagent";
+        let (token, _) = brain.token(thread, now());
+        let (status, body) = brain.submit(thread, "exe_sub", Some(&token)).await;
+        assert_eq!(status, 200, "{body}");
+
+        let stream = events(&brain, thread, "exe_sub").await;
+        let lines: Vec<Value> = stream
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .collect();
+
+        let turn_completed_count = lines
+            .iter()
+            .filter(|line| line["method"] == "turn/completed")
+            .count();
+        assert_eq!(turn_completed_count, 1, "{stream}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line["result_text"] == "Subagent answered 42."),
+            "{stream}"
+        );
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "/v1/exec");
+        assert_eq!(seen[0].1, format!("Bearer {token}"));
+        assert_eq!(
+            seen[0].2,
+            json!({"code": "return 42", "cell_id": "call_sub_cell"})
         );
     }
 
@@ -1760,6 +1983,151 @@ mod tests {
         assert_eq!(
             forwarded, expected_tp,
             "forwarded traceparent should parent executor spans to the turn span"
+        );
+    }
+
+    /// A turn submitted with a verified `bot_tool_token` advertises the
+    /// `credentials` selector on `centaur_execute`, includes the credentials
+    /// instructions in the prompt, and forwards `bot_tool_token` to the
+    /// executor when the model calls `centaur_execute` with
+    /// `credentials: "bot"`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bot_tool_token_enables_credentials_selector_and_routes_bot_calls() {
+        use crate::codemode::tests::{Seen, serve};
+        use axum::{extract::State as Shared, response::IntoResponse};
+
+        let seen = Seen::default();
+        let executor = serve(
+            vec![(
+                "/v1/exec",
+                200,
+                json!({"ok": true, "result": 42, "logs": []}),
+            )],
+            &seen,
+        )
+        .await;
+
+        let bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+        async fn responses(
+            Shared(bodies): Shared<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> impl IntoResponse {
+            let input = body["input"].as_array().cloned().unwrap_or_default();
+            let last_user = input
+                .iter()
+                .rposition(|item| item["role"] == "user")
+                .unwrap_or(0);
+            let answered = input[last_user..]
+                .iter()
+                .any(|item| item["type"] == "function_call_output");
+            bodies.lock().unwrap().push(body);
+            let usage = json!({
+                "input_tokens": 0, "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 0
+            });
+            let response = |status: &str, output: Value| json!({"id": "resp_1", "object": "response", "model": "luna", "status": status, "output": output, "usage": usage});
+            let events = if answered {
+                let part = json!({"type": "output_text", "text": "Done with bot creds.", "annotations": []});
+                let message = |status: &str, content: Value| json!({"type": "message", "id": "msg_1", "role": "assistant", "status": status, "content": content});
+                vec![
+                    json!({"type": "response.created", "response": response("in_progress", json!([]))}),
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": message("in_progress", json!([]))}),
+                    json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "Done with bot creds."}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": message("completed", json!([part]))}),
+                    json!({"type": "response.completed", "response": response("completed", json!([message("completed", json!([part]))]))}),
+                ]
+            } else {
+                let call = json!({
+                    "type": "function_call",
+                    "id": "fc_bot_1",
+                    "call_id": "call_bot_1",
+                    "status": "completed",
+                    "name": "centaur_execute",
+                    "arguments": "{\"code\":\"return 42\",\"credentials\":\"bot\"}"
+                });
+                vec![
+                    json!({"type": "response.created", "response": response("in_progress", json!([]))}),
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": call}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+                    json!({"type": "response.completed", "response": response("completed", json!([call]))}),
+                ]
+            };
+            let stream = events
+                .into_iter()
+                .enumerate()
+                .map(|(sequence, mut event)| {
+                    event["sequence_number"] = json!(sequence);
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    )
+                })
+                .collect::<String>();
+            ([("content-type", "text/event-stream")], stream)
+        }
+
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
+        let model_app = Router::new()
+            .route("/v1/responses", post(responses))
+            .with_state(bodies.clone());
+        tokio::spawn(async move { axum::serve(model_listener, model_app).await });
+
+        let brain = brain_with(&model_url, &executor, None).await;
+        let thread = "slack:bot:ea:T1:D1:1700.1";
+        let (user_token, _) = brain.token(thread, now());
+        let (bot_token, _) = brain
+            .signer
+            .sign(
+                &TurnGrant {
+                    principal: "prn_bot_ea".into(),
+                    fallback_principal: None,
+                    requester: None,
+                    thread_key: thread.into(),
+                    execution_id: "exe_bot_1".into(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                },
+                now(),
+            )
+            .unwrap();
+
+        let response = brain
+            .client
+            .post(format!("{}/v1/threads/{thread}/turns", brain.url))
+            .header(AUTHORIZATION, brain.auth_header(thread))
+            .json(&json!({
+                "request_id": "exe_bot_1",
+                "input_line": {
+                    "type": "user",
+                    "thread_key": thread,
+                    "message": {"role": "user", "content": [{"type": "text", "text": "check gcal"}]},
+                },
+                "tool_token": user_token,
+                "bot_tool_token": bot_token,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+
+        let stream = events(&brain, thread, "exe_bot_1").await;
+        assert!(stream.contains("Done with bot creds."), "{stream}");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1, format!("Bearer {bot_token}"));
+
+        let bodies = bodies.lock().unwrap();
+        let request_text = bodies[0].to_string();
+        assert!(
+            request_text.contains("[Credentials]"),
+            "request should include credentials guidance: {request_text}"
+        );
+        assert!(
+            request_text.contains("\"name\":\"centaur_execute\"")
+                && request_text.contains("\"credentials\""),
+            "centaur_execute tool should expose credentials selector: {request_text}"
         );
     }
 }

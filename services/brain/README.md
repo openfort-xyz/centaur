@@ -182,8 +182,8 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
   cells.
 - `BRAIN_DEFAULT_MODEL` — default model for turns that name none; defaults to
   `luna`. Accepts OpenAI/Codex models, Claude models, or Gemini models via
-  nanocode's Antigravity harness (`neon`, `gemini-4-neon`, `gemini-*`,
-  `antigravity/<model>`, or `google/<model>`).
+  nanocode's Antigravity harness (`neon`, `gemini-4-neon`, `hydrogen`,
+  `gemini-4-hydrogen`, `gemini-*`, `antigravity/<model>`, or `google/<model>`).
 - `BRAIN_DEFAULT_THINKING` — default reasoning effort; defaults to `low`.
 - `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` — OpenAI and Anthropic credentials. The
   chart sets the placeholders `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` (the same
@@ -192,7 +192,8 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
   be supplied through `extraEnv` instead.
 - `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_GENAI_USE_VERTEXAI` /
   `AGY_LLM_GATEWAY_URL` — Google / Antigravity credentials for Gemini models
-  (such as `neon` / `gemini-4-neon`), supplied through `brain.extraEnv`.
+  (such as `neon` / `gemini-4-neon`, `hydrogen` / `gemini-4-hydrogen`), supplied
+  through `brain.extraEnv`.
   `GEMINI_BASE_URL` optionally overrides the Gemini API base URL.
 - Set `NANOCODE_OPENAI_BASE_URL` and `NANOCODE_OPENAI_API_KEY` together in
   `brain.extraEnv` to route only Nanocode OpenAI model calls through a separate
