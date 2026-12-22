@@ -155,6 +155,15 @@ preceding gate to pass on the same evidence identifier.
 
 ## Upstream sync windows
 
+### 2026-12-22 — focused port, upstream `8e9b4ed4`
+
+| Upstream | Change | Google Chat disposition |
+| --- | --- | --- |
+| #2568 | Opus 5.6 default, aliases, pricing, and `nanocode` revision | **Ported.** Chat's `--opus`, `--model opus`, and natural-language strategy select `claude-opus-5-6`. Explicit Opus 5.5 remains supported. The rest is shared. |
+
+The other upstream commits after `9726372e` wait for the next sync, including the
+`0013_unify_user_principals` migration (#2469).
+
 ### 2026-12-19 — 53 upstream commits, `90dcc1b7..9726372e`
 
 Conflicts: MCP-only `nanocode` subagents (#2542) added `SessionTarget::McpSubagent`
