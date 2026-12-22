@@ -6,9 +6,14 @@ on:
   push:
     branches: [ main ]
 
+concurrency:
+  group: ci-console-ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   console_changes:
     name: Detect Console CI changes
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     outputs:
       relevant: ${{ steps.filter.outputs.relevant }}
@@ -34,6 +39,7 @@ jobs:
 
   web:
     name: Console web (typecheck, lint, test, build)
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     needs: console_changes
     if: needs.console_changes.outputs.relevant == 'true'
