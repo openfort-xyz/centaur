@@ -250,19 +250,71 @@ async fn an_update_only_revalidates_the_fields_it_changes() {
 /// matches a Console user, an explicit non-matching email clears the link, and
 /// an omitted (or blank) email leaves the stored link alone.
 #[tokio::test]
-async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
+async fn a_user_upsert_links_console_user_only_for_home_team() {
     let Some(fixture) = Fixture::new().await else {
         return;
     };
     let admin_email = format!("validation-{}@example.com", fixture.unique);
-    let unmatched_email = format!("unmatched-{}@example.com", fixture.unique);
-    let foreign_id = fixture.name("dm-link");
+    let slack_only_email = format!("slack-only-{}@example.com", fixture.unique);
+    let home_team = format!(
+        "T{:08}",
+        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_000
+    );
+    let ext_team = format!(
+        "T{:08}",
+        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_001
+    );
+    let slack_user = format!(
+        "U{:08}",
+        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_000
+    );
+    let slack_only_user = format!(
+        "U{:08}",
+        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_001
+    );
+    let ext_user = format!(
+        "U{:08}",
+        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_002
+    );
 
+    sqlx::query(
+        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at)          VALUES ($1, $2, 'general', 'U00000001', now(), now())",
+    )
+    .bind(&home_team)
+    .bind(fixture.name("ch"))
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    // External (non-home-team) Slack Connect user is downgraded to
+    // external_slack_user and must NEVER link to a Console user.
+    let (ext_view, was_new) = upsert_principal(
+        &fixture.pool,
+        &fixture.name("ext-link"),
+        &PrincipalWrite {
+            kind: Some(Some("user".to_owned())),
+            slack_team_id: Some(Some(ext_team)),
+            slack_user_id: Some(Some(ext_user)),
+            slack_email: Some(Some(admin_email.clone())),
+            ..PrincipalWrite::default()
+        },
+        fixture.user_id,
+    )
+    .await
+    .unwrap();
+    assert!(was_new);
+    assert_eq!(ext_view.row.kind, "external_slack_user");
+    assert_eq!(ext_view.row.console_user_id, None);
+
+    // Home-team user upsert links to the matching active Console user.
+    let foreign_id = fixture.name("dm-link");
     let (view, was_new) = upsert_principal(
         &fixture.pool,
         &foreign_id,
         &PrincipalWrite {
-            kind: Some(Some("slack_dm".to_owned())),
+            kind: Some(Some("user".to_owned())),
+            slack_team_id: Some(Some(home_team.clone())),
+            slack_user_id: Some(Some(slack_user.clone())),
             slack_email: Some(Some(admin_email.clone())),
             ..PrincipalWrite::default()
         },
@@ -273,67 +325,44 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
     assert!(was_new);
     assert_eq!(view.row.console_user_id, Some(fixture.user_id));
 
-    // An omitted email never re-runs the lookup, so the link survives.
-    let (view, _) = upsert_principal(
+    // A Slack-only home-team user with no existing Console account gets an
+    // active users row + user_identities row auto-provisioned.
+    let (slack_only_view, was_new) = upsert_principal(
         &fixture.pool,
-        &foreign_id,
+        &fixture.name("slack-only"),
         &PrincipalWrite {
-            name: Some(Some("Renamed".to_owned())),
+            kind: Some(Some("user".to_owned())),
+            name: Some(Some("Ada".to_owned())),
+            slack_team_id: Some(Some(home_team.clone())),
+            slack_user_id: Some(Some(slack_only_user.clone())),
+            slack_email: Some(Some(slack_only_email.clone())),
             ..PrincipalWrite::default()
         },
         fixture.user_id,
     )
     .await
     .unwrap();
-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
+    assert!(was_new);
+    let auto_user_id = slack_only_view
+        .row
+        .console_user_id
+        .expect("home-team Slack-only user should auto-provision a users row");
+    let (email, name, status, admin): (String, Option<String>, String, bool) =
+        sqlx::query_as("SELECT email, name, status, admin FROM users WHERE id = $1")
+            .bind(auto_user_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(email, slack_only_email);
+    assert_eq!(name.as_deref(), Some("Ada"));
+    assert_eq!(status, "active");
+    assert!(!admin);
 
-    // A supplied email with no matching Console user clears the previous link.
-    let (view, _) = upsert_principal(
+    // Clearing console_user_id on a `user` principal is rejected by invariant validation.
+    let dm_oid = centaur_console_db::oid("prn", view.row.id);
+    let err = upsert_principal(
         &fixture.pool,
-        &foreign_id,
-        &PrincipalWrite {
-            slack_email: Some(Some(unmatched_email.clone())),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert_eq!(view.row.console_user_id, None);
-
-    // A supplied matching email links again.
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
-        &PrincipalWrite {
-            slack_email: Some(Some(admin_email.clone())),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
-
-    // An explicit null (or blank) email is blank, so it keeps the link.
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
-        &PrincipalWrite {
-            slack_email: Some(None),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
-
-    // A direct console_user_id still sets and clears the link when no email is
-    // supplied; the email lookup never runs in that case.
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
+        &dm_oid,
         &PrincipalWrite {
             console_user_id: Some(None),
             ..PrincipalWrite::default()
@@ -341,27 +370,16 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
         fixture.user_id,
     )
     .await
-    .unwrap();
-    assert_eq!(view.row.console_user_id, None);
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
-        &PrincipalWrite {
-            console_user_id: Some(Some(fixture.user_id)),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
+    .unwrap_err();
+    assert_eq!(keys(err), ["console_user_id"]);
 
-    // Only a `slack_dm` principal has the Slack email bridge.
-    let (view, was_new) = upsert_principal(
+    // Only a `user` principal has the Slack email bridge.
+    let (ch_view, was_new) = upsert_principal(
         &fixture.pool,
         &fixture.name("channel-link"),
         &PrincipalWrite {
             kind: Some(Some("slack_channel".to_owned())),
+            slack_team_id: Some(Some(home_team.clone())),
             slack_email: Some(Some(admin_email)),
             ..PrincipalWrite::default()
         },
@@ -370,9 +388,26 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
     .await
     .unwrap();
     assert!(was_new);
-    assert_eq!(view.row.console_user_id, None);
+    assert_eq!(ch_view.row.console_user_id, None);
 
+    // Clean up extra rows created by this test.
+    sqlx::query("DELETE FROM user_identities WHERE user_id IN ($1, $2)")
+        .bind(fixture.user_id)
+        .bind(auto_user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM slack_bot_channels WHERE team_id = $1")
+        .bind(&home_team)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
     fixture.cleanup().await;
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(auto_user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -585,5 +620,106 @@ async fn concurrent_first_upserts_of_one_foreign_id_all_succeed() {
     }
     assert_eq!(created, 1, "exactly one upsert creates the role");
 
+    fixture.cleanup().await;
+}
+
+/// Google Chat principals share their person's `console_user_id`, but only the
+/// `user` principal carries every connection that person made. A Chat principal
+/// matches on its own Google account and emails.
+#[tokio::test]
+async fn a_linked_google_chat_principal_gets_only_its_own_accounts_connections() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let chat_email = format!("chat-{}@example.com", fixture.unique);
+    let mut secrets = Vec::new();
+    for (label, email) in [
+        (
+            "personal",
+            format!("personal-{}@example.net", fixture.unique),
+        ),
+        ("own", chat_email.clone()),
+        (
+            "console",
+            format!("validation-{}@example.com", fixture.unique),
+        ),
+    ] {
+        let secret: i64 = sqlx::query_scalar(
+            "WITH app AS ( \
+                 INSERT INTO oauth_apps (client_id, slug, provider, created_by_id, created_at, updated_at) \
+                 VALUES ($1, $1, 'google', $2, now(), now()) RETURNING id \
+             ), credential AS ( \
+                 INSERT INTO broker_credentials (foreign_id, token_endpoint, oauth_app_id, provider_subject, \
+                     provider_email, created_by_id, created_at, updated_at) \
+                 SELECT $1, 'https://oauth.example.com/token', id, $1, $3, $2, now(), now() FROM app RETURNING id \
+             ) \
+             INSERT INTO static_secrets (foreign_id, name, broker_credential_id, created_at, updated_at) \
+             SELECT $1, $1, id, now(), now() FROM credential RETURNING id",
+        )
+        .bind(fixture.name(label))
+        .bind(fixture.user_id)
+        .bind(email)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        secrets.push(secret);
+    }
+
+    for (kind, expected) in [
+        ("gchat_user", vec![secrets[1]]),
+        ("gchat_dm", vec![secrets[1]]),
+        ("user", secrets.clone()),
+    ] {
+        let labels = if kind == "user" {
+            serde_json::Map::new()
+        } else {
+            serde_json::Map::from_iter([("google_email".to_owned(), chat_email.clone().into())])
+        };
+        let (view, _) = upsert_principal(
+            &fixture.pool,
+            &fixture.name(kind),
+            &PrincipalWrite {
+                kind: Some(Some(kind.to_owned())),
+                console_user_id: Some(Some(fixture.user_id)),
+                labels: Some(labels),
+                ..PrincipalWrite::default()
+            },
+            fixture.user_id,
+        )
+        .await
+        .unwrap();
+        let granted: Vec<i64> = sqlx::query_scalar(
+            "SELECT static_secret_id FROM grants WHERE principal_id = $1 ORDER BY static_secret_id",
+        )
+        .bind(view.row.id)
+        .fetch_all(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(granted, expected, "{kind}");
+        if kind != "user" {
+            assert_eq!(
+                view.row.labels["google_subject"],
+                serde_json::json!(fixture.name("own"))
+            );
+        }
+    }
+
+    for sql in [
+        "DELETE FROM grants WHERE static_secret_id = ANY($1)",
+        "WITH gone AS (DELETE FROM static_secrets WHERE id = ANY($1) RETURNING broker_credential_id), \
+         credentials AS (DELETE FROM broker_credentials WHERE id IN (SELECT broker_credential_id FROM gone) RETURNING 1) \
+         SELECT count(*) FROM credentials",
+    ] {
+        sqlx::query(sql)
+            .bind(&secrets)
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("DELETE FROM oauth_apps WHERE created_by_id = $1")
+        .bind(fixture.user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
     fixture.cleanup().await;
 }

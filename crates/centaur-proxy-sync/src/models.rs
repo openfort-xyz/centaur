@@ -45,7 +45,7 @@ pub(crate) struct ProxyRecord {
     pub(crate) fallback_principal_id: Option<i64>,
     pub(crate) requester_principal_id: Option<i64>,
     /// Named Slack bot turns never receive `console.delegate` even when the
-    /// primary principal is a linked Console admin's `slack_dm`.
+    /// primary principal is a linked Console admin's `user` principal on a Slack DM.
     pub(crate) suppress_console_delegate: bool,
     /// True only when the verified Code Mode turn token came from a workflow-
     /// owned execution (`wf:` thread key), so interactive Slack turns with a
@@ -112,17 +112,21 @@ impl ProxyRecord {
             == Some("codemode")
     }
 
-    /// The same rule api-rs re-checks live: a Slack DM in the bot's home
-    /// workspace, or a verified Google Chat delegate, linked to an active
-    /// Console admin may act as that admin on the Console API. Named Slack
-    /// bots never receive `console.delegate`.
+    /// The same rule api-rs re-checks live: a default-bot Slack DM in the bot's
+    /// home workspace, or a verified Google Chat delegate, linked to an active
+    /// Console admin may act as that admin on the Console API. MCP,
+    /// scheduled-task, channel, and named-bot turns never receive
+    /// `console.delegate`.
     pub(crate) fn console_delegate(&self) -> bool {
+        let slack_dm = self.id == 0
+            || self.labels.get("centaur.slack_dm").and_then(Value::as_str) == Some("true");
         !self.suppress_console_delegate
             && self.fallback_principal_id.is_none()
             && self.console_user_admin
             && self.console_user_status.as_deref() == Some("active")
             && (self.google_chat_delegate
-                || (self.principal_field("kind").as_str() == Some("slack_dm")
+                || (slack_dm
+                    && self.principal_field("kind").as_str() == Some("user")
                     && self.slack_bot_home_team))
     }
 }
@@ -161,7 +165,7 @@ mod tests {
             principal_assigned_at: None,
             requester_principal_assigned_at: None,
             principal_cache_version: None,
-            principal: Some(json!({ "id": 11, "kind": "slack_dm" })),
+            principal: Some(json!({ "id": 11, "kind": "user" })),
             console_user_email: Some("admin@example.com".to_owned()),
             actor_email: Some("admin@example.com".to_owned()),
             console_user_id: Some(1),

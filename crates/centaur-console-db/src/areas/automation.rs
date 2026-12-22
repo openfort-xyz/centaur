@@ -20,8 +20,7 @@ use crate::{
     google_chat_permissions::{self, DmPermission, SpacePermission},
     model::{self, ConsoleModel},
     scheduled_tasks::{
-        GoogleChatDestination, console_user_foreign_id, google_chat_addresses,
-        google_chat_delivery, google_chat_send_spaces,
+        GoogleChatDestination, google_chat_addresses, google_chat_delivery, google_chat_send_spaces,
     },
     validation::{ValidateFields, Validation, rules},
     write,
@@ -891,16 +890,7 @@ pub(crate) async fn slack_policy(
     for (subject, team_id) in rows {
         candidates.push((subject, team_id.unwrap_or_default()));
     }
-    let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT slack_user_id, slack_team_id FROM principals \
-         WHERE kind = 'console_user' AND console_user_id = $1",
-    )
-    .bind(user_id)
-    .fetch_all(&mut *connection)
-    .await?;
-    for (subject, team_id) in rows {
-        candidates.push((subject.unwrap_or_default(), team_id.unwrap_or_default()));
-    }
+
     let rows: Vec<(Option<String>, Value, Value)> = sqlx::query_as(
         "SELECT broker_credentials.provider_subject, broker_credentials.labels, \
                 oauth_apps.labels AS app_labels \
@@ -973,9 +963,23 @@ pub async fn google_chat_direct_message(pool: &PgPool, author_id: i64) -> Result
         .next())
 }
 
-pub async fn google_chat_spaces(pool: &PgPool, author_email: &str) -> Result<Vec<String>> {
+pub async fn google_chat_spaces(pool: &PgPool, author_id: i64) -> Result<Vec<String>> {
     let mut conn = pool.acquire().await?;
-    google_chat_send_spaces(&mut conn, &console_user_foreign_id(author_email)).await
+    match user_principal_id(&mut conn, author_id).await? {
+        Some(principal_id) => google_chat_send_spaces(&mut conn, principal_id).await,
+        None => Ok(Vec::new()),
+    }
+}
+
+async fn user_principal_id(conn: &mut PgConnection, user_id: i64) -> Result<Option<i64>> {
+    Ok(
+        sqlx::query_scalar(
+            "SELECT id FROM principals WHERE kind = 'user' AND console_user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(conn)
+        .await?,
+    )
 }
 
 pub async fn slack_delivery_available(pool: &PgPool, direct_message: Option<&str>) -> Result<bool> {
@@ -1007,18 +1011,13 @@ async fn delivery_destination_available(
         let TaskOwner::Author(author_id) = owner else {
             return Ok(false);
         };
-        let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
-            .bind(author_id)
-            .fetch_one(&mut *connection)
-            .await?;
-        return Ok(google_chat_delivery(
-            connection,
-            author_id,
-            &console_user_foreign_id(&email),
-            &destination,
-        )
-        .await?
-        .is_some());
+        // The author's first task is checked before their principal exists.
+        let principal_id = user_principal_id(connection, author_id).await?;
+        return Ok(
+            google_chat_delivery(connection, author_id, principal_id, &destination)
+                .await?
+                .is_some(),
+        );
     }
     let destination = destination.trim().to_uppercase();
     match owner {
@@ -3320,28 +3319,13 @@ pub async fn apply_personal_ssh_key_grants(pool: &PgPool, user_id: i64) -> Resul
     let Some(key_id) = key_id else {
         return Ok(0);
     };
-    // `owned_principals`: one OR relation over the caller's Console principal
-    // and the Slack DM that provably is the caller.
-    let principal_ids: Vec<i64> =
-        if let Some((subject, team_id)) = unambiguous_slack_identity(&mut tx, user_id).await? {
-            sqlx::query_scalar(
-                "SELECT id FROM principals WHERE \
-                 (kind = 'console_user' AND console_user_id = $1) OR \
-                 (kind = 'slack_dm' AND slack_user_id = $2 AND slack_team_id = $3)",
-            )
-            .bind(user_id)
-            .bind(&subject)
-            .bind(&team_id)
-            .fetch_all(&mut *tx)
-            .await?
-        } else {
-            sqlx::query_scalar(
-                "SELECT id FROM principals WHERE kind = 'console_user' AND console_user_id = $1",
-            )
-            .bind(user_id)
-            .fetch_all(&mut *tx)
-            .await?
-        };
+    // One unified `user` principal per Console user.
+    let principal_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM principals WHERE kind = 'user' AND console_user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?;
     let mut granted = 0;
     for principal_id in principal_ids {
         let inserted = sqlx::query(
@@ -3365,42 +3349,6 @@ pub async fn apply_personal_ssh_key_grants(pool: &PgPool, user_id: i64) -> Resul
     Ok(granted)
 }
 
-/// `UserIdentity.unambiguous_slack_identity`: the user's one verified Slack
-/// identity, when it looks like a Slack user/team pair.
-async fn unambiguous_slack_identity(
-    executor: &mut PgConnection,
-    user_id: i64,
-) -> Result<Option<(String, String)>> {
-    let pairs: Vec<(String, String)> = sqlx::query_as(
-        "SELECT DISTINCT subject, team_id FROM user_identities \
-         WHERE user_id = $1 AND provider = 'slack' \
-           AND subject <> '' AND team_id IS NOT NULL AND team_id <> '' \
-         ORDER BY subject, team_id",
-    )
-    .bind(user_id)
-    .fetch_all(&mut *executor)
-    .await?;
-    if pairs.len() != 1 {
-        return Ok(None);
-    }
-    let (subject, team_id) = pairs.into_iter().next().unwrap_or_default();
-    if !slack_id(&subject, "UW") || !slack_id(&team_id, "TE") {
-        return Ok(None);
-    }
-    Ok(Some((subject, team_id)))
-}
-
-/// The user-id and team-id formats.
-fn slack_id(value: &str, prefixes: &str) -> bool {
-    let mut characters = value.chars();
-    let Some(first) = characters.next() else {
-        return false;
-    };
-    prefixes.contains(first)
-        && value.len() >= 9
-        && characters.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-}
-
 // ---------------------------------------------------------------------------
 // Sandbox permissions
 // ---------------------------------------------------------------------------
@@ -3413,6 +3361,7 @@ pub struct SandboxPrincipal {
     pub foreign_id: Option<String>,
     pub name: Option<String>,
     pub kind: String,
+    pub slack_team_id: Option<String>,
     pub sandbox_repo_cache: String,
     pub sandbox_observability_enabled: bool,
     pub sandbox_sessions_read_enabled: bool,
@@ -3474,10 +3423,17 @@ pub async fn sandbox_permissions(
     principal_id: i64,
 ) -> Result<Option<SandboxPermissions>> {
     let Some(principal) = sqlx::query_as(
-        "SELECT id, foreign_id, name, kind, sandbox_repo_cache, \
-                sandbox_observability_enabled, sandbox_sessions_read_enabled, \
-                sandbox_workflows_read_enabled, sandbox_workflows_write_enabled \
-         FROM principals WHERE id = $1",
+        "SELECT p.id, p.foreign_id, p.name, p.kind, \
+                COALESCE( \
+                    NULLIF(btrim(p.slack_team_id), ''), \
+                    (SELECT NULLIF(btrim(ui.team_id), '') FROM user_identities ui \
+                     WHERE ui.user_id = p.console_user_id AND ui.provider = 'slack' \
+                     ORDER BY ui.email_verified DESC, ui.id ASC LIMIT 1) \
+                ) AS slack_team_id, \
+                p.sandbox_repo_cache, \
+                p.sandbox_observability_enabled, p.sandbox_sessions_read_enabled, \
+                p.sandbox_workflows_read_enabled, p.sandbox_workflows_write_enabled \
+         FROM principals p WHERE p.id = $1",
     )
     .bind(principal_id)
     .fetch_optional(pool)

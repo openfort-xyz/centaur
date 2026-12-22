@@ -30,7 +30,7 @@ use thiserror::Error;
 use crate::models::PrincipalInput;
 use crate::util::{managed_labels, slugify};
 
-const SLACK_DM_KIND: &str = "slack_dm";
+const USER_KIND: &str = "user";
 const SLACK_CHANNEL_KIND: &str = "slack_channel";
 /// Google Chat principals key on the space, so — unlike Slack, where a ``D``
 /// conversation id marks a DM — the thread key alone cannot say whether the
@@ -452,11 +452,11 @@ fn email_digest(email: &str) -> String {
 /// happened to land.
 fn slack_user_principal(user: &str, team: &str, display_name: Option<&str>) -> PrincipalRef {
     PrincipalRef {
-        foreign_id: format!("slack-user-{}-{}", slugify(team), slugify(user)),
+        foreign_id: format!("user-{}-{}", slugify(team), slugify(user)),
         name: display_name
-            .map(|name| format!("Slack DM @{name}"))
+            .map(str::to_owned)
             .unwrap_or_else(|| format!("Slack User {user} (team {team})")),
-        kind: Some(SLACK_DM_KIND.to_owned()),
+        kind: Some(USER_KIND.to_owned()),
         slack_user_id: Some(user.to_owned()),
         slack_channel_id: None,
         slack_team_id: Some(team.to_owned()),
@@ -618,11 +618,11 @@ mod tests {
     #[test]
     fn dm_with_user_keys_on_the_user() {
         let principal = derive_principal("slack:T123:D0420:1780000000.0001", Some("U07ABC"), None);
-        assert_eq!(principal.foreign_id, "slack-user-t123-u07abc");
+        assert_eq!(principal.foreign_id, "user-t123-u07abc");
         assert_eq!(principal.name, "Slack User U07ABC (team T123)");
         assert_eq!(principal.slack_user_id.as_deref(), Some("U07ABC"));
         assert_eq!(principal.slack_team_id.as_deref(), Some("T123"));
-        assert_eq!(principal.kind.as_deref(), Some("slack_dm"));
+        assert_eq!(principal.kind.as_deref(), Some("user"));
         assert!(principal.labels.is_empty());
     }
 
@@ -634,11 +634,11 @@ mod tests {
             Some("T123"),
             Some("Alice"),
         );
-        assert_eq!(principal.foreign_id, "slack-user-t123-u07abc");
-        assert_eq!(principal.name, "Slack DM @Alice");
+        assert_eq!(principal.foreign_id, "user-t123-u07abc");
+        assert_eq!(principal.name, "Alice");
         assert_eq!(principal.slack_user_id.as_deref(), Some("U07ABC"));
         assert_eq!(principal.slack_team_id.as_deref(), Some("T123"));
-        assert_eq!(principal.kind.as_deref(), Some("slack_dm"));
+        assert_eq!(principal.kind.as_deref(), Some("user"));
     }
 
     #[test]
@@ -685,7 +685,7 @@ mod tests {
     #[test]
     fn team_id_is_folded_into_the_dm_user_key() {
         let principal = derive_principal("slack:T123:D9:ts", Some("U07ABC"), None);
-        assert_eq!(principal.foreign_id, "slack-user-t123-u07abc");
+        assert_eq!(principal.foreign_id, "user-t123-u07abc");
         assert_eq!(principal.name, "Slack User U07ABC (team T123)");
     }
 
@@ -697,8 +697,8 @@ mod tests {
             Some("T123"),
             Some("Ada Lovelace"),
         );
-        assert_eq!(principal.foreign_id, "slack-user-t123-u07abc");
-        assert_eq!(principal.name, "Slack DM @Ada Lovelace");
+        assert_eq!(principal.foreign_id, "user-t123-u07abc");
+        assert_eq!(principal.name, "Ada Lovelace");
         assert_eq!(principal.slack_team_id.as_deref(), Some("T123"));
         assert_eq!(principal.slack_user_id.as_deref(), Some("U07ABC"));
     }
@@ -726,7 +726,7 @@ mod tests {
             Some("T_FROM_METADATA"),
             None,
         );
-        assert_eq!(principal.foreign_id, "slack-user-t-from-key-u07abc");
+        assert_eq!(principal.foreign_id, "user-t-from-key-u07abc");
         assert_eq!(principal.slack_team_id.as_deref(), Some("T_FROM_KEY"));
     }
 
@@ -769,8 +769,8 @@ mod tests {
     fn conversation_name_overrides_the_dm_display_name() {
         let principal =
             derive_principal("slack:T123:D0420:ts", Some("U07ABC"), Some("Ada Lovelace"));
-        assert_eq!(principal.foreign_id, "slack-user-t123-u07abc");
-        assert_eq!(principal.name, "Slack DM @Ada Lovelace");
+        assert_eq!(principal.foreign_id, "user-t123-u07abc");
+        assert_eq!(principal.name, "Ada Lovelace");
     }
 
     #[test]
@@ -927,9 +927,9 @@ mod tests {
             Some("Ada Lovelace"),
         )
         .unwrap();
-        assert_eq!(principal.foreign_id, "slack-user-t123-u07abc");
-        assert_eq!(principal.name, "Slack DM @Ada Lovelace");
-        assert_eq!(principal.kind.as_deref(), Some("slack_dm"));
+        assert_eq!(principal.foreign_id, "user-t123-u07abc");
+        assert_eq!(principal.name, "Ada Lovelace");
+        assert_eq!(principal.kind.as_deref(), Some("user"));
         assert_eq!(principal.slack_user_id.as_deref(), Some("U07ABC"));
         assert_eq!(principal.slack_team_id.as_deref(), Some("T123"));
         assert!(principal.labels.is_empty());
@@ -1130,7 +1130,7 @@ mod tests {
     #[test]
     fn requester_teamless_thread_key_uses_verified_team() {
         let principal = derive_slack_requester_principal("chat:C123:ts", "U1", "T9", None).unwrap();
-        assert_eq!(principal.foreign_id, "slack-user-t9-u1");
+        assert_eq!(principal.foreign_id, "user-t9-u1");
         assert_eq!(principal.slack_team_id.as_deref(), Some("T9"));
     }
 
@@ -1143,7 +1143,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(principal.foreign_id, "slack-user-t-from-metadata-u1");
+        assert_eq!(principal.foreign_id, "user-t-from-metadata-u1");
         assert_eq!(principal.slack_team_id.as_deref(), Some("T_FROM_METADATA"));
     }
 

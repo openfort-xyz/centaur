@@ -15,7 +15,7 @@ use std::{
 
 use centaur_console_db::{
     oid,
-    scheduled_tasks::{self, ManualRun, Outcome, RunRequest, StartError, console_user_foreign_id},
+    scheduled_tasks::{self, ManualRun, Outcome, RunRequest, StartError},
 };
 use chrono::{DateTime, Utc};
 use serde_json::json;
@@ -38,7 +38,6 @@ struct Fixture {
     admin_pool: PgPool,
     unique: String,
     author: i64,
-    author_email: String,
     _serial: tokio::sync::MutexGuard<'static, ()>,
 }
 
@@ -73,7 +72,6 @@ impl Fixture {
             admin_pool,
             unique,
             author,
-            author_email,
             _serial: serial,
         };
         Some(fixture)
@@ -84,16 +82,15 @@ impl Fixture {
         format!("{prefix}{}", self.unique.to_uppercase())
     }
 
-    async fn author_principal(&self) {
-        sqlx::query(
-            "INSERT INTO principals (foreign_id, name, kind, console_user_id, labels, created_by_id, created_at, updated_at) \
-             VALUES ($1, 'Author', 'console_user', $2, '{}', $2, now(), now())",
+    async fn author_principal(&self) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO principals (name, kind, console_user_id, labels, created_by_id, created_at, updated_at) \
+             VALUES ('Author', 'user', $1, '{}', $1, now(), now()) RETURNING id",
         )
-        .bind(console_user_foreign_id(&self.author_email))
         .bind(self.author)
-        .execute(&self.admin_pool)
+        .fetch_one(&self.admin_pool)
         .await
-        .unwrap();
+        .unwrap()
     }
 
     async fn slack_identity(&self) {
@@ -246,7 +243,7 @@ async fn runs_a_due_task_once_and_advances_its_schedule() {
     let Some(fixture) = Fixture::new().await else {
         return;
     };
-    fixture.author_principal().await;
+    let principal_id = fixture.author_principal().await;
     fixture.slack_identity().await;
     let channel = fixture.slack_id('C');
     fixture.bot_channel(&channel, false, &[]).await;
@@ -284,7 +281,7 @@ async fn runs_a_due_task_once_and_advances_its_schedule() {
         request.input,
         json!({
             "prompt": "Summarize open incidents.",
-            "principal": console_user_foreign_id(&fixture.author_email),
+            "principal": oid("prn", principal_id),
             "channel": channel,
             "slack_user_id": fixture.slack_id('U'),
             "scheduled_task_id": oid("tsk", task),
@@ -656,7 +653,7 @@ async fn google_chat_tasks_run_as_their_author_with_a_current_grant() {
     let Some(fixture) = Fixture::new().await else {
         return;
     };
-    fixture.author_principal().await;
+    let author_principal = fixture.author_principal().await;
     let renamed = format!("renamed-{}@example.com", fixture.unique);
     sqlx::query(
         "INSERT INTO user_identities (provider, subject, email, email_verified, user_id, created_at, updated_at) \
@@ -680,7 +677,7 @@ async fn google_chat_tasks_run_as_their_author_with_a_current_grant() {
     let dm_task = fixture
         .task(
             Owner::Author,
-            &fixture.author_email.to_uppercase(),
+            &format!("AUTHOR-{}@EXAMPLE.COM", fixture.unique.to_uppercase()),
             Some("0 * * * *"),
             Some("2026-08-19T12:00:00Z"),
         )
@@ -715,7 +712,7 @@ async fn google_chat_tasks_run_as_their_author_with_a_current_grant() {
         dm.input,
         json!({
             "prompt": "Summarize open incidents.",
-            "principal": console_user_foreign_id(&fixture.author_email),
+            "principal": oid("prn", author_principal),
             "channel": renamed,
             "author_email": renamed,
             "scheduled_task_id": oid("tsk", dm_task),
@@ -735,9 +732,9 @@ async fn google_chat_tasks_run_as_their_author_with_a_current_grant() {
     .unwrap();
     sqlx::query(
         "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
-         SELECT id, $2, now(), now() FROM principals WHERE foreign_id = $1",
+         VALUES ($1, $2, now(), now())",
     )
-    .bind(console_user_foreign_id(&fixture.author_email))
+    .bind(author_principal)
     .bind(role)
     .execute(&fixture.admin_pool)
     .await
