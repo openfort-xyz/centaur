@@ -68,7 +68,7 @@ const PROVIDER_FLAGS: Record<string, { provider: string; harnessType: string }> 
 const CLAUDE_MODEL_ALIASES: Record<string, string> = {
   fable: 'claude-fable-5-1',
   haiku: 'claude-haiku-5-5',
-  opus: 'claude-opus-5-5',
+  opus: 'claude-opus-5-6',
   sonnet: 'claude-sonnet-5-5'
 }
 
@@ -270,6 +270,7 @@ export const STRATEGY_MODEL_HARNESSES: Record<string, string> = {
   'claude-opus-5': 'claudecode',
   'claude-opus-5-fast': 'claudecode',
   'claude-opus-5-5': 'claudecode',
+  'claude-opus-5-6': 'claudecode',
   'claude-sonnet-4-6': 'claudecode',
   'claude-sonnet-5': 'claudecode',
   'claude-sonnet-5-5': 'claudecode',

@@ -93,7 +93,7 @@ describe('createOpenAiMessageOverridesStrategy', () => {
     for (const model of [
       'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-terra',
       'claude-fable-5-1', 'claude-fable-5', 'claude-sonnet-5-5', 'claude-haiku-5-5',
-      'claude-opus-5-5', 'claude-opus-5', 'claude-opus-5-fast'
+      'claude-opus-5-6', 'claude-opus-5-5', 'claude-opus-5', 'claude-opus-5-fast'
     ]) expect(values).toContain(model)
   })
 
@@ -105,6 +105,8 @@ describe('createOpenAiMessageOverridesStrategy', () => {
       ['claude-fable-5-1', 'claudecode'],
       ['claude-sonnet-5-5', 'claudecode'],
       ['claude-haiku-5-5', 'claudecode'],
+      ['claude-opus-5-6', 'claudecode'],
+      ['claude-opus-5-5', 'claudecode'],
       ['claude-opus-4-7', 'claudecode'],
       ['claude-opus-5-fast', 'claudecode']
     ] as const) {
