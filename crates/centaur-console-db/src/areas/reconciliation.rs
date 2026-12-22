@@ -85,6 +85,13 @@ struct Principal {
 }
 
 impl Principal {
+    /// The Console user whose own connections this principal carries. Google
+    /// Chat principals share the `console_user_id` link but stand for one Chat
+    /// account, so they match on that account's subject and emails only.
+    fn connection_user_id(&self) -> Option<i64> {
+        self.console_user_id.filter(|_| self.kind == USER_KIND)
+    }
+
     fn user_principal(&self) -> bool {
         if self.kind == USER_KIND {
             return true;
@@ -180,7 +187,7 @@ async fn principal_emails(conn: &mut PgConnection, principal: &Principal) -> Res
     if let Some(email) = normalize(principal.slack_email.as_deref()) {
         emails.push(email);
     }
-    if let Some(user_id) = principal.console_user_id {
+    if let Some(user_id) = principal.connection_user_id() {
         let rows: Vec<(Option<String>,)> = sqlx::query_as(
             "SELECT email FROM (SELECT email FROM users WHERE id = $1 \
              UNION SELECT email FROM user_identities WHERE user_id = $1 AND email_verified) emails",
@@ -204,9 +211,7 @@ async fn slack_team_matches(
     credential: &Credential,
 ) -> Result<bool> {
     let credential_team = credential.team();
-    if principal.kind == USER_KIND
-        && let Some(user_id) = principal.console_user_id
-    {
+    if let Some(user_id) = principal.connection_user_id() {
         let teams: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT lower(btrim(team_id)) FROM user_identities \
              WHERE user_id = $1 AND provider = 'slack' \
@@ -243,7 +248,8 @@ async fn matching_credential(
     {
         return Ok(false);
     }
-    if principal.console_user_id.is_some() && credential.created_by_id == principal.console_user_id
+    if principal.connection_user_id().is_some()
+        && credential.created_by_id == principal.connection_user_id()
     {
         return Ok(true);
     }
@@ -267,7 +273,7 @@ async fn connection_owner_for(
     let Some(owner_id) = credential.created_by_id else {
         return Ok(false);
     };
-    if principal.kind != USER_KIND || principal.console_user_id != Some(owner_id) {
+    if principal.connection_user_id() != Some(owner_id) {
         return Ok(false);
     }
     let active: Option<bool> =

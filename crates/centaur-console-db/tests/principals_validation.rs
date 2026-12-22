@@ -622,3 +622,104 @@ async fn concurrent_first_upserts_of_one_foreign_id_all_succeed() {
 
     fixture.cleanup().await;
 }
+
+/// Google Chat principals share their person's `console_user_id`, but only the
+/// `user` principal carries every connection that person made. A Chat principal
+/// matches on its own Google account and emails.
+#[tokio::test]
+async fn a_linked_google_chat_principal_gets_only_its_own_accounts_connections() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let chat_email = format!("chat-{}@example.com", fixture.unique);
+    let mut secrets = Vec::new();
+    for (label, email) in [
+        (
+            "personal",
+            format!("personal-{}@example.net", fixture.unique),
+        ),
+        ("own", chat_email.clone()),
+        (
+            "console",
+            format!("validation-{}@example.com", fixture.unique),
+        ),
+    ] {
+        let secret: i64 = sqlx::query_scalar(
+            "WITH app AS ( \
+                 INSERT INTO oauth_apps (client_id, slug, provider, created_by_id, created_at, updated_at) \
+                 VALUES ($1, $1, 'google', $2, now(), now()) RETURNING id \
+             ), credential AS ( \
+                 INSERT INTO broker_credentials (foreign_id, token_endpoint, oauth_app_id, provider_subject, \
+                     provider_email, created_by_id, created_at, updated_at) \
+                 SELECT $1, 'https://oauth.example.com/token', id, $1, $3, $2, now(), now() FROM app RETURNING id \
+             ) \
+             INSERT INTO static_secrets (foreign_id, name, broker_credential_id, created_at, updated_at) \
+             SELECT $1, $1, id, now(), now() FROM credential RETURNING id",
+        )
+        .bind(fixture.name(label))
+        .bind(fixture.user_id)
+        .bind(email)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        secrets.push(secret);
+    }
+
+    for (kind, expected) in [
+        ("gchat_user", vec![secrets[1]]),
+        ("gchat_dm", vec![secrets[1]]),
+        ("user", secrets.clone()),
+    ] {
+        let labels = if kind == "user" {
+            serde_json::Map::new()
+        } else {
+            serde_json::Map::from_iter([("google_email".to_owned(), chat_email.clone().into())])
+        };
+        let (view, _) = upsert_principal(
+            &fixture.pool,
+            &fixture.name(kind),
+            &PrincipalWrite {
+                kind: Some(Some(kind.to_owned())),
+                console_user_id: Some(Some(fixture.user_id)),
+                labels: Some(labels),
+                ..PrincipalWrite::default()
+            },
+            fixture.user_id,
+        )
+        .await
+        .unwrap();
+        let granted: Vec<i64> = sqlx::query_scalar(
+            "SELECT static_secret_id FROM grants WHERE principal_id = $1 ORDER BY static_secret_id",
+        )
+        .bind(view.row.id)
+        .fetch_all(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(granted, expected, "{kind}");
+        if kind != "user" {
+            assert_eq!(
+                view.row.labels["google_subject"],
+                serde_json::json!(fixture.name("own"))
+            );
+        }
+    }
+
+    for sql in [
+        "DELETE FROM grants WHERE static_secret_id = ANY($1)",
+        "WITH gone AS (DELETE FROM static_secrets WHERE id = ANY($1) RETURNING broker_credential_id), \
+         credentials AS (DELETE FROM broker_credentials WHERE id IN (SELECT broker_credential_id FROM gone) RETURNING 1) \
+         SELECT count(*) FROM credentials",
+    ] {
+        sqlx::query(sql)
+            .bind(&secrets)
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("DELETE FROM oauth_apps WHERE created_by_id = $1")
+        .bind(fixture.user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}
