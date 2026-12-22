@@ -155,14 +155,23 @@ preceding gate to pass on the same evidence identifier.
 
 ## Upstream sync windows
 
-### 2026-12-22 — focused port, upstream `8e9b4ed4`
+### 2026-12-22 — 10 upstream commits, `9726372e..cc8ce2e1`
+
+Conflicts: upstream #2469 merges `console_user` and `slack_dm` into one `user`
+principal per Console user. `gchat_dm` and `gchat_user` principals share their
+person's `console_user_id` and stay separate rows, so the fork's copy of the
+migration (`0016_unify_user_principals`, upstream `0013`) skips them, moves Google
+Chat permissions when it merges two Console principals, and makes only `user` rows
+unique per Console user. Queries that look up a person's Console principal add
+`kind = 'user'`. Console delegation keeps the fork's Google Chat DM rule beside
+upstream's Slack DM label check.
 
 | Upstream | Change | Google Chat disposition |
 | --- | --- | --- |
-| #2568 | Opus 5.6 default, aliases, pricing, and `nanocode` revision | **Ported.** Chat's `--opus`, `--model opus`, and natural-language strategy select `claude-opus-5-6`. Explicit Opus 5.5 remains supported. The rest is shared. |
-
-The other upstream commits after `9726372e` wait for the next sync, including the
-`0013_unify_user_principals` migration (#2469).
+| #2568 | Opus 5.6 default, aliases, pricing, and `nanocode` revision | **Ported** in fork #251. |
+| #2469, #2569, #2572 | Unified `user` principals, migration fix, kind filter | **Adapted** as above. Chat tasks find the author's principal by Console user, not by `foreign_id`. |
+| #2558 | Slack custom bots inherit thread proactivity | **Not applicable.** Slack-only transport. |
+| #2559, #2560, #2562, #2564 | Iron-proxy env, LaTeX rendering, Dune connector, user id sequence | **Shared.** |
 
 ### 2026-12-19 — 53 upstream commits, `90dcc1b7..9726372e`
 

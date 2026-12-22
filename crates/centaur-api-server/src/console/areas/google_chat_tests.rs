@@ -322,7 +322,7 @@ async fn google_chat_permission_router_preserves_verified_dm_delegation_and_live
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE principals SET kind = 'gchat_space' WHERE id = $1")
+    sqlx::query("UPDATE principals SET kind = 'gchat_space', console_user_id = NULL WHERE id = $1")
         .bind(dm.row.id)
         .execute(&pool)
         .await

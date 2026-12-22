@@ -119,7 +119,9 @@ impl SessionRegistrar {
         let mut input = principal.to_principal_input();
         apply_slack_dm_email(thread_key, metadata.slack_user_email, &mut input);
         apply_gchat_identity(thread_key, &metadata, &mut input);
-        let existing = self.merge_existing_labels(&mut input).await?;
+        let existing = self
+            .merge_existing_labels(&mut input, create_if_missing)
+            .await?;
         let slack_permission = session_slack_permission(thread_key, &input, existing.is_some());
         let record = match principal_write(existing, create_if_missing) {
             PrincipalWrite::UseExisting(record) => record,
@@ -186,7 +188,9 @@ impl SessionRegistrar {
                     metadata.get("slack_user_email").and_then(Value::as_str),
                 );
                 self.keep_gchat_user_principal(&mut input).await?;
-                let existing = self.merge_existing_labels(&mut input).await?;
+                let existing = self
+                    .merge_existing_labels(&mut input, create_if_missing)
+                    .await?;
                 match principal_write(existing, create_if_missing) {
                     PrincipalWrite::UseExisting(principal) => Ok(Some(principal)),
                     PrincipalWrite::Upsert => Ok(Some(self.client.upsert_principal(&input).await?)),
@@ -255,11 +259,17 @@ impl SessionRegistrar {
     /// Fold an existing principal's labels under the freshly derived ones so
     /// labels an operator or the console added survive re-registration.
     /// Returns the existing record when one was found.
-    async fn merge_existing_labels(&self, input: &mut PrincipalInput) -> Result<Option<Principal>> {
-        let existing = match self.client.get_principal(&input.foreign_id).await {
-            Ok(existing) => existing,
-            Err(error) if error.is_not_found() => return Ok(None),
-            Err(error) => return Err(error),
+    async fn merge_existing_labels(
+        &self,
+        input: &mut PrincipalInput,
+        allow_email_match: bool,
+    ) -> Result<Option<Principal>> {
+        let Some(existing) = self
+            .client
+            .find_principal_for_input(input, allow_email_match)
+            .await?
+        else {
+            return Ok(None);
         };
         merge_labels(&existing.labels, input);
         Ok(Some(existing))
@@ -777,7 +787,7 @@ mod tests {
         ) else {
             panic!("expected a Slack requester upsert");
         };
-        assert_eq!(principal.foreign_id, "slack-user-t123-u123");
+        assert_eq!(principal.foreign_id, "user-t123-u123");
     }
 
     #[test]
@@ -1003,7 +1013,7 @@ mod tests {
         apply_gchat_identity("slack:T123:D123:1780.1", &parsed, &mut input);
         assert_eq!(input.slack_email.as_deref(), Some("ada@example.com"));
         assert_eq!(input.labels.get("google_email"), None);
-        assert_eq!(input.kind.as_deref(), Some("slack_dm"));
+        assert_eq!(input.kind.as_deref(), Some("user"));
     }
 
     #[test]
