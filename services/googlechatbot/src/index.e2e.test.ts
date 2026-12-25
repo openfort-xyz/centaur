@@ -613,6 +613,25 @@ describe('googlechatbot webhook e2e', () => {
     }
   }, 30_000)
 
+  test('a sweep does not replay work that finished after it was listed', async () => {
+    const state = createMemoryState()
+    await state.connect()
+    const work = obligation({ ackMessageName: 'spaces/AAAA/messages/ANSWER', stage: 'thinking' })
+    await acceptWork(state, work)
+    const get = state.get.bind(state)
+    let reads = 0
+    state.get = async <T>(key: string) => {
+      const value = await get<T>(key)
+      if (key === workKey(work.workId) && ++reads === 1) await state.delete(key)
+      return value
+    }
+
+    createGooglechatbot(loadConfig(CHATBOT_ENV), { state })
+    await waitFor(() => reads === 2)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(mock.calls).toEqual([])
+  })
+
   test('abandoned work replaces its thinking message and frees the thread', async () => {
     const state = createMemoryState()
     await state.connect()

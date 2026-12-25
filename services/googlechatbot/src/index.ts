@@ -1029,7 +1029,10 @@ export async function processWorkObligation(
   initial: GoogleChatWorkObligation,
   source: 'live' | 'recovery'
 ): Promise<void> {
-  const loaded = (await state.get<GoogleChatWorkObligation>(workKey(initial.workId))) ?? initial
+  // The record is deleted when its work finishes, so a caller's copy without one
+  // (a sweep's, read before the turn ended) must not run again.
+  const loaded = await state.get<GoogleChatWorkObligation>(workKey(initial.workId))
+  if (!loaded) return
   const kind = await classifyWork(config, runtime, state, loaded)
   // One lease per obligation: it keeps live and recovery processing of this
   // work exclusive and nothing more. Thread-level ordering lives in the
@@ -1041,7 +1044,8 @@ export async function processWorkObligation(
     return
   }
   try {
-    const work = (await state.get<GoogleChatWorkObligation>(workKey(initial.workId))) ?? loaded
+    const work = await state.get<GoogleChatWorkObligation>(workKey(initial.workId))
+    if (!work) return
     const age = Date.now() - Date.parse(work.acceptedAt)
     if (
       !Number.isFinite(age)
@@ -1179,9 +1183,11 @@ export async function processWorkObligation(
       logWarn('googlechatbot_work_lease_lost', { source, work_id: initial.workId })
       return
     }
-    const work = (await state.get<GoogleChatWorkObligation>(workKey(initial.workId))) ?? initial
-    work.failures += 1
-    await persistWork(state, work).catch(() => undefined)
+    const work = await state.get<GoogleChatWorkObligation>(workKey(initial.workId))
+    if (work) {
+      work.failures += 1
+      await persistWork(state, work).catch(() => undefined)
+    }
     incr('googlechatbot_recovery_total', { outcome: 'failed', source })
     logError('googlechatbot_work_failed', error, { source, work_id: initial.workId })
   } finally {
