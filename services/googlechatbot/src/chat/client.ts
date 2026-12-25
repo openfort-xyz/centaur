@@ -1022,8 +1022,9 @@ export class ChatEdgeClient {
 
     const mimeType = response.headers.get('content-type')?.split(';', 1)[0]?.trim()
     if (
-      isHtmlContentType(mimeType)
-      || (expectedMimeType && mimeType !== expectedMimeType && mimeType !== 'application/octet-stream')
+      expectedMimeType
+        ? mimeType !== expectedMimeType && mimeType !== 'application/octet-stream'
+        : isHtmlContentType(mimeType)
     ) {
       throw new ChatConfigurationError('Google Chat attachment MIME type mismatch')
     }

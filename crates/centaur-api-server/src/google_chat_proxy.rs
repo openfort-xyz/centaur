@@ -885,7 +885,7 @@ fn download_response(
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok());
     let expected_type = metadata.get("contentType").and_then(Value::as_str);
-    if unexpected_html(upstream_type) {
+    if unexpected_html(upstream_type, expected_type) {
         return Err(ApiError::Internal(
             "Google Chat download returned HTML instead of file content".to_owned(),
         ));
@@ -907,13 +907,15 @@ fn download_response(
     Ok(response)
 }
 
-fn unexpected_html(upstream_content_type: Option<&str>) -> bool {
-    upstream_content_type.is_some_and(|value| {
+/// HTML is an error page unless the attachment itself is an HTML file.
+fn unexpected_html(upstream_type: Option<&str>, expected_type: Option<&str>) -> bool {
+    let is_html = |value: &str| {
         value
             .trim_start()
             .to_ascii_lowercase()
             .starts_with("text/html")
-    })
+    };
+    upstream_type.is_some_and(is_html) && !expected_type.is_some_and(is_html)
 }
 
 fn safe_content_type(value: Option<&str>) -> HeaderValue {
@@ -1878,7 +1880,11 @@ mod tests {
                 return Json(json!({
                     "name": format!("spaces/S/messages/M/attachments/{id}"),
                     "contentName": if id == "A" { "../bad\r\nname.pdf" } else { "file.bin" },
-                    "contentType": if id == "A" { "bad\r\nvalue" } else { "image/png" }
+                    "contentType": match id {
+                        "A" => "bad\r\nvalue",
+                        "W" => "text/html",
+                        _ => "image/png",
+                    }
                 }))
                 .into_response();
             }
@@ -1895,7 +1901,7 @@ mod tests {
             if path.contains("/B/") {
                 return ([(header::CONTENT_LENGTH, "5")], Body::from("12345")).into_response();
             }
-            if path.contains("/H/") {
+            if path.contains("/H/") || path.contains("/W/") {
                 return (
                     [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
                     Body::from("<h>"),
@@ -1952,6 +1958,9 @@ mod tests {
             download_call(&app, &token, "H").await.status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+        let web_page = download_call(&app, &token, "W").await;
+        assert_eq!(web_page.status(), StatusCode::OK);
+        assert_eq!(web_page.headers()[header::CONTENT_TYPE], "text/html");
         let error = download_call(&app, &token, "E").await;
         assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = to_bytes(error.into_body(), 4096).await.unwrap();

@@ -831,7 +831,7 @@ describe('ChatEdgeClient conversation resources', () => {
     expect(calls[1]).toEndWith('/spaces/A/messages/M.1/attachments/ATT.1')
   })
 
-  test('rejects HTML and size-mismatched uploaded attachment bodies', async () => {
+  test('rejects unexpected HTML and size-mismatched uploaded attachment bodies', async () => {
     const client = new ChatEdgeClient(loadConfig({}))
     globalThis.fetch = (async () => new Response('<html>error</html>', {
       headers: { 'content-type': 'text/html' }
@@ -839,6 +839,8 @@ describe('ChatEdgeClient conversation resources', () => {
     await expect(client.downloadAttachment('media/F1', 'application/pdf', 18)).rejects.toThrow(
       'MIME type mismatch'
     )
+    await expect(client.downloadAttachment('media/F1')).rejects.toThrow('MIME type mismatch')
+    expect((await client.downloadAttachment('media/F1', 'text/html', 18)).byteLength).toBe(18)
 
     globalThis.fetch = (async () => new Response(new Uint8Array([1, 2, 3]).buffer, {
       headers: { 'content-type': 'application/pdf', 'content-length': '3' }
