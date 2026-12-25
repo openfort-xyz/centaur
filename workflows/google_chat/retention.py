@@ -8,19 +8,19 @@ from typing import Any
 
 from api.workflow_engine import WorkflowContext
 from workflows.google_chat.metrics import record_retention
-from workflows.google_chat.sync import DOCUMENT_SOURCE, env_flag_enabled, positive_int
+from workflows.google_chat.sync import (
+    DOCUMENT_SOURCE,
+    configured_retention_days,
+    env_flag_enabled,
+    nonnegative_int,
+    positive_int,
+    refresh_document,
+    retention_cutoff,
+)
 
 WORKFLOW_NAME = "google_chat_retention"
 DEFAULT_INTERVAL_MINUTES = 60
 DEFAULT_BATCH_LIMIT = 1_000
-
-
-def _nonnegative_int(value: int | str | None, default: int = 0) -> int:
-    try:
-        parsed = int(value) if value is not None else default
-    except (TypeError, ValueError):
-        return default
-    return parsed if parsed >= 0 else default
 
 
 def _configured_batch_limit() -> int:
@@ -91,6 +91,24 @@ _TARGETS = (
 )
 
 
+async def _prune_documents(
+    pool, table: str, predicate: str, retention_days: int, batch_limit: int
+) -> int:
+    """Rebuild expired documents from the thread's unexpired messages.
+
+    A thread with a recent reply keeps a document without the expired text; a
+    thread with nothing left loses its document.
+    """
+    rows = await pool.fetch(
+        f"SELECT external_id FROM {table} WHERE {predicate} LIMIT $2",
+        retention_days,
+        batch_limit,
+    )
+    for row in rows:
+        await refresh_document(pool, row["external_id"], retention_cutoff(retention_days))
+    return len(rows)
+
+
 async def prune_google_chat(
     pool, *, retention_days: int, mode: str, batch_limit: int
 ) -> dict[str, int]:
@@ -100,7 +118,11 @@ async def prune_google_chat(
         return {name: 0 for name, _, _ in _TARGETS}
     counts: dict[str, int] = {}
     for name, table, predicate in _TARGETS:
-        if mode == "delete":
+        if mode == "delete" and name == "documents":
+            value = await _prune_documents(
+                pool, table, predicate, retention_days, batch_limit
+            )
+        elif mode == "delete":
             sql = (
                 f"WITH candidates AS (SELECT ctid FROM {table} WHERE {predicate} LIMIT $2), "
                 f"deleted AS (DELETE FROM {table.split()[0]} WHERE ctid IN "
@@ -127,10 +149,10 @@ async def handler(inp: Input, ctx: WorkflowContext) -> dict[str, Any]:
             "status": "skipped",
             "reason": "google_chat_retention_disabled",
         }
-    days = _nonnegative_int(
-        inp.retention_days
+    days = (
+        nonnegative_int(inp.retention_days)
         if inp.retention_days is not None
-        else os.getenv("GOOGLE_CHAT_RETENTION_DAYS")
+        else configured_retention_days()
     )
     counts = await prune_google_chat(
         ctx._pool,

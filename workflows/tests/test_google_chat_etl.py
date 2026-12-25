@@ -115,6 +115,12 @@ def test_thread_external_ids_are_scoped_by_dm_owner():
     )
 
 
+def test_thread_external_ids_parse_back():
+    for owner in ("", "alice@example.com"):
+        external_id = chat_sync._thread_external_id(owner, "S1", "T1")
+        assert chat_sync._parse_thread_external_id(external_id) == (owner, "S1", "T1")
+
+
 def test_schedules_do_not_depend_on_deployment_env():
     assert chat_sync.SCHEDULE["enabled"] is True
     assert chat_retention.SCHEDULE["enabled"] is True
@@ -567,6 +573,27 @@ def test_shared_space_tombstone_removes_retained_content_during_sync():
     assert counts["messages_upserted"] == 0
     assert len(deletes) == 3
     assert all(args == ("", "S1", "M1") for _, args in deletes)
+
+
+def test_sync_never_reads_messages_past_the_retention_cutoff(monkeypatch):
+    monkeypatch.setenv("GOOGLE_CHAT_RETENTION_DAYS", "30")
+    now = dt.datetime.now(dt.UTC)
+    recent = now - dt.timedelta(days=2)
+
+    def first_filter(explicit_since=None):
+        client = FakeChatClient([{"messages": []}])
+        counts = {"messages_seen": 0, "messages_upserted": 0}
+        _run_sync(FakeSyncPool(), client, counts, explicit_since=explicit_since)
+        text = client.calls[0]["filter"]
+        return text and dt.datetime.fromisoformat(text.split('"')[1].replace("Z", "+00:00"))
+
+    cutoff = now - dt.timedelta(days=30)
+    assert abs(first_filter() - cutoff) < dt.timedelta(minutes=1)
+    assert abs(first_filter(now - dt.timedelta(days=90)) - cutoff) < dt.timedelta(minutes=1)
+    assert first_filter(recent) == recent - dt.timedelta(seconds=60)
+
+    monkeypatch.setenv("GOOGLE_CHAT_RETENTION_ENABLED", "false")
+    assert first_filter() is None
 
 
 def test_sync_space_never_regresses_watermark_below_checkpoint():
@@ -1094,6 +1121,10 @@ def test_retention_modes_cover_every_target_in_bounded_batches():
             self.queries.append(query)
             return 2
 
+        async def fetch(self, query, *args):
+            self.queries.append(query)
+            return []
+
     for mode in ("count", "delete"):
         pool = Pool()
         counts = asyncio.run(
@@ -1172,6 +1203,31 @@ def test_retention_db_age_batch_cleanup_and_idempotency():
                 conn, retention_days=30, mode="delete", batch_limit=1
             )
             assert all(value == 0 for value in repeated.values())
+
+            # An old thread with a recent reply keeps the reply, not the old text.
+            await conn.execute(
+                "INSERT INTO google_chat_sync_messages "
+                "(owner_email,space_id,message_id,thread_id,text_content,source_create_time) VALUES "
+                "('','NEW','ROOT','MIXED','expired question',NOW()-INTERVAL '40 days'),"
+                "('','NEW','REPLY','MIXED','recent answer',NOW())"
+            )
+            await conn.execute(
+                "INSERT INTO company_context_system.custom_documents "
+                "(source,external_id,body,occurred_at,readers) VALUES "
+                "('google-chat','spaces/NEW/threads/MIXED','expired question, recent answer',"
+                "NOW()-INTERVAL '40 days','{}')"
+            )
+            await chat_retention.prune_google_chat(
+                conn, retention_days=30, mode="delete", batch_limit=10
+            )
+            mixed = await conn.fetchrow(
+                "DELETE FROM company_context_system.custom_documents "
+                "WHERE external_id='spaces/NEW/threads/MIXED' RETURNING body, readers"
+            )
+            assert "recent answer" in mixed["body"]
+            assert "expired question" not in mixed["body"]
+            assert mixed["readers"] == ["principal:gchat-space-new"]
+            await conn.execute("DELETE FROM google_chat_sync_messages WHERE thread_id='MIXED'")
             assert await conn.fetchval(
                 "SELECT COUNT(*) FROM google_chat_sync_messages"
             ) == 1

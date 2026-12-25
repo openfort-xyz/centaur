@@ -80,9 +80,11 @@ last error, and optional `nextPageToken` plus the exact filter that produced it.
 A bounded read resumes the same page chain on the next run instead of advancing
 the watermark past unread history.
 
-Scheduled runs deliberately rescan history without a `createTime` filter so
-old messages edited later converge; Chat has no `updateTime` list filter.
-Explicit manual `since` runs retain a bounded create-time filter. Every message
+Scheduled runs deliberately rescan all history so old messages edited later
+converge; Chat has no `updateTime` list filter. Explicit manual `since` runs
+use a bounded create-time filter. When retention is on, no run reads messages
+older than `GOOGLE_CHAT_RETENTION_DAYS`, so a sync does not restore what
+retention deleted. Every message
 scan requests the official `showDeleted=true` option. Tombstones contain no
 content, so the ETL deletes the corresponding retained message, attachment, and
 reaction rows for both shared spaces and owner-scoped DMs. A failure updates the
@@ -117,7 +119,7 @@ upserted or a tombstone deleted) as one row of
 | `external_id` | `spaces/<space>/threads/<thread>`; DM threads are prefixed with the owner, `<owner_email>/spaces/<space>/threads/<thread>`. |
 | `title` | The first message's text, up to 80 characters, or `Chat thread in <space>`. |
 | `body` | The space, start time, participants, and every message with its sender, time, attachment names, and reactions. Bodies are cut at the table's 1,000,000-byte limit. |
-| `occurred_at` | The first message's create time. |
+| `occurred_at` | The create time of the first unexpired message. |
 | `readers` | See below. |
 | `metadata` | Space ID, name, and type, thread ID, message count, participants, and for DMs `owner_email`. |
 
@@ -219,9 +221,10 @@ curl --fail-with-body -sS -X POST \
 ```
 
 `count` reports bounded candidate counts. `delete` removes, in
-dependency order, `google-chat` documents whose thread started before the
-cutoff, attachments, reactions,
-messages, completed checkpoints, empty spaces, and terminal runs. Active
+dependency order, expired attachments, reactions, messages, completed
+checkpoints, empty spaces, and terminal runs. It first rebuilds each
+`google-chat` document whose thread started before the cutoff from the thread's
+unexpired messages, and deletes the document when none are left. Active
 continuations and running workflow records are not retention candidates.
 
 Only switch to `delete` after reviewing the result. Each run deletes at most

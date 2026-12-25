@@ -5,8 +5,8 @@ history into raw ``google_chat_sync_*`` tables. Every thread a run touches is
 rendered into one ``google-chat`` row of
 ``company_context_system.custom_documents``, readable only from the thread's
 space (DM-sync threads: only from the owner's DM with the bot). Scheduled
-runs rescan history because Chat's list filter is based on ``createTime`` and
-cannot select old messages edited later. Explicit manual ``since`` runs read
+runs rescan all unexpired history because Chat's list filter is based on
+``createTime`` and cannot select old messages edited later. Explicit manual ``since`` runs read
 from that time minus the overlap. A page budget persists continuation tokens so
 large scans converge across several runs.
 
@@ -70,11 +70,31 @@ def positive_int(value: int | str | None, default: int) -> int:
     return parsed if parsed > 0 else default
 
 
+def nonnegative_int(value: int | str | None) -> int:
+    try:
+        parsed = int(value) if value is not None else 0
+    except (TypeError, ValueError):
+        return 0
+    return max(parsed, 0)
+
+
 def env_flag_enabled(name: str, default: bool = True) -> bool:
     value = os.getenv(name)
     if value is None:
         return default
     return value.strip().lower() not in FALSE_ENV_VALUES
+
+
+def configured_retention_days() -> int:
+    """Days google_chat_retention keeps Chat data; 0 keeps it forever."""
+    if not env_flag_enabled("GOOGLE_CHAT_RETENTION_ENABLED"):
+        return 0
+    return nonnegative_int(os.getenv("GOOGLE_CHAT_RETENTION_DAYS"))
+
+
+def retention_cutoff(days: int) -> dt.datetime | None:
+    """Create time before which Chat data has expired, or None if none expires."""
+    return dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days) if days else None
 
 
 def _include_space_types() -> set[str]:
@@ -931,6 +951,13 @@ def _thread_external_id(owner_email: str, space_id: str, thread_id: str) -> str:
     return f"{owner_email}/{name}" if owner_email else name
 
 
+def _parse_thread_external_id(external_id: str) -> tuple[str, str, str]:
+    """Owner email, space id and thread id of a `_thread_external_id`."""
+    space, _, thread_id = external_id.rpartition("/threads/")
+    owner, _, space_id = space.rpartition("spaces/")
+    return owner.rstrip("/"), space_id, thread_id
+
+
 def _format_time(value: dt.datetime | None) -> str:
     if not value:
         return "unknown time"
@@ -990,9 +1017,15 @@ def _thread_document(space_id: str, thread_id: str, messages: list[Any]) -> dict
 
 
 async def _project_thread(
-    pool, *, owner_email: str, space_id: str, thread_id: str, readers: list[str]
+    pool,
+    *,
+    owner_email: str,
+    space_id: str,
+    thread_id: str,
+    readers: list[str],
+    cutoff: dt.datetime | None,
 ) -> None:
-    """Upsert the thread's company-context document, or delete it once empty."""
+    """Upsert the document of the thread's unexpired messages, or delete it if none."""
     external_id = _thread_external_id(owner_email, space_id, thread_id)
     messages = await pool.fetch(
         "SELECT s.display_name AS space_display_name, s.space_type, m.sender_id, "
@@ -1008,10 +1041,12 @@ async def _project_thread(
         "FROM google_chat_sync_messages m LEFT JOIN google_chat_sync_spaces s "
         "ON s.owner_email=m.owner_email AND s.space_id=m.space_id "
         "WHERE m.owner_email=$1 AND m.space_id=$2 AND m.thread_id=$3 "
+        "AND ($4::timestamptz IS NULL OR COALESCE(m.source_create_time, m.updated_at) >= $4) "
         "ORDER BY m.source_create_time NULLS LAST, m.message_id",
         owner_email,
         space_id,
         thread_id,
+        cutoff,
     )
     if not messages:
         await pool.execute(
@@ -1042,6 +1077,19 @@ async def _project_thread(
         document["occurred_at"],
         readers,
         canonical_json(document["metadata"]),
+    )
+
+
+async def refresh_document(pool, external_id: str, cutoff: dt.datetime | None) -> None:
+    """Rebuild one thread document from the messages that are still stored."""
+    owner_email, space_id, thread_id = _parse_thread_external_id(external_id)
+    await _project_thread(
+        pool,
+        owner_email=owner_email,
+        space_id=space_id,
+        thread_id=thread_id,
+        readers=await _document_readers(pool, space_id, owner_email),
+        cutoff=cutoff,
     )
 
 
@@ -1082,13 +1130,16 @@ async def _sync_space(
     continuation_started_at = (checkpoint or {}).get("continuation_started_at")
     # Scheduled runs rescan history so old edits converge; createTime cannot
     # select messages edited after their creation. Explicit `since` remains a
-    # bounded manual-backfill option.
-    msg_filter = ""
+    # bounded manual-backfill option. Expired messages are never read, or the
+    # sync would restore what retention deleted.
+    cutoff = retention_cutoff(configured_retention_days())
+    start = cutoff
+    if explicit_since:
+        since = explicit_since - dt.timedelta(seconds=overlap_seconds)
+        start = max(since, cutoff) if cutoff else since
+    msg_filter = f'createTime > "{_rfc3339(start)}"' if start else ""
     if stored_token:
         msg_filter = stored_filter
-    elif explicit_since:
-        start = explicit_since - dt.timedelta(seconds=overlap_seconds)
-        msg_filter = f'createTime > "{_rfc3339(start)}"'
 
     successful_watermark: dt.datetime | None = None
     page_token: str | None = stored_token or None
@@ -1179,6 +1230,7 @@ async def _sync_space(
                 space_id=space_id,
                 thread_id=thread_id,
                 readers=readers,
+                cutoff=cutoff,
             )
         counts["threads_projected"] = counts.get("threads_projected", 0) + len(touched_threads)
 
