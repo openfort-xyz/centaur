@@ -2,8 +2,12 @@ import { createPostgresState } from '@chat-adapter/state-pg'
 import type { Logger, StateAdapter } from 'chat'
 import pg from 'pg'
 import type { AppConfig } from './config'
-import type { GoogleChatEnvelope, NormalizedChatEvent } from './chat/types'
-import type { GoogleChatWorkflowEvent } from './chat/types'
+import type {
+  GoogleChatCardWidget,
+  GoogleChatEnvelope,
+  GoogleChatWorkflowEvent,
+  NormalizedChatEvent
+} from './chat/types'
 import { DEFAULT_THREAD_HISTORY_LIMIT } from './chat/normalize'
 import type { GoogleChatTurnMessage } from './session-api'
 import { logWarn } from './logging'
@@ -135,6 +139,10 @@ export type GoogleChatWorkObligation = {
    * operator rules may answer it, and its turn carries no person's identity. */
   appSender?: boolean
   canonicalFinal?: CanonicalFinal
+  /** How the answer is presented, decided when its run starts so a recovered
+   * answer looks the same as a live one (see RenderTarget). */
+  consoleSessionWidget?: GoogleChatCardWidget
+  plainTextOnly?: boolean
   dedupeKey: string
   /** Parsed authenticated envelope, retained until background normalization. */
   envelope?: GoogleChatEnvelope

@@ -1460,6 +1460,8 @@ function durableRenderTarget(config: AppConfig, state: StateAdapter, work: Googl
     spaceName: event.space_name,
     ackMessageName,
     threadName: event.chat.thread_name,
+    consoleSessionWidget: work.consoleSessionWidget,
+    plainTextOnly: work.plainTextOnly,
     fallbackMessageId: `client-centaur-${work.workId.replace(/-/g, '')}`,
     liveCards: () => liveStopCards(config, state, ackMessageName)
   }
@@ -1994,7 +1996,7 @@ async function renderTurn(
     session.unavailableRequestedPersonaId,
     session.personaId
   )
-  const consoleSessionWidget = buildResponseContextWidget({
+  work.consoleSessionWidget = buildResponseContextWidget({
     harnessType: effectiveHarnessType,
     metadataEnabled: includeResponseMetadata,
     model: effectiveModel,
@@ -2005,15 +2007,9 @@ async function renderTurn(
         ? defaultServiceTierForHarness(effectiveHarnessType)
         : undefined
   })
-  const target = {
-    spaceName: event.space_name,
-    ackMessageName,
-    threadName: event.chat.thread_name,
-    consoleSessionWidget,
-    plainTextOnly: isPlainTextOnlyRequest(execute.text),
-    fallbackMessageId: `client-centaur-${work.workId.replace(/-/g, '')}`,
-    liveCards: () => liveStopCards(config, durableState, ackMessageName)
-  }
+  work.plainTextOnly = isPlainTextOnlyRequest(execute.text)
+  await persistWork(durableState, work)
+  const target = durableRenderTarget(config, durableState, work)
 
   // Resume-on-drop: a dropped SSE connection leaves the answer half-written.
   // Re-open from the last event id (api-rs replays only newer events) and keep

@@ -613,6 +613,50 @@ describe('googlechatbot webhook e2e', () => {
     }
   }, 30_000)
 
+  test('a recovered answer keeps the plain-text choice and the response footer', async () => {
+    const state = createMemoryState()
+    const inner = globalThis.fetch
+    let restarted = false
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      // The first process never sees its stream end, as when it is killed mid-run.
+      if (String(input).includes('/events?') && !restarted) return new Promise<Response>(() => undefined)
+      return inner(input as string, init)
+    }) as typeof fetch
+    const first = createGooglechatbot(loadConfig(CHATBOT_ENV), { state })
+    await postEvent(first.app, {
+      type: 'MESSAGE',
+      eventTime: NOW_ISO,
+      space: { name: 'spaces/AAAA', spaceType: 'DIRECT_MESSAGE', singleUserBotDm: true },
+      message: {
+        name: 'spaces/AAAA/messages/FOOTER',
+        text: 'draw it, plain text only',
+        thread: { name: 'spaces/AAAA/threads/FOOTER' },
+        sender: { name: 'users/U1', type: 'HUMAN' }
+      },
+      user: { name: 'users/U1' }
+    })
+    await waitFor(() => mock.calls.some(c => c.url.endsWith('/execute')))
+    const [id] = await state.getList<string>(WORK_INDEX_KEY)
+    await waitFor(async () =>
+      Boolean((await state.get<GoogleChatWorkObligation>(workKey(id!)))?.consoleSessionWidget))
+    // Its lease dies with it.
+    await state.forceReleaseLock(`googlechatbot:work:lease:${id}`)
+
+    restarted = true
+    mock.answers.push({
+      threadKey: 'chat:spaces:AAAA:spaces:AAAA:threads:FOOTER',
+      answer: 'Here:\n![diagram](https://example.com/x.png)'
+    })
+    createGooglechatbot(loadConfig(CHATBOT_ENV), { state })
+    await waitFor(async () => (await state.get(workKey(id!))) === null)
+    const final = mock.calls.findLast(c => c.method === 'PATCH')?.body as {
+      text: string
+      cardsV2: Array<{ cardId: string }>
+    }
+    expect(final.text).toContain('https://example.com/x.png')
+    expect(final.cardsV2.map(card => card.cardId)).toEqual(['actions'])
+  })
+
   test('a sweep does not replay work that finished after it was listed', async () => {
     const state = createMemoryState()
     await state.connect()
