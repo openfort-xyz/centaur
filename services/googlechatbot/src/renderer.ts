@@ -292,14 +292,13 @@ export function finalMessageBodies(
       current.push(card)
       continue
     }
-    if (!current.length) {
+    if (!messageFits({ fallbackText: CARD_FALLBACK_TEXT, cardsV2: [card] }, opts.threadName)) {
       // An extreme URL can make a single image card exceed the API envelope.
       // Preserve the source exactly by falling back to ordered text messages.
       return textMessageBodies(rendered.text, trailers, opts.threadName)
     }
     bodies.push({ fallbackText: CARD_FALLBACK_TEXT, cardsV2: current })
     current = [card]
-    assertMessageSize({ fallbackText: CARD_FALLBACK_TEXT, cardsV2: current }, opts.threadName)
   }
   if (current.length) bodies.push({ fallbackText: CARD_FALLBACK_TEXT, cardsV2: current })
   return bodies.length ? bodies : textMessageBodies(rendered.text, trailers, opts.threadName)
@@ -375,7 +374,8 @@ function stablePartMessageId(target: RenderTarget, index: number): string {
 function finalText(state: RenderState): string {
   if (state.error) {
     const detail = state.answer.trim()
-    return detail
+    // Without an answer, the event mapper writes the error itself as one.
+    return detail && detail !== `Execution failed: ${state.error}`
       ? `⚠️ Centaur hit an error: ${state.error}\n\n${detail}`
       : `⚠️ Centaur hit an error: ${state.error}`
   }

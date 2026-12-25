@@ -250,6 +250,28 @@ describe('finalizeRender surface selection', () => {
       .toEqual(markdownToChatMessage(source).cardsV2 ?? [])
   })
 
+  test('a card too large for any message falls back to text wherever it comes', () => {
+    const huge = `![big](https://example.com/${'x'.repeat(33_000)}.png)`
+    const small = '![small](https://example.com/small.png)'
+    for (const source of [`${huge}\n${small}`, `${small}\n${huge}`]) {
+      const bodies = finalMessageBodies(source)
+      expect(bodies.every(body => !body.cardsV2?.length)).toBe(true)
+      expect(bodies.every(body => messageUtf8Bytes(body) <= 32_000)).toBe(true)
+      expect(bodies.map(body => body.text).join('')).toContain('https://example.com/small.png')
+    }
+  })
+
+  test('a failed run without an answer shows its error once', async () => {
+    const capture: Capture = {}
+    const state = createRenderState()
+    async function* failed(): AsyncIterable<RustSessionStreamEvent> {
+      yield { eventKind: 'session.execution_failed', data: { error: 'boom' } }
+    }
+    await consumeRenderStream(stubClient(capture), failed(), target(), state)
+    await finalizeRender(stubClient(capture), target(), state)
+    expect(capture.body?.text).toBe('⚠️ Centaur hit an error: boom')
+  })
+
   test('uses deterministic retry-safe IDs for every created overflow part', async () => {
     const answer = 'x'.repeat(70_000)
     const first: Capture = {}
