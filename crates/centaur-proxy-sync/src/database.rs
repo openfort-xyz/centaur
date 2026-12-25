@@ -1,11 +1,8 @@
-use regex::Regex;
+use centaur_console_db::google_chat_permissions::{normalize_email, valid_email};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row, postgres::PgRow};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::OnceLock,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     ApiError,
@@ -340,11 +337,6 @@ async fn google_chat_claims(
 }
 
 fn reader_email(email: &str) -> Option<String> {
-    // Same address grammar as Console's URI::MailTo::EMAIL_REGEXP.
-    static EMAIL: OnceLock<Regex> = OnceLock::new();
-    let pattern = EMAIL.get_or_init(|| {
-        Regex::new(r"\A[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\z").unwrap()
-    });
-    let email = email.trim().to_lowercase();
-    pattern.is_match(&email).then_some(email)
+    let email = normalize_email(email);
+    valid_email(&email).then_some(email)
 }

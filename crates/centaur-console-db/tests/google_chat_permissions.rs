@@ -170,11 +170,6 @@ async fn google_chat_permissions_documents_routes_and_cache_invariants() {
     )
     .await
     .unwrap();
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user)
-        .execute(&pool)
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -258,37 +253,17 @@ async fn verified_google_dm_rechecks_current_requester_and_stable_google_account
     );
     let mut conn = pool.acquire().await.unwrap();
     assert_eq!(
-        perms::sso_linkable_user_id(&mut conn, "slack", &email)
+        perms::user_id_for_verified_email(&mut conn, &email, false)
             .await
             .unwrap(),
         Some(admin)
     );
     assert_eq!(
-        perms::sso_linkable_user_id(&mut conn, "google", &email)
+        perms::user_id_for_verified_email(&mut conn, &email, true)
             .await
             .unwrap(),
         None
     );
-    drop(conn);
-    sqlx::query("DELETE FROM proxies WHERE id = $1")
-        .bind(proxy)
-        .execute(&pool)
-        .await
-        .unwrap();
-    principals::delete_principal(&pool, &dm).await.unwrap();
-    principals::delete_principal(&pool, &requester)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM user_identities WHERE user_id = $1")
-        .bind(admin)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(admin)
-        .execute(&pool)
-        .await
-        .unwrap();
 }
 
 #[tokio::test]

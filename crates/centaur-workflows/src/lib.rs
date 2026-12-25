@@ -4119,12 +4119,8 @@ async fn send_slack_request(
     Ok(response)
 }
 
-async fn post_to_googlechatbot(
-    path: &str,
-    body: &Value,
-    timeout: std::time::Duration,
-    failure: &str,
-) -> Result<Value, WorkflowRuntimeError> {
+/// Base URL and bearer key of the googlechatbot internal API.
+fn googlechatbot_endpoint() -> Result<(String, String), WorkflowRuntimeError> {
     let token = env::var(GOOGLECHATBOT_INTERNAL_API_KEY_ENV).map_err(|_| {
         WorkflowRuntimeError::BadRequest(format!(
             "{GOOGLECHATBOT_INTERNAL_API_KEY_ENV} must be set"
@@ -4132,11 +4128,20 @@ async fn post_to_googlechatbot(
     })?;
     let base_url = env::var(GOOGLECHATBOT_INTERNAL_URL_ENV)
         .unwrap_or_else(|_| DEFAULT_GOOGLECHATBOT_INTERNAL_URL.to_owned());
+    Ok((base_url, token))
+}
+
+async fn post_to_googlechatbot(
+    path: &str,
+    body: &Value,
+    failure: &str,
+) -> Result<Value, WorkflowRuntimeError> {
+    let (base_url, token) = googlechatbot_endpoint()?;
     let request = reqwest::Client::new()
         .post(format!("{}{path}", base_url.trim_end_matches('/')))
         .bearer_auth(&token)
         .json(body)
-        .timeout(timeout);
+        .timeout(Duration::from_secs(30));
     send_to_googlechatbot(request, failure).await
 }
 
@@ -4178,11 +4183,7 @@ impl GoogleChatDwdBrokerConfig {
                 (!subject.is_empty()).then_some(subject)
             })
             .collect();
-        let internal_key = env::var(GOOGLECHATBOT_INTERNAL_API_KEY_ENV).map_err(|_| {
-            WorkflowRuntimeError::BadRequest("Google Chat DWD broker is not configured".to_owned())
-        })?;
-        let internal_url = env::var(GOOGLECHATBOT_INTERNAL_URL_ENV)
-            .unwrap_or_else(|_| DEFAULT_GOOGLECHATBOT_INTERNAL_URL.to_owned());
+        let (internal_url, internal_key) = googlechatbot_endpoint()?;
         Ok(Self {
             enabled,
             subjects,
@@ -4348,10 +4349,6 @@ fn google_chat_space_id(resource_name: &str) -> Result<&str, WorkflowRuntimeErro
 }
 
 /// Path of a googlechatbot internal relay collection for `space_name`.
-///
-/// Every relay route is space-scoped (`/api/chat/spaces/{id}/…`); the flat
-/// `/api/chat/messages` and `/api/chat/attachments` routes no longer exist, so
-/// building the path anywhere else silently 404s every delivery.
 fn google_chat_relay_path(
     space_name: &str,
     collection: &str,
@@ -4516,13 +4513,7 @@ async fn post_google_chat_message(message: &Value) -> Result<Value, WorkflowRunt
         body["thread_name"] = json!(thread);
     }
 
-    post_to_googlechatbot(
-        &path,
-        &body,
-        std::time::Duration::from_secs(30),
-        "google chat send failed",
-    )
-    .await
+    post_to_googlechatbot(&path, &body, "google chat send failed").await
 }
 
 async fn google_chat_dm_setup(message: &Value) -> Result<Value, WorkflowRuntimeError> {
@@ -4536,23 +4527,11 @@ async fn google_chat_dm_setup(message: &Value) -> Result<Value, WorkflowRuntimeE
         })?;
     let path = google_chat_dm_setup_path(target_identity)?;
 
-    post_to_googlechatbot(
-        &path,
-        &json!({}),
-        std::time::Duration::from_secs(30),
-        "google chat dm setup failed",
-    )
-    .await
+    post_to_googlechatbot(&path, &json!({}), "google chat dm setup failed").await
 }
 
 async fn post_google_chat_attachment(message: &Value) -> Result<Value, WorkflowRuntimeError> {
-    let token = env::var(GOOGLECHATBOT_INTERNAL_API_KEY_ENV).map_err(|_| {
-        WorkflowRuntimeError::BadRequest(format!(
-            "{GOOGLECHATBOT_INTERNAL_API_KEY_ENV} must be set"
-        ))
-    })?;
-    let base_url = env::var(GOOGLECHATBOT_INTERNAL_URL_ENV)
-        .unwrap_or_else(|_| DEFAULT_GOOGLECHATBOT_INTERNAL_URL.to_owned());
+    let (base_url, token) = googlechatbot_endpoint()?;
     post_google_chat_attachment_to(&base_url, &token, message).await
 }
 
