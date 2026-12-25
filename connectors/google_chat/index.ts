@@ -162,14 +162,14 @@ async function scanMessages(ctx: Ctx, args: ScanArgs): Promise<Scan<Message>> {
   const path = `${spacePath(args.space)}/messages`;
   const scan = await pages(
     args.max_pages ?? 5,
-    (token) => api(ctx, path, { params: { page_size: args.page_size ?? 100, page_token: token } }),
+    // Google lists oldest first by default, so a bounded scan would never reach recent messages.
+    (token) => api(ctx, path, {
+      params: { page_size: args.page_size ?? 100, page_token: token, order_by: "createTime DESC" },
+    }),
     "messages",
   );
-  const messages = scan.items as Message[];
-  const key = (m: Message): string => `${m.createTime ?? ""}\u0000${m.name ?? ""}`;
-  messages.sort((a, b) => key(b).localeCompare(key(a)));
   return {
-    messages,
+    messages: scan.items as Message[],
     pages_scanned: scan.pages_scanned,
     truncated: Boolean(scan.next_page_token),
     next_page_token: scan.next_page_token,
