@@ -3,6 +3,7 @@ import {
   CARD_FALLBACK_TEXT,
   fenceMarkdownTables,
   flattenCardProseInline,
+  hasStandaloneImage,
   markdownToChatMessage,
   messageUtf8Bytes,
   normalizeCardBreaks,
@@ -263,6 +264,39 @@ describe('markdownToChatMessage', () => {
     expect(markdownToChatMessage(table('**Speed**')).text).toStartWith('*Speed*\n')
     expect(markdownToChatMessage(table('__Speed__')).text).toStartWith('*Speed*\n')
     expect(markdownToChatMessage(table('**Speed** of `a_b`')).text).toStartWith('*Speed of `a_b`*\n')
+  })
+
+  test('images and headings inside a code block stay code in a card', () => {
+    const image = '![alt](https://example.com/x.png)'
+    const block = '```md\na=1\n# setup\n' + image + '\n```'
+    expect(hasStandaloneImage(block)).toBe(false)
+    expect(hasStandaloneImage(`${block}\n${image}`)).toBe(true)
+
+    const out = markdownToChatMessage(`${block}\n${image}`)
+    expect(paragraphs(out).map(p => p.text)).toEqual([block])
+    expect((out.cardsV2 ?? []).flatMap(c => c.card.sections ?? []).map(s => s.header)).toEqual([
+      undefined, undefined
+    ])
+  })
+
+  test('a code block too long for one card widget is closed and reopened', () => {
+    const limit = chatReplyLimits.card.textParagraphBytes
+    const code = [
+      ...Array.from({ length: 1_000 }, (_, i) => `value_${i} = __init__(${i})`), '', '漢'.repeat(limit)
+    ]
+    const texts = paragraphs(markdownToChatMessage(`Intro\n\`\`\`py\n${code.join('\n')}\n\`\`\`\nbye`))
+      .map(p => p.text)
+    expect(texts.length).toBeGreaterThan(2)
+    for (const text of texts) {
+      expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(limit)
+      expect(text.match(/^```/gm)?.length).toBe(2)
+    }
+    const kept = texts.join('\n').split('\n').filter(line => !line.startsWith('```') && line !== 'Intro' && line !== 'bye')
+    expect(kept.join('')).toBe(code.join(''))
+
+    // An opening line longer than a widget is not repeated in the next one.
+    const oneLiner = `\`\`\`${'x'.repeat(limit * 2)}\ny\n\`\`\``
+    expect(paragraphs(markdownToChatMessage(oneLiner)).map(p => p.text).join('')).toContain('y')
   })
 
   test('normalizeCardBreaks collapses mashing blank lines but keeps lists and gaps after lists', () => {

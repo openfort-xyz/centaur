@@ -58,22 +58,16 @@ function isListItem(line: string): boolean {
  */
 export function normalizeCardBreaks(markdown: string): string {
   const isHorizontalRule = (l: string) => /^\s*([-*_])\1{2,}\s*$/.test(l)
-  const lines = mapOutsideFences(markdown, line => line.replace(/<br\s*\/?>/gi, '\n')).split('\n')
+  const lines = mapOutsideFences(markdown, line => line.replace(/<br\s*\/?>/gi, '\n'))
   const out: string[] = []
-  let inFence = false
   let lastContent: string | null = null
   let sawBlank = false
 
-  for (const line of lines) {
-    if (line.trimStart().startsWith('```')) {
-      inFence = !inFence
+  for (const { line, fenced } of markFences(lines)) {
+    if (fenced) {
       out.push(line)
       lastContent = line
       sawBlank = false
-      continue
-    }
-    if (inFence) {
-      out.push(line)
       continue
     }
     if (line.trim() === '') {
@@ -92,16 +86,25 @@ export function normalizeCardBreaks(markdown: string): string {
   return out.join('\n')
 }
 
-/** Rewrite each line outside ``` fences; fences and the code in them stay as they are. */
-function mapOutsideFences(markdown: string, rewrite: (line: string) => string): string {
+function isFence(line: string): boolean {
+  return line.trimStart().startsWith('```')
+}
+
+/** Each line with whether it belongs to a ``` block, the fence lines included. */
+function markFences(markdown: string): Array<{ line: string; fenced: boolean }> {
   let inFence = false
   return markdown.split('\n').map(line => {
-    if (line.trimStart().startsWith('```')) {
-      inFence = !inFence
-      return line
-    }
-    return inFence ? line : rewrite(line)
-  }).join('\n')
+    if (!isFence(line)) return { line, fenced: inFence }
+    inFence = !inFence
+    return { line, fenced: true }
+  })
+}
+
+/** Rewrite each line outside ``` fences; fences and the code in them stay as they are. */
+function mapOutsideFences(markdown: string, rewrite: (line: string) => string): string {
+  return markFences(markdown)
+    .map(({ line, fenced }) => fenced ? line : rewrite(line))
+    .join('\n')
 }
 
 // Emphasis needs a non-space character just inside both markers, and `_` never
@@ -201,7 +204,7 @@ function standaloneImage(line: string): { altText: string; imageUrl: string } | 
 }
 
 export function hasStandaloneImage(markdown: string): boolean {
-  return markdown.split('\n').some(line => standaloneImage(line) !== null)
+  return markFences(markdown).some(({ line, fenced }) => !fenced && standaloneImage(line) !== null)
 }
 
 /**
@@ -333,7 +336,30 @@ function splitMarkdownToCards(markdown: string): GoogleChatCardSection[][] {
     currentText = ''
   }
 
-  for (const line of markdown.split('\n')) {
+  // The fence and language of the code block being collected.
+  let openFence: string | undefined
+  // A block that outgrows one widget is closed there and reopened in the next.
+  const appendLine = (line: string) => {
+    const closing = openFence === undefined ? '' : '```\n'
+    if (currentText && Buffer.byteLength(`${currentText}${line}\n${closing}`, 'utf8') > MAX_TEXT_BYTES) {
+      currentText += closing
+      flushText()
+      if (openFence !== undefined) currentText = `${openFence}\n`
+    }
+    currentText += `${line}\n`
+  }
+
+  for (const { line, fenced } of markFences(markdown)) {
+    if (fenced) {
+      // A code line too long for one widget is cut so that each part stays fenced.
+      const room = MAX_TEXT_BYTES - Buffer.byteLength(`${openFence ?? ''}\n\n\`\`\`\n`, 'utf8')
+      for (const part of line ? splitUtf8Text(line, room) : ['']) appendLine(part)
+      if (isFence(line)) {
+        openFence = openFence === undefined ? /^```[\w+#.-]{0,30}/.exec(line.trimStart())?.[0] : undefined
+      }
+      continue
+    }
+
     const heading = headingText(line)
     if (heading) {
       flushText()
@@ -356,8 +382,7 @@ function splitMarkdownToCards(markdown: string): GoogleChatCardSection[][] {
       continue
     }
 
-    currentText += line + '\n'
-    if (Buffer.byteLength(currentText, 'utf8') > MAX_TEXT_BYTES) flushText()
+    appendLine(line)
   }
   flushText()
   flushPendingHeader()
