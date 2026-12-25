@@ -25,6 +25,7 @@ import {
   type StateConnectionStatus
 } from './state'
 import { EventDeduper } from './chat/dedup'
+import { createGooglechatbot } from './index'
 
 const postgresUrl = process.env.GOOGLECHATBOT_TEST_DATABASE_URL ?? 'postgres:///postgres'
 const adapters: Array<ReturnType<typeof createPostgresState>> = []
@@ -414,6 +415,31 @@ describe('durable recovery boundaries on PostgreSQL', () => {
     const third = await acquireLease(first, key, 1_000, 500)
     expect(third).not.toBeNull()
     await third!.release()
+  }, SLOW_DB_TIMEOUT_MS)
+
+  test('readiness returns by itself after the database drops an idle connection', async () => {
+    const bot = createGooglechatbot(loadConfig({
+      GOOGLECHATBOT_DATABASE_URL: postgresUrl,
+      GOOGLECHATBOT_STATE_KEY_PREFIX: `googlechatbot-test-${randomUUID()}`
+    }))
+    await bot.stateConnected
+    const pool = (bot.state as ReturnType<typeof createPostgresState>).getClient()
+    const admin = createPostgresState({ url: postgresUrl })
+    adapters.push(admin)
+    await admin.connect()
+    const ready = async () => (await bot.app.request('/health/ready')).status
+    expect(await ready()).toBe(200)
+
+    const dropped = new Promise<number>(resolve => {
+      pool.once('error', () => { void ready().then(resolve) })
+    })
+    const { rows } = await pool.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')
+    await admin.getClient().query('SELECT pg_terminate_backend($1)', [rows[0]!.pid])
+    expect(await dropped).toBe(503)
+
+    await settle(async () => (await ready()) === 200, 10_000)
+    await bot.shutdown(1_000)
+    await pool.end()
   }, SLOW_DB_TIMEOUT_MS)
 
   test('the thread handoff lock renews while held and waits rather than skips', async () => {

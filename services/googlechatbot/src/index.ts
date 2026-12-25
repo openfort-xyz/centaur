@@ -219,12 +219,20 @@ export function createGooglechatbot(
   if (!options.state && !hasDatabase) {
     throw new Error('GOOGLECHATBOT_DATABASE_URL or DATABASE_URL is required')
   }
-  const state =
+  let reconnecting = false
+  const state: StateAdapter =
     options.state
     ?? createDefaultState(config, error => {
       logWarn('googlechatbot_state_pool_error', error)
       stateStatus.connected = false
       setGauge('googlechatbot_state_connected', 0)
+      // The pool replaces a dropped connection by itself; readiness returns as
+      // soon as a query succeeds again.
+      if (reconnecting) return
+      reconnecting = true
+      void ensureStateConnected(state, config, stateStatus).finally(() => {
+        reconnecting = false
+      })
     })
   const client = new ChatEdgeClient(config, { quotaState: state })
   const stateConnected = ensureStateConnected(state, config, stateStatus)

@@ -189,6 +189,8 @@ export async function ensureStateConnected(
     status.attempts = attempt + 1
     try {
       await state.connect()
+      // Once connected, `connect` returns without asking the database again.
+      await postgresPool(state)?.query('SELECT 1')
       status.connected = true
       setGauge('googlechatbot_state_connected', 1)
       return
