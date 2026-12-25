@@ -193,6 +193,15 @@ describe('reasoningForModel', () => {
   test('validates Nanocode efforts against the selected model', () => {
     expect(reasoningForModel('nanocode', 'gpt-5.6-terra', 'low')).toBe('low')
     expect(reasoningForModel('nanocode', 'gpt-5.6-terra', 'minimal')).toBeUndefined()
+    expect(reasoningForModel('nanocode', 'claude-opus-5-6', 'xhigh')).toBe('xhigh')
+    expect(reasoningForModel('nanocode', 'claude-haiku-4-5', 'high')).toBeUndefined()
+  })
+
+  test('accepts ultra on the gpt-6.2 and gpt-6.3 models', () => {
+    for (const model of ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.3-astra']) {
+      expect(reasoningForModel('nanocode', model, 'high')).toBe('high')
+      expect(reasoningForModel('codex', model, 'ultra')).toBe('ultra')
+    }
   })
 })
 

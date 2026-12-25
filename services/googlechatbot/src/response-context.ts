@@ -2,6 +2,7 @@
 
 import claudeSettings from '../../../harness/claude/settings.json'
 import codexConfig from '../../../harness/codex/config.toml'
+import { logWarn } from './logging'
 
 const HARNESS_DISPLAY_NAMES: Record<string, string> = {
   claudecode: 'Claude Code',
@@ -16,7 +17,7 @@ const STANDARD_CODEX_REASONING_EFFORTS = new Set(['none', 'low', 'medium', 'high
 const PRO_CODEX_REASONING_EFFORTS = new Set(['medium', 'high', 'xhigh'])
 const CODEX_MODEL_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh'])
 const GPT_5_6_REASONING_EFFORTS = new Set([...STANDARD_CODEX_REASONING_EFFORTS, 'max'])
-const GPT_6_ASTRA_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+const GPT_6_ULTRA_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
 // Claude Code `effortLevel` values; applied per turn by the harness server.
 const CLAUDE_CODE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
 // Pi thinking levels (`none` runs with thinking off); applied per turn by the
@@ -51,10 +52,13 @@ const CODEX_REASONING_EFFORTS_BY_MODEL: Record<string, ReadonlySet<string>> = {
   'gpt-5.6-luna': GPT_5_6_REASONING_EFFORTS,
   'gpt-5.6-sol': GPT_5_6_REASONING_EFFORTS,
   'gpt-5.6-terra': GPT_5_6_REASONING_EFFORTS,
-  'gpt-6-astra': GPT_6_ASTRA_REASONING_EFFORTS,
+  'gpt-6-astra': GPT_6_ULTRA_REASONING_EFFORTS,
   'gpt-6-sol': GPT_5_6_REASONING_EFFORTS,
-  'gpt-6.1-sol': GPT_6_ASTRA_REASONING_EFFORTS,
-  'gpt-6.1-terra': GPT_6_ASTRA_REASONING_EFFORTS,
+  'gpt-6.1-sol': GPT_6_ULTRA_REASONING_EFFORTS,
+  'gpt-6.1-terra': GPT_6_ULTRA_REASONING_EFFORTS,
+  'gpt-6.2-astra': GPT_6_ULTRA_REASONING_EFFORTS,
+  'gpt-6.2-sol': GPT_6_ULTRA_REASONING_EFFORTS,
+  'gpt-6.3-astra': GPT_6_ULTRA_REASONING_EFFORTS,
   'gpt-6-luna': GPT_5_6_REASONING_EFFORTS
 }
 
@@ -141,31 +145,37 @@ export function effectiveReasoningForHarness(
   return requested?.trim().toLowerCase() || defaultReasoningForHarness(key, configured)
 }
 
+/** The efforts a harness accepts for a model, or undefined when it has no known set. */
+function supportedReasoningEfforts(
+  harness: string | undefined,
+  model: string | undefined
+): ReadonlySet<string> | undefined {
+  if (harness === 'pi' || harness === 'omp') return PI_REASONING_EFFORTS
+  const byModel = (efforts: Record<string, ReadonlySet<string>>) =>
+    Object.entries(efforts).find(
+      ([modelId]) => model === modelId || model?.startsWith(`${modelId}-20`)
+    )?.[1]
+  // Nanocode also runs Claude models.
+  if (harness === 'claudecode' || (harness === 'nanocode' && model?.startsWith('claude-'))) {
+    return byModel(CLAUDE_REASONING_EFFORTS_BY_MODEL) ?? CLAUDE_CODE_REASONING_EFFORTS
+  }
+  if (harness !== 'codex' && harness !== 'nanocode') return undefined
+  return byModel(CODEX_REASONING_EFFORTS_BY_MODEL)
+}
+
 /** Returns the requested effort only when the selected model supports it. */
 export function reasoningForModel(
   harnessType: string | null | undefined,
   model: string | null | undefined,
   reasoning: string | null | undefined
 ): string | undefined {
+  const effort = reasoning?.trim().toLowerCase()
+  if (!effort) return undefined
   const harness = harnessType?.trim().toLowerCase()
   const selectedModel = model?.trim().toLowerCase()
-  const effort = reasoning?.trim().toLowerCase()
-  if (harness === 'claudecode') {
-    const supported =
-      Object.entries(CLAUDE_REASONING_EFFORTS_BY_MODEL).find(
-        ([modelId]) => selectedModel === modelId || selectedModel?.startsWith(`${modelId}-20`)
-      )?.[1] ?? CLAUDE_CODE_REASONING_EFFORTS
-    return effort && supported.has(effort) ? effort : undefined
-  }
-  if (harness === 'pi' || harness === 'omp') {
-    return effort && PI_REASONING_EFFORTS.has(effort) ? effort : undefined
-  }
-  if (!selectedModel || !effort) return undefined
-  if (harness !== 'codex' && harness !== 'nanocode') return undefined
-  const supported = Object.entries(CODEX_REASONING_EFFORTS_BY_MODEL).find(
-    ([modelId]) => selectedModel === modelId || selectedModel.startsWith(`${modelId}-20`)
-  )?.[1]
-  return supported?.has(effort) ? effort : undefined
+  if (supportedReasoningEfforts(harness, selectedModel)?.has(effort)) return effort
+  logWarn('googlechatbot_reasoning_effort_dropped', { harness, model: selectedModel, effort })
+  return undefined
 }
 
 // Claude model IDs: family, dash-separated version, optional variant words,
