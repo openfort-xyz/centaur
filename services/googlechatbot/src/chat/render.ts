@@ -501,7 +501,8 @@ function tableRowsToList(rows: string[][]): string[] {
 
   for (const row of rows.slice(2)) {
     if (!row.some(cell => cell.trim())) continue
-    const title = row[0]?.trim()
+    // The whole title is bold, so emphasis inside it would only leave stray markers.
+    const title = rewriteMarkup(row[0]?.trim() ?? '', stripEmphasis)
     if (title) out.push(`**${title}**`)
     for (let c = 1; c < Math.max(header.length, row.length); c += 1) {
       const value = row[c]?.trim()
@@ -511,6 +512,7 @@ function tableRowsToList(rows: string[][]): string[] {
     }
     out.push('')
   }
+  if (!out.length) return [header.filter(Boolean).join(' | ')]
   while (out.length && out[out.length - 1] === '') out.pop()
   return out
 }

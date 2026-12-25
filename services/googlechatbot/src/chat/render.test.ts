@@ -251,6 +251,20 @@ describe('markdownToChatMessage', () => {
     expect(flattenCardProseInline('Edit `__init__.py`')).toBe('Edit `__init__.py`')
   })
 
+  test('a wide table keeps its header when it has no data rows', () => {
+    const wide = '| ' + 'a'.repeat(40) + ' | ' + 'b'.repeat(40) + ' |\n| --- | --- |'
+    expect(fenceMarkdownTables(`Results:\n\n${wide}\n\nNone found.`)).toBe(
+      `Results:\n\n${'a'.repeat(40)} | ${'b'.repeat(40)}\n\nNone found.`
+    )
+  })
+
+  test('a record-list title that is already bold is not wrapped twice', () => {
+    const table = (title: string) => `| Topic | Note |\n| --- | --- |\n| ${title} | ${'long '.repeat(20)}|`
+    expect(markdownToChatMessage(table('**Speed**')).text).toStartWith('*Speed*\n')
+    expect(markdownToChatMessage(table('__Speed__')).text).toStartWith('*Speed*\n')
+    expect(markdownToChatMessage(table('**Speed** of `a_b`')).text).toStartWith('*Speed of `a_b`*\n')
+  })
+
   test('normalizeCardBreaks collapses mashing blank lines but keeps lists and gaps after lists', () => {
     // Blank line between two TEXT lines (which a card collapses → mash) becomes a
     // single `\n` break; a blank line AFTER a list item is kept (safe + a gap).
