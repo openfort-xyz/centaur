@@ -1,6 +1,6 @@
 import type { Ctx, RequestInit } from "../centaur";
-import { query, type Params } from "../_lib/http";
-import { downloadTo, multipart, outputPath, requireFiles, safeFilename, type SavedFile } from "../_lib/files";
+import { query, readJson, type Params } from "../_lib/http";
+import { downloadTo, multipart, outputPath, requireFiles, type SavedFile } from "../_lib/files";
 
 // Results are the Centaur API's Google Chat payloads, passed through: Google Chat's own resources
 // (`spaces/…`, `spaces/…/messages/…`) plus `next_page_token` for paging. The API checks the
@@ -31,10 +31,7 @@ export interface ScannedMessage {
   permalink: string;
   channel_id: string;
   thread_ts: string | null;
-  reply_count: number;
   reactions: Body[];
-  type: "message";
-  subtype: null;
   replies?: ScannedMessage[];
   replies_has_more?: boolean;
 }
@@ -161,11 +158,11 @@ async function pages(
   return { items, pages_scanned: scanned, next_page_token: token };
 }
 
-async function scanMessages(ctx: Ctx, args: ScanArgs, filter?: string): Promise<Scan<Message>> {
+async function scanMessages(ctx: Ctx, args: ScanArgs): Promise<Scan<Message>> {
   const path = `${spacePath(args.space)}/messages`;
   const scan = await pages(
     args.max_pages ?? 5,
-    (token) => api(ctx, path, { params: { page_size: args.page_size ?? 100, page_token: token, filter } }),
+    (token) => api(ctx, path, { params: { page_size: args.page_size ?? 100, page_token: token } }),
     "messages",
   );
   const messages = scan.items as Message[];
@@ -190,10 +187,7 @@ function flatten(space: string, message: Message, reactions?: Map<string, Body[]
     permalink: `https://mail.google.com/chat/u/0/#chat/space/${spaceId}/${name.split("/").pop() ?? ""}`,
     channel_id: space,
     thread_ts: message.thread?.name || null,
-    reply_count: 0,
     reactions: reactions?.get(name) ?? [],
-    type: "message",
-    subtype: null,
   };
 }
 
@@ -252,6 +246,23 @@ export async function message_reactions(
   });
 }
 
+/** Every scanned message's first page of reactions, each tagged with `messageName`. */
+async function scanReactions(
+  ctx: Ctx,
+  args: ScanArgs,
+  messages: Message[],
+): Promise<{ reactions: Body[]; truncated: boolean }> {
+  const found: Body[] = [];
+  let truncated = false;
+  for (const message of messages) {
+    if (typeof message.name !== "string") continue;
+    const page = await message_reactions({ message: message.name, page_size: args.page_size ?? 100 }, ctx);
+    for (const item of page.reactions ?? []) found.push({ ...item, messageName: message.name });
+    truncated = truncated || Boolean(pageToken(page));
+  }
+  return { reactions: found, truncated };
+}
+
 /**
  * Reactions across a bounded scan of a space's recent messages, each tagged with `messageName`.
  * `truncated` when the scan or any message's reactions had more pages. Reacting is not supported.
@@ -261,15 +272,13 @@ export async function reactions(
   ctx: Ctx,
 ): Promise<{ reactions: Body[]; pages_scanned: number; truncated: boolean; next_page_token: string | null }> {
   const scan = await scanMessages(ctx, args);
-  const found: Body[] = [];
-  let incomplete = scan.truncated;
-  for (const message of scan.messages) {
-    if (typeof message.name !== "string") continue;
-    const page = await message_reactions({ message: message.name, page_size: args.page_size ?? 100 }, ctx);
-    for (const item of page.reactions ?? []) found.push({ ...item, messageName: message.name });
-    incomplete = incomplete || Boolean(pageToken(page));
-  }
-  return { reactions: found, pages_scanned: scan.pages_scanned, truncated: incomplete, next_page_token: scan.next_page_token };
+  const reacted = await scanReactions(ctx, args, scan.messages);
+  return {
+    reactions: reacted.reactions,
+    pages_scanned: scan.pages_scanned,
+    truncated: scan.truncated || reacted.truncated,
+    next_page_token: scan.next_page_token,
+  };
 }
 
 /** Case-insensitive substring search over a bounded scan of a space's history, newest first. */
@@ -291,10 +300,7 @@ const QUESTION_PREFIXES = [
 ];
 
 /** Question-like messages (ending in `?` or starting with how/why/what/…) in a bounded scan. */
-export async function questions(
-  args: ScanArgs,
-  ctx: Ctx,
-): Promise<Scan<ScannedMessage> & { space: string; questions: ScannedMessage[] }> {
+export async function questions(args: ScanArgs, ctx: Ctx): Promise<Scan<ScannedMessage> & { space: string }> {
   const scan = await scanMessages(ctx, args);
   const found = scan.messages
     .filter((m) => {
@@ -303,7 +309,7 @@ export async function questions(
       return text.length > 10 && (text.endsWith("?") || QUESTION_PREFIXES.some((p) => lowered.startsWith(p)));
     })
     .map((m) => flatten(args.space, m));
-  return { ...scan, space: args.space, messages: found, questions: found };
+  return { ...scan, space: args.space, messages: found };
 }
 
 /**
@@ -315,7 +321,7 @@ export async function dump(args: ScanArgs & { max_threads?: number }, ctx: Ctx):
   if (maxThreads < 0) throw new Error("max_threads cannot be negative");
   const space = await space_info({ space: args.space }, ctx);
   const scan = await scanMessages(ctx, args);
-  const reacted = await reactions(args, ctx);
+  const reacted = await scanReactions(ctx, args, scan.messages);
   const byMessage = new Map<string, Body[]>();
   for (const reaction of reacted.reactions) {
     const key = String(reaction.messageName ?? "");
@@ -340,7 +346,6 @@ export async function dump(args: ScanArgs & { max_threads?: number }, ctx: Ctx):
     messages,
     has_more: scan.truncated,
     next_cursor: scan.next_page_token,
-    continuation_available: incomplete,
     truncated: incomplete,
     limits: { message_pages: args.max_pages ?? 5, page_size: args.page_size ?? 100, thread_limit: maxThreads },
     stats: {
@@ -379,16 +384,9 @@ export async function feedback(args: ScanArgs, ctx: Ctx): Promise<Body> {
       summary: message.text.slice(0, 200),
       evidence: { reactions: message.reactions },
       reporter_user: message.user,
-      status: "new",
     });
   }
-  return {
-    channel: dumped.channel,
-    channel_id: args.space,
-    items,
-    truncated: dumped.truncated,
-    continuation_available: dumped.continuation_available,
-  };
+  return { channel: dumped.channel, channel_id: args.space, items, truncated: dumped.truncated };
 }
 
 /** One page of attachments posted in a space (`files`); follow `next_page_token`. */
@@ -444,18 +442,18 @@ export async function download_file(args: { attachment: string; path?: string },
   requireFiles(ctx, "google_chat.download_file");
   const resource = attachmentPath(args.attachment);
   const info = await api(ctx, resource);
-  const name = String(info.contentName || args.attachment.split("/").pop() || "attachment");
-  const path = outputPath(args.path, "google_chat", safeFilename(name, "attachment"));
+  const name = String(info.contentName || args.attachment.split("/").pop());
+  const path = outputPath(args.path, "google_chat", name);
   const saved = await downloadTo(ctx, `${base(ctx)}${resource}/download`, path, `downloading ${args.attachment}`, {
     headers: headers(ctx),
   });
   return { ...saved, file: info };
 }
 
-/** Whether the Google Chat API is reachable for this caller, and how many spaces one page shows. */
-export async function health(args: {}, ctx: Ctx): Promise<{ reachable: true; via: "api-rs"; spaces: number }> {
+/** How many spaces one page shows this caller; throws when the Google Chat API is not reachable. */
+export async function health(args: {}, ctx: Ctx): Promise<{ spaces: number }> {
   const result = await spaces({ page_size: 1 }, ctx);
-  return { reachable: true, via: "api-rs", spaces: (result.spaces ?? []).length };
+  return { spaces: (result.spaces ?? []).length };
 }
 
 /** Write: post `text` to a space, optionally as a reply in `thread` (`spaces/AAAA/threads/BBBB`). */
@@ -518,7 +516,5 @@ export async function upload_file(
     body: form.body,
     timeout_ms: UPLOAD_TIMEOUT_MS,
   });
-  const text = await res.text();
-  if (!res.ok) throw new Error(`Centaur API ${path} returned HTTP ${res.status}: ${text.slice(0, 1000)}`);
-  return JSON.parse(text) as Message;
+  return readJson(res, `Centaur API ${path}`);
 }
