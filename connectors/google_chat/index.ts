@@ -32,6 +32,7 @@ export interface ScannedMessage {
   channel_id: string;
   thread_ts: string | null;
   reactions: Body[];
+  /** The thread's other messages, on its oldest scanned message only. */
   replies?: ScannedMessage[];
   replies_has_more?: boolean;
 }
@@ -336,17 +337,18 @@ export async function dump(args: ScanArgs & { max_threads?: number }, ctx: Ctx):
   }
   const messages = scan.messages.map((m) => flatten(args.space, m, byMessage));
   const threadNames = [...new Set(scan.messages.map((m) => m.thread?.name).filter((n): n is string => Boolean(n)))];
+  let repliesCut = false;
   for (const threadName of threadNames.slice(0, maxThreads)) {
     const page = await thread({ thread: threadName, page_size: args.page_size ?? 100 }, ctx);
-    const replies = ((page.messages ?? []) as Message[]).map((m) => flatten(args.space, m, byMessage));
-    for (const message of messages) {
-      if (message.thread_ts !== threadName) continue;
-      message.replies = replies;
-      message.replies_has_more = Boolean(pageToken(page));
-    }
+    const oldest = scan.messages.findLastIndex((m) => m.thread?.name === threadName);
+    messages[oldest].replies = ((page.messages ?? []) as Message[])
+      .filter((m) => m.name !== scan.messages[oldest].name)
+      .map((m) => flatten(args.space, m, byMessage));
+    messages[oldest].replies_has_more = Boolean(pageToken(page));
+    repliesCut = repliesCut || Boolean(pageToken(page));
   }
   const expanded = Math.min(threadNames.length, maxThreads);
-  const incomplete = scan.truncated || reacted.truncated || threadNames.length > maxThreads;
+  const incomplete = scan.truncated || reacted.truncated || repliesCut || threadNames.length > maxThreads;
   return {
     channel: space.displayName || space.name || args.space,
     channel_id: args.space,
