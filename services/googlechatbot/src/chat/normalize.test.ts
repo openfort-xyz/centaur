@@ -741,6 +741,10 @@ describe('normalizeChatText', () => {
     expect(normalizeChatText(input)).toBe(input)
   })
 
+  test('decodes an escaped entity only once', () => {
+    expect(normalizeChatText('write &amp;lt; for &lt;')).toBe('write &lt; for <')
+  })
+
   test('preserves links and decodes HTML entities', () => {
     const out = normalizeChatText('see <https://example.com|the docs> &lt;here&gt;', undefined)
     expect(out).toBe('see the docs (https://example.com) <here>')

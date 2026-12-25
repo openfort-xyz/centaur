@@ -402,11 +402,11 @@ export function normalizeChatText(input: string, senderResourceName?: string): s
     .replace(/<users\/([^>]{1,320})>/gi, '@$1')
     .replace(/<(https?:\/\/[^|>]+)\|([^>]+)>/gi, '$2 ($1)')
     .replace(/<(https?:\/\/[^>]+)>/gi, '$1')
-    .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&') // last, so `&amp;lt;` decodes once, to `&lt;`
     .trim()
 }
 
