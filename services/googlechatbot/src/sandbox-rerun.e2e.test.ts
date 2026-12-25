@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { createMemoryState } from '@chat-adapter/state-memory'
 import { createGooglechatbot, type Googlechatbot, type ProactivityRuntime } from './index'
 import { loadConfig } from './config'
-import { STOP_CARD_FUNCTION } from './renderer'
+import { STOP_CARD_FUNCTION } from './constants'
 import { acceptWork, type GoogleChatWorkObligation } from './state'
 import { installSessionMock, threadKeyFor, waitFor, type SessionMock } from './test-session-mock'
 
@@ -247,7 +247,6 @@ describe('a nanocode answer that asks for the sandbox reruns the same message th
       executionId: 'exec-crashed',
       failures: 0,
       identityVerified: false,
-      lastEventId: 0,
       sandboxRerun: 'eligible',
       stage: 'rendering',
       workId: crypto.randomUUID()

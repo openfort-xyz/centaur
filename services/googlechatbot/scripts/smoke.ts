@@ -96,7 +96,7 @@ function installMockFetch(jwk: JsonWebKey & { kid: string }): {
     }
     if (url.endsWith('/api/workflows/events')) return Response.json({})
     if (method === 'POST' && /\/api\/session\/[^/]+$/.test(url)) {
-      return Response.json({ status: 'idle' })
+      return Response.json({ status: 'idle', persona_id: null })
     }
     return Response.json({ messages: [] })
   }) as typeof fetch
@@ -307,7 +307,6 @@ async function runRestartRenderSmoke(): Promise<void> {
     executionId: 'fixture-execution',
     failures: 0,
     identityVerified: true,
-    lastEventId: 1,
     stage: 'rendering',
     workId: crypto.randomUUID()
   }

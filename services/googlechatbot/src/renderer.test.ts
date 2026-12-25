@@ -2,11 +2,9 @@ import { test, expect, describe } from 'bun:test'
 import {
   consumeRenderStream,
   createRenderState,
-  createRendererWriteScheduler,
   finalMessageBodies,
   finalizeRender,
-  type RenderTarget,
-  type RendererWriteScheduler
+  type RenderTarget
 } from './renderer'
 import { ChatApiError, type ChatEdgeClient } from './chat/client'
 import type { GoogleChatMessage } from './chat/types'
@@ -49,13 +47,11 @@ function stubClient(capture: Capture): ChatEdgeClient {
   } as unknown as ChatEdgeClient
 }
 
-const immediateWrites: RendererWriteScheduler = { run: async (_space, write) => write() }
-
 function target(overrides: Partial<RenderTarget> = {}): RenderTarget {
   return {
     spaceName: 'spaces/AAAA',
     ackMessageName: 'spaces/AAAA/messages/M1',
-    writeScheduler: immediateWrites,
+    fallbackMessageId: 'client-centaur-fallback',
     ...overrides
   }
 }
@@ -131,6 +127,8 @@ describe('finalizeRender surface selection', () => {
             } as RustSessionStreamEvent
           }
           await consumeRenderStream(client, resumed(), target(), state)
+        } else {
+          state.error = state.streamError
         }
         await finalizeRender(client, target(), state)
         if (outcome === 'success') expect(capture.body?.text).toBe('Recovered answer')
@@ -362,73 +360,22 @@ describe('finalizeRender surface selection', () => {
   })
 })
 
-describe('renderer write scheduling', () => {
-  test('serializes a status pulse and final write without real sleeps', async () => {
-    let now = 10_000
-    const starts: Array<{ at: number; text: string | undefined }> = []
-    const scheduler = createRendererWriteScheduler({
-      now: () => now,
-      sleep: async milliseconds => { now += milliseconds }
-    })
-    const client = {
-      updateMessage: async (_name: string, body: Partial<GoogleChatMessage>) => {
-        starts.push({ at: now, text: body.text })
-        return {}
-      }
-    } as unknown as ChatEdgeClient
-    async function* stream(): AsyncGenerator<RustSessionStreamEvent> {
-      yield {
-        eventKind: 'session.activity_summary',
-        data: { summary: 'Running tests' }
-      } as RustSessionStreamEvent
+test('an activity summary updates the status line before the final replaces it', async () => {
+  const texts: Array<string | undefined> = []
+  const client = {
+    updateMessage: async (_name: string, body: Partial<GoogleChatMessage>) => {
+      texts.push(body.text)
+      return {}
     }
-    const state = createRenderState()
-    const renderTarget = target({ writeScheduler: scheduler })
+  } as unknown as ChatEdgeClient
+  async function* stream(): AsyncGenerator<RustSessionStreamEvent> {
+    yield { eventKind: 'session.activity_summary', data: { summary: 'Running tests' } }
+    yield { eventKind: 'session.execution_completed', data: { result_text: 'All green' } }
+  }
+  const state = createRenderState()
 
-    await consumeRenderStream(client, stream(), renderTarget, state)
-    await finalizeRender(client, renderTarget, state)
+  await consumeRenderStream(client, stream(), target(), state)
+  await finalizeRender(client, target(), state)
 
-    expect(starts).toHaveLength(2)
-    expect(starts[0]).toEqual({ at: 10_000, text: '_Centaur · Running tests…_' })
-    expect(starts[1]?.at).toBe(11_000)
-  })
-
-  test('serializes same-space writes one quota window apart without real sleeps', async () => {
-    let now = 10_000
-    const delays: number[] = []
-    const starts: number[] = []
-    const scheduler = createRendererWriteScheduler({
-      now: () => now,
-      sleep: async milliseconds => {
-        delays.push(milliseconds)
-        now += milliseconds
-      }
-    })
-
-    await Promise.all([
-      scheduler.run('spaces/AAAA', async () => { starts.push(now) }),
-      scheduler.run('spaces/AAAA', async () => { starts.push(now) }),
-      scheduler.run('spaces/AAAA', async () => { starts.push(now) })
-    ])
-
-    expect(starts).toEqual([10_000, 11_000, 12_000])
-    expect(delays).toEqual([1_000, 1_000])
-  })
-
-  test('does not serialize writes to different spaces', async () => {
-    let now = 5_000
-    const delays: number[] = []
-    const scheduler = createRendererWriteScheduler({
-      now: () => now,
-      sleep: async milliseconds => {
-        delays.push(milliseconds)
-        now += milliseconds
-      }
-    })
-    await Promise.all([
-      scheduler.run('spaces/A', async () => undefined),
-      scheduler.run('spaces/B', async () => undefined)
-    ])
-    expect(delays).toEqual([])
-  })
+  expect(texts).toEqual(['_Centaur · Running tests…_', 'All green'])
 })

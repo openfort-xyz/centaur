@@ -7,6 +7,7 @@ import { ChatApiError, type ChatEdgeClient } from './chat/client'
 import {
   CARD_FALLBACK_TEXT,
   hasStandaloneImage,
+  longestFittingEnd,
   markdownToChatMessage,
   messageUtf8Bytes
 } from './chat/render'
@@ -23,7 +24,6 @@ export const INITIAL_STATUS = '_Centaur is thinking…_'
 export const STEERING_STATUS = '_Centaur · added to the running turn…_'
 export const BUSY_STATUS =
   "_Centaur · someone else's turn is still running in this thread. Ask again once it finishes._"
-export { STOP_CARD_FUNCTION } from './constants'
 
 /** How the Stop button calls back: a bare function name for Chat API apps,
  * or the Add-on's exact HTTP endpoint plus an `actionName` parameter
@@ -52,7 +52,6 @@ export function stopControlCards(action: StopCardAction): NonNullable<GoogleChat
 }
 
 const STATUS_FLUSH_INTERVAL_MS = 1_000
-const WRITE_INTERVAL_MS = 1_000
 const EMPTY_ANSWER_TEXT = 'Execution completed, but no final text was captured.'
 
 // A message with both `text` and `cardsV2` renders the text as a bubble ABOVE
@@ -81,62 +80,21 @@ export type RenderTarget = {
   ackMessageName: string
   /** Thread to fall back into if the ack no longer exists and we must post fresh. */
   threadName?: string
-  /** Optional "Open chat in Console · MODEL · Harness" trailer widget, set on
-   * the first assistant message of a thread (see console-session-link.ts). */
+  /** Response metadata and persona notice shown under the answer (see
+   * response-context.ts). */
   consoleSessionWidget?: GoogleChatCardWidget
   /** Prompt asked for plain text — deliver via the `text` surface, no cards. */
   plainTextOnly?: boolean
   /** Stable custom message ID makes fallback creation retry-safe after crashes. */
-  fallbackMessageId?: string
+  fallbackMessageId: string
   /** Cards every status edit must keep on the acknowledgement (the Stop
    * control). updateMessage PATCHes `text,cardsV2` together, so a status edit
    * without them would silently strip the button. Re-read per edit so a stop
    * that already landed is not re-added; the final replaces them. */
   liveCards?: () => Promise<GoogleChatMessage['cardsV2']>
-  /** Test seam; production uses one per-client, per-space write scheduler. */
-  writeScheduler?: RendererWriteScheduler
 }
 
 type FinalMessageBody = Partial<GoogleChatMessage> & { fallbackText?: string }
-
-export type RendererWriteScheduler = {
-  run: <T>(spaceName: string, write: () => Promise<T>) => Promise<T>
-}
-
-/** Serialize writes per space and leave one full quota window between starts. */
-export function createRendererWriteScheduler(opts: {
-  now?: () => number
-  sleep?: (milliseconds: number) => Promise<void>
-  intervalMs?: number
-} = {}): RendererWriteScheduler {
-  const now = opts.now ?? Date.now
-  const sleep = opts.sleep
-    ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)))
-  const intervalMs = opts.intervalMs ?? WRITE_INTERVAL_MS
-  const tails = new Map<string, Promise<void>>()
-  const nextStart = new Map<string, number>()
-
-  return {
-    run<T>(spaceName: string, write: () => Promise<T>): Promise<T> {
-      const previous = tails.get(spaceName) ?? Promise.resolve()
-      const scheduled = previous.catch(() => undefined).then(async () => {
-        const delay = Math.max(0, (nextStart.get(spaceName) ?? 0) - now())
-        if (delay) await sleep(delay)
-        const result = await write()
-        nextStart.set(spaceName, now() + intervalMs)
-        return result
-      })
-      const tail = scheduled.then(() => undefined, () => undefined)
-      tails.set(spaceName, tail)
-      void tail.finally(() => {
-        if (tails.get(spaceName) === tail) tails.delete(spaceName)
-      })
-      return scheduled
-    }
-  }
-}
-
-const clientWriteSchedulers = new WeakMap<ChatEdgeClient, RendererWriteScheduler>()
 
 /**
  * Accumulate one execution across SSE reconnects. Status edits update the
@@ -195,7 +153,6 @@ export async function finalizeRender(
   target: RenderTarget,
   state: RenderState
 ): Promise<'updated' | 'created'> {
-  if (!state.terminal) state.error ??= state.streamError
   await applyRendererEvents(client, target, state, state.mapper.flush())
   return deliverFinal(client, target, state)
 }
@@ -245,7 +202,6 @@ async function pulse(
   target: RenderTarget,
   state: RenderState
 ): Promise<void> {
-  if (!target.ackMessageName) return
   // Strip `_`/`*` from the agent-supplied status so a token like `test_foo`
   // doesn't prematurely close the `_…_` italic wrapper.
   const status = state.statusLine.slice(0, 80).replace(/[_*]/g, '')
@@ -258,9 +214,7 @@ async function pulse(
 
   try {
     const cardsV2 = target.liveCards ? await target.liveCards() : undefined
-    await rendererWrite(client, target).run(target.spaceName, () =>
-      client.updateMessage(target.ackMessageName, { text, ...(cardsV2 ? { cardsV2 } : {}) })
-    )
+    await client.updateMessage(target.ackMessageName, { text, ...(cardsV2 ? { cardsV2 } : {}) })
   } catch (error) {
     logWarn('googlechatbot_status_pulse_failed', error)
   }
@@ -282,16 +236,10 @@ async function deliverFinal(
 
   for (let index = 0; index < bodies.length; index += 1) {
     const body = bodies[index]!
-    assertMessageSize(
-      body,
-      index === 0 && target.ackMessageName ? undefined : target.threadName
-    )
-    if (index === 0 && target.ackMessageName) {
+    if (index === 0) {
       const update = { text: body.text ?? '', cardsV2: body.cardsV2 ?? [] }
       try {
-        await rendererWrite(client, target).run(target.spaceName, () =>
-          client.updateMessage(target.ackMessageName, update)
-        )
+        await client.updateMessage(target.ackMessageName, update)
         outcome = 'updated'
         continue
       } catch (error) {
@@ -312,12 +260,10 @@ async function createFinalPart(
 ): Promise<void> {
   const messageId = stablePartMessageId(target, index)
   try {
-    await rendererWrite(client, target).run(target.spaceName, () =>
-      client.createMessage(target.spaceName, body, {
-        messageId,
-        threadName: target.threadName
-      })
-    )
+    await client.createMessage(target.spaceName, body, {
+      messageId,
+      threadName: target.threadName
+    })
   } catch (error) {
     if (!(error instanceof ChatApiError) || error.status !== 409) throw error
   }
@@ -374,23 +320,11 @@ function textMessageBodies(
   let start = 0
   while (start < codePoints.length) {
     const cardsV2 = bodies.length === 0 ? trailerCards : []
-    let low = start + 1
-    let high = codePoints.length
-    let end = start
-    while (low <= high) {
-      const middle = Math.floor((low + high) / 2)
-      const body: FinalMessageBody = {
-        text: codePoints.slice(start, middle).join(''),
-        ...(cardsV2.length ? { fallbackText: CARD_FALLBACK_TEXT } : {}),
-        cardsV2
-      }
-      if (messageFits(body, threadName)) {
-        end = middle
-        low = middle + 1
-      } else {
-        high = middle - 1
-      }
-    }
+    const end = longestFittingEnd(codePoints, start, part => messageFits({
+      text: part,
+      ...(cardsV2.length ? { fallbackText: CARD_FALLBACK_TEXT } : {}),
+      cardsV2
+    }, threadName))
     if (end === start) {
       if (cardsV2.length) {
         const trailerOnly = { fallbackText: CARD_FALLBACK_TEXT, cardsV2 }
@@ -431,32 +365,11 @@ function withThread(body: FinalMessageBody, threadName?: string): FinalMessageBo
   return threadName ? { ...body, thread: { name: threadName } } : body
 }
 
-function rendererWrite(client: ChatEdgeClient, target: RenderTarget): RendererWriteScheduler {
-  if (target.writeScheduler) return target.writeScheduler
-  let scheduler = clientWriteSchedulers.get(client)
-  if (!scheduler) {
-    scheduler = createRendererWriteScheduler()
-    clientWriteSchedulers.set(client, scheduler)
-  }
-  return scheduler
-}
-
 function stablePartMessageId(target: RenderTarget, index: number): string {
-  const base = target.fallbackMessageId ?? `client-centaur-${stableHash(
-    target.ackMessageName || `${target.spaceName}:${target.threadName ?? ''}`
-  )}`
+  const base = target.fallbackMessageId
   if (index === 0) return base
   const suffix = `-part-${index + 1}`
   return `${base.slice(0, Math.max(1, 63 - suffix.length))}${suffix}`
-}
-
-function stableHash(value: string): string {
-  let hash = 0x811c9dc5
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index)
-    hash = Math.imul(hash, 0x01000193)
-  }
-  return (hash >>> 0).toString(36)
 }
 
 function finalText(state: RenderState): string {
@@ -483,11 +396,6 @@ function captureStreamError(event: RustSessionStreamEvent, state: RenderState): 
         if (kind === 'session.stream_error') state.streamError = error
         else state.error = state.error ?? error
       }
-    }
-    // A real failure/cancellation is final — don't resume. A bare stream_error
-    // is treated as transport noise and left resumable.
-    if (kind === 'session.execution_failed' || kind === 'session.execution_cancelled') {
-      state.terminal = true
     }
   }
 }

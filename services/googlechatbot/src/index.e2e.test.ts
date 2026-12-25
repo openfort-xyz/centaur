@@ -114,7 +114,11 @@ function installMockFetch(): {
     }
     if (method === 'POST' && /\/api\/session\/[^/]+$/.test(url)) {
       const active = activeThreads.some(key => decodeURIComponent(url).includes(key))
-      return new Response(JSON.stringify({ status: active ? 'executing' : 'idle', ...sessionFields }), {
+      return new Response(JSON.stringify({
+        status: active ? 'executing' : 'idle',
+        persona_id: null,
+        ...sessionFields
+      }), {
         status: 200,
         headers: { 'content-type': 'application/json' }
       })
@@ -245,7 +249,6 @@ describe('googlechatbot webhook e2e', () => {
       },
       failures: 0,
       identityVerified: false,
-      lastEventId: 0,
       stage: 'accepted',
       workId: crypto.randomUUID()
     }
@@ -586,7 +589,6 @@ describe('googlechatbot webhook e2e', () => {
         executionId: 'exec-recovery',
         failures: 0,
         identityVerified: true,
-        lastEventId: 9,
         stage: 'rendering',
         workId: crypto.randomUUID()
       }
@@ -649,7 +651,6 @@ describe('googlechatbot webhook e2e', () => {
         },
         failures: 0,
         identityVerified: false,
-        lastEventId: 0,
         stage,
         workId: crypto.randomUUID()
       }
@@ -690,7 +691,6 @@ describe('googlechatbot webhook e2e', () => {
       },
       failures: 0,
       identityVerified: true,
-      lastEventId: 0,
       stage: 'accepted',
       workId: crypto.randomUUID()
     }
@@ -1204,7 +1204,6 @@ describe('googlechatbot DM thread transcript', () => {
       executionId: 'exec-steering-finish',
       failures: 0,
       identityVerified: true,
-      lastEventId: 3,
       stage: 'rendering',
       workId: crypto.randomUUID()
     }
@@ -1248,7 +1247,6 @@ describe('googlechatbot DM thread transcript', () => {
         executionId: 'exec-dm-recovery',
         failures: 0,
         identityVerified: true,
-        lastEventId: 9,
         stage: 'rendering',
         workId: crypto.randomUUID()
       }

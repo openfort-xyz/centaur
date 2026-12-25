@@ -293,7 +293,6 @@ async function considerMessage(
       identityVerified: !appSender,
       ...(appSender ? { appSender } : {}),
       ...(userEmail ? { identityUserEmail: userEmail } : {}),
-      lastEventId: 0,
       stage: 'accepted',
       workId: randomUUID()
     }

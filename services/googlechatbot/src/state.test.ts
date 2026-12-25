@@ -66,7 +66,7 @@ describe('durable Google Chat state', () => {
         delays.push(delay)
       }
     )
-    expect(status).toEqual({ attempts: 3, connected: true, lastError: undefined })
+    expect(status).toEqual({ attempts: 3, connected: true })
     expect(delays).toEqual([2, 3])
   })
 
@@ -90,7 +90,6 @@ describe('durable Google Chat state', () => {
       executedMessageIds: ['m1'],
       forwardedMessageIds: ['m1'],
       harnessType: 'codex',
-      lastEventId: 7,
       model: 'gpt-5.6-sol',
       provider: 'openai'
     })
@@ -106,7 +105,6 @@ describe('durable Google Chat state', () => {
       executedMessageIds: ['m1'],
       forwardedMessageIds: ['m1'],
       harnessType: 'codex',
-      lastEventId: 7,
       model: 'gpt-5.6-sol',
       provider: 'openai'
     })
@@ -222,7 +220,6 @@ function obligation(): GoogleChatWorkObligation {
     },
     failures: 0,
     identityVerified: true,
-    lastEventId: 0,
     stage: 'accepted',
     workId: randomUUID()
   }
@@ -404,7 +401,7 @@ describe('durable recovery boundaries on PostgreSQL', () => {
     const work = obligation()
     await acceptWork(state, work)
     await requestWorkStop(state, work.workId, 1_700_000_000_000)
-    await requestWorkStop(state, randomUUID())
+    await requestWorkStop(state, randomUUID(), 1_700_000_000_000)
     expect(await workStopRequestedAt(state, work.workId)).toBe(1_700_000_000_000)
     expect(await listPendingWorkIds(state, prefix)).toEqual([work.workId])
     await clearWorkStop(state, work.workId)
@@ -461,27 +458,5 @@ describe('durable recovery boundaries on PostgreSQL', () => {
     release()
     await Promise.all([held, waiting])
     expect(order).toEqual(['first-start', 'first-end', 'second'])
-  }, SLOW_DB_TIMEOUT_MS)
-
-  test('legacy cache-entry thread leases are not consulted by lock-based workers', async () => {
-    // Baseline workers leased a whole thread via setIfNotExists on a cache
-    // key. The replacement uses the locks table, so the two never contend;
-    // the chart therefore rolls googlechatbot out with Recreate so old and
-    // new workers never run side by side. Legacy obligations themselves are
-    // plain work records and remain recoverable.
-    const { acceptWork, acquireLease, listPendingWorkIds } = await import('./state')
-    const prefix = `googlechatbot-test-${randomUUID()}`
-    const state = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
-    adapters.push(state)
-    await state.connect()
-    const legacy = obligation()
-    await state.set(workKey(legacy.workId), legacy, 60_000)
-    await state.set('googlechatbot:work:lease:thread-1', 'legacy-token', 60_000)
-    expect(await listPendingWorkIds(state, prefix)).toEqual([legacy.workId])
-    const lease = await acquireLease(state, 'googlechatbot:work:lease:thread-1', 1_000, 500)
-    expect(lease).not.toBeNull()
-    await lease!.release()
-    await acceptWork(state, { ...obligation(), workId: randomUUID() })
-    expect((await listPendingWorkIds(state, prefix)).length).toBe(2)
   }, SLOW_DB_TIMEOUT_MS)
 })

@@ -173,7 +173,11 @@ export function installSessionMock(): SessionMock {
       if (!action && method === 'POST') {
         await mock.beforeSessionCreate?.()
         const requested = mock.echoHarness ? (body as { harness_type?: string }).harness_type : undefined
-        return json({ status: mock.active.has(threadKey) ? 'executing' : 'idle', harness_type: requested ?? 'codex' })
+        return json({
+          status: mock.active.has(threadKey) ? 'executing' : 'idle',
+          harness_type: requested ?? 'codex',
+          persona_id: null
+        })
       }
       if (action === 'execute') {
         await mock.beforeExecute?.()

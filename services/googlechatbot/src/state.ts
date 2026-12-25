@@ -6,6 +6,7 @@ import type { GoogleChatEnvelope, NormalizedChatEvent } from './chat/types'
 import type { GoogleChatWorkflowEvent } from './chat/types'
 import { DEFAULT_THREAD_HISTORY_LIMIT } from './chat/normalize'
 import type { GoogleChatTurnMessage } from './session-api'
+import { logWarn } from './logging'
 import { setGauge } from './metrics'
 
 export const WORK_INDEX_KEY = 'googlechatbot:work:index'
@@ -18,7 +19,6 @@ const THREAD_STATE_IDS_CAP = 500
 export type StateConnectionStatus = {
   attempts: number
   connected: boolean
-  lastError?: string
 }
 
 /** A retained DM turn. Keep attachment metadata only; parts can contain 100 MiB of bytes. */
@@ -37,7 +37,6 @@ export type GoogleChatThreadState = {
   executedMessageIds?: string[]
   forwardedMessageIds?: string[]
   harnessType?: string | null
-  lastEventId?: number
   model?: string | null
   /** Persona pinned by api-rs when the thread's session was created. Null
    * means the thread is pinned without a persona. */
@@ -145,8 +144,6 @@ export type GoogleChatWorkObligation = {
   failures: number
   identityVerified: boolean
   identityUserEmail?: string
-  lastEventId: number
-  replacementMessageName?: string
   /** A nanocode turn may hand its message to the sandbox harness by answering
    * with the rerun sentinel: `eligible` while that is allowed, `requested`
    * once the second run was asked for, so a message reruns at most once. */
@@ -165,8 +162,7 @@ const noopLogger: Logger = {
 
 export function createDefaultState(
   config: AppConfig,
-  logger: Logger = noopLogger,
-  onPoolError?: (error: Error) => void
+  onPoolError: (error: Error) => void
 ): StateAdapter {
   const pool = new pg.Pool({
     connectionString:
@@ -175,14 +171,11 @@ export function createDefaultState(
     idleTimeoutMillis: config.GOOGLECHATBOT_STATE_POOL_IDLE_TIMEOUT_MS,
     max: config.GOOGLECHATBOT_STATE_POOL_MAX
   })
-  pool.on('error', error => {
-    onPoolError?.(error)
-    logger.warn('googlechatbot postgres pool error', { error: error.message })
-  })
+  pool.on('error', onPoolError)
   return createPostgresState({
     client: pool,
     keyPrefix: config.GOOGLECHATBOT_STATE_KEY_PREFIX,
-    logger: logger.child('postgres-state')
+    logger: noopLogger
   })
 }
 
@@ -197,12 +190,11 @@ export async function ensureStateConnected(
     try {
       await state.connect()
       status.connected = true
-      status.lastError = undefined
       setGauge('googlechatbot_state_connected', 1)
       return
     } catch (error) {
       status.connected = false
-      status.lastError = error instanceof Error ? error.message : String(error)
+      logWarn('googlechatbot_state_connect_failed', error, { attempt: status.attempts })
       setGauge('googlechatbot_state_connected', 0)
       const delay = Math.min(
         config.GOOGLECHATBOT_STATE_CONNECT_INITIAL_DELAY_MS * 2 ** attempt,
@@ -248,15 +240,14 @@ export function threadHandoffKey(threadKey: string): string {
 export async function withThreadHandoff<T>(
   state: StateAdapter,
   threadKey: string,
-  run: (lost: AbortSignal) => Promise<T>,
-  sleep: (ms: number) => Promise<void> = ms => new Promise(resolve => setTimeout(resolve, ms))
+  run: (lost: AbortSignal) => Promise<T>
 ): Promise<T> {
   const key = threadHandoffKey(threadKey)
   const deadline = Date.now() + HANDOFF_WAIT_MS
   let lease = await acquireLease(state, key, HANDOFF_TTL_MS, HANDOFF_RENEW_MS)
   while (!lease) {
     if (Date.now() >= deadline) throw new Error(`Google Chat thread handoff is busy: ${threadKey}`)
-    await sleep(50)
+    await new Promise(resolve => setTimeout(resolve, 50))
     lease = await acquireLease(state, key, HANDOFF_TTL_MS, HANDOFF_RENEW_MS)
   }
   try {
@@ -302,11 +293,9 @@ export async function listPendingWorkIds(
     `SELECT cache_key FROM chat_state_cache
      WHERE key_prefix = $1
        AND cache_key LIKE $2
-       AND cache_key NOT LIKE $3
-       AND cache_key <> $4
        AND (expires_at IS NULL OR expires_at > now())
      ORDER BY updated_at ASC`,
-    [keyPrefix, `${WORK_KEY_PREFIX}%`, `${WORK_KEY_PREFIX}lease:%`, WORK_INDEX_KEY]
+    [keyPrefix, `${WORK_KEY_PREFIX}%`]
   )
   return result.rows.map(row => row.cache_key.slice(WORK_KEY_PREFIX.length))
 }
@@ -335,13 +324,9 @@ export function workStopKey(workId: string): string {
 export async function requestWorkStop(
   state: StateAdapter,
   workId: string,
-  requestedAt: number = Date.now()
+  requestedAt: number
 ): Promise<void> {
   await state.set(workStopKey(workId), requestedAt, STOP_CONTROL_TTL_MS)
-}
-
-export async function workStopRequested(state: StateAdapter, workId: string): Promise<boolean> {
-  return (await workStopRequestedAt(state, workId)) !== null
 }
 
 /** The stop's request time, or null when no stop is bound to this work. */
@@ -591,5 +576,5 @@ function capIds(ids: string[]): string[] {
 function capTranscript(entries: TranscriptEntry[], limit: number): TranscriptEntry[] {
   const byId = new Map<string, TranscriptEntry>()
   for (const entry of entries) if (!byId.has(entry.id)) byId.set(entry.id, entry)
-  return Array.from(byId.values()).slice(-Math.max(1, Math.floor(limit)))
+  return Array.from(byId.values()).slice(-limit)
 }

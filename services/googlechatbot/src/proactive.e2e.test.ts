@@ -510,7 +510,6 @@ describe('contextual replies in an opted-in space', () => {
       acceptedAt: new Date(oldSentAt).toISOString(),
       dedupeKey: 'old-pending',
       identityVerified: false,
-      lastEventId: 0,
       failures: 0,
       stage: 'thinking',
       eventType: 'MESSAGE',
@@ -565,7 +564,7 @@ describe('contextual replies in an opted-in space', () => {
       } satisfies GoogleChatThreadState)
       const cached: GoogleChatWorkObligation = {
         workId: crypto.randomUUID(), acceptedAt: new Date(now).toISOString(), dedupeKey: 'cached',
-        identityVerified: false, lastEventId: 0, failures: 0, stage: 'accepted', eventType: 'MESSAGE', proactive: true,
+        identityVerified: false, failures: 0, stage: 'accepted', eventType: 'MESSAGE', proactive: true,
         event: {
           thread_key: THREAD, message_id: 'spaces/ROOM/messages/CACHED', space_name: 'spaces/ROOM', space_type: 'SPACE',
           user_id: 'users/U1', user_name: 'Alice', is_mention: false, parts: [{ type: 'text', text: 'an unmentioned follow-up' }],

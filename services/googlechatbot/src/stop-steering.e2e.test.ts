@@ -4,7 +4,7 @@ import { createGooglechatbot, type Googlechatbot } from './index'
 import { loadConfig } from './config'
 import { generateRsaKeyPair, signJwt } from './chat/test-jwt'
 import { renderMetrics, resetMetrics } from './metrics'
-import { STOP_CARD_FUNCTION } from './renderer'
+import { STOP_CARD_FUNCTION } from './constants'
 import {
   acceptWork,
   persistStopControl,
@@ -266,7 +266,6 @@ describe('stop reaches api-rs while the response stream is open', () => {
       executionId: 'exec-old',
       failures: 0,
       identityVerified: false,
-      lastEventId: 0,
       stage: 'rendering',
       workId: crypto.randomUUID()
     }
@@ -377,7 +376,6 @@ describe('stop reaches api-rs while the response stream is open', () => {
       },
       failures: 0,
       identityVerified: false,
-      lastEventId: 0,
       stage: 'thinking',
       workId: crypto.randomUUID()
     }

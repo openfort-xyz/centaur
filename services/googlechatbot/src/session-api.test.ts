@@ -81,11 +81,9 @@ describe('createSession', () => {
   }
 
   test('reports an active execution when api-rs says the session is executing', async () => {
-    // api-rs returns the session fields flat on the response body — mirror the
-    // real shape here so the stub can't drift from production again.
+    // api-rs returns the session fields flat on the response body.
     stubFetch({ thread_key: 'chat:spaces:AAAA:threads:T1', status: 'executing', harness_switched: false })
     const result = await createSession(loadConfig({}), 'chat:spaces:AAAA:threads:T1')
-    expect(result.status).toBe('executing')
     expect(result.activeExecution).toBe(true)
   })
 
@@ -95,17 +93,10 @@ describe('createSession', () => {
     expect(result.activeExecution).toBe(false)
   })
 
-  test('tolerates the legacy nested session shape', async () => {
-    stubFetch({ session: { status: 'executing' } })
-    const result = await createSession(loadConfig({}), 'chat:spaces:AAAA:threads:T1')
-    expect(result.activeExecution).toBe(true)
-  })
-
-  test('tolerates a response without a session status', async () => {
-    stubFetch({})
-    const result = await createSession(loadConfig({}), 'chat:spaces:AAAA:threads:T1')
-    expect(result.status).toBe('')
-    expect(result.activeExecution).toBe(false)
+  test('rejects a create response it cannot read instead of assuming an idle session', async () => {
+    globalThis.fetch = (async () =>
+      new Response('not json', { status: 200 })) as unknown as typeof fetch
+    await expect(createSession(loadConfig({}), 'chat:spaces:AAAA:threads:T1')).rejects.toThrow()
   })
 
   test('surfaces the harness api-rs actually persisted', async () => {
@@ -1312,18 +1303,12 @@ describe('createSession persona', () => {
     expect(withoutPersona.personaId).toBe('eng')
   })
 
-  test('distinguishes no persona (null) from an unreported one', async () => {
+  test('reports a session pinned without a persona as null', async () => {
     globalThis.fetch = (async () =>
       new Response(JSON.stringify({ status: 'idle', persona_id: null }), { status: 200 })
     ) as unknown as typeof fetch
     const pinnedWithout = await createSession(loadConfig({}), 'chat:spaces:AAAA:threads:T1')
     expect(pinnedWithout.personaId).toBeNull()
     expect(pinnedWithout.unavailableRequestedPersonaId).toBeUndefined()
-
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ status: 'idle' }), { status: 200 })
-    ) as unknown as typeof fetch
-    const unreported = await createSession(loadConfig({}), 'chat:spaces:AAAA:threads:T1')
-    expect('personaId' in unreported).toBe(false)
   })
 })
