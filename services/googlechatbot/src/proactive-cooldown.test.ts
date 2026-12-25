@@ -18,6 +18,10 @@ describe('normalizeAlertTitle', () => {
     expect(normalizeAlertTitle('\n  Rindexer p95 request duration > 2.5s')).toBe('rindexer p95 request duration')
     expect(normalizeAlertTitle('(12345) 99.5%')).toBe('')
     expect(normalizeAlertTitle('RPC down\nchain 8453')).not.toBe(normalizeAlertTitle('RPC down\nchain 137'))
+    for (const key of ['chain_id=', 'chainId: ', 'shard=', 'port:']) {
+      expect(normalizeAlertTitle(`RPC down\n${key}8453`)).not.toBe(normalizeAlertTitle(`RPC down\n${key}137`))
+    }
+    expect(normalizeAlertTitle('Report: 5 invalid: 3')).toBe(normalizeAlertTitle('Report: 9 invalid: 4'))
     expect(normalizeAlertTitle('Target down instance=10.0.3.4:9090'))
       .not.toBe(normalizeAlertTitle('Target down instance=10.0.3.5:9090'))
     expect(normalizeAlertTitle('High CPU\nvalue=0.93 usage=97.5% for 5m'))

@@ -29,7 +29,7 @@ export type RuleCooldownHit = { threadName: string; repeats: number }
  * The alert's first two lines with what varies between firings of one incident
  * removed: timestamps, counts and measured values (a number after `=`, `(` or
  * `:`, a decimal, or a number with a unit). Identifiers stay, digits included:
- * node-7, pro_<uuid>, `chain 8453`, an IP address. So two incidents that differ
+ * node-7, pro_<uuid>, `chain 8453`, `chain_id=8453`, an IP address. So two incidents that differ
  * only in what fired do not share a window. Empty when no word is left.
  */
 export function normalizeAlertTitle(text: string): string {
@@ -38,7 +38,7 @@ export function normalizeAlertTitle(text: string): string {
     .toLowerCase()
     .replace(/\d{4}-\d{2}-\d{2}[t ][\d:.]+(?:z|[+-]\d{2}:?\d{2})?/g, ' ')
     .replace(/\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b/g, 'ip_$1_$2_$3_$4')
-    .replace(/([=(:]\s*)-?\d[\d.,]*(?:[a-z]{1,2}|%)?/g, '$1 ')
+    .replace(/(?<!(?:^|[^a-z0-9])(?:chain|project)?(?:id|chain|shard|port)\s*)([=(:]\s*)-?\d[\d.,]*(?:[a-z]{1,2}|%)?/g, '$1 ')
     .replace(/(?<![\p{L}\p{N}_])-?\d+(?:\.\d+)+(?:[a-z]{1,2}|%)?(?![\p{L}\p{N}_])/gu, ' ')
     .replace(/(?<![\p{L}\p{N}_-])\d+(?:ms|s|m|h|d|kb|mb|gb|%)(?![\p{L}\p{N}_-])/gu, ' ')
     .split(/[^\p{L}\p{N}_-]+/u)

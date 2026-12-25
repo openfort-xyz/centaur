@@ -92,9 +92,9 @@ mention opts the thread in as anywhere else. Each classifier answer logs one
 message name, verdict, score, threshold, latency, and outcome `turn`,
 `declined`, `timeout`, `error`, `skipped`, or `cooldown`), never the text.
 
-When an operator rule answers another app's alert, its first line is
-normalized (lowercased; UUIDs, hex ids, timestamps, numbers and any token with
-a digit dropped; punctuation and whitespace collapsed) and keyed per space,
+When an operator rule answers another app's alert, its first two lines are
+normalized (lowercased; timestamps, counts and measured values dropped;
+identifiers kept; punctuation and whitespace collapsed) and keyed per space,
 rule, and title in the durable state. The same key within
 `GOOGLECHATBOT_PROACTIVITY_RULE_COOLDOWN_MS` of the investigated alert starts
 no turn; the repeat gets one line in its own thread linking the investigated
