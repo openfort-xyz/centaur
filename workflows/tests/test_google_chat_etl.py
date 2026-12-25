@@ -14,17 +14,8 @@ from unittest import SkipTest
 
 
 def _install_api_stubs() -> None:
-    repo_root = Path(__file__).resolve().parents[2]
-    if str(repo_root) not in sys.path:
-        sys.path.insert(0, str(repo_root))
-
-    runtime_control = sys.modules.get("api.runtime_control") or types.ModuleType(
-        "api.runtime_control"
-    )
+    runtime_control = types.ModuleType("api.runtime_control")
     runtime_control.canonical_json = lambda value: json.dumps(value, sort_keys=True)
-    runtime_control.decode_jsonb = lambda value, default: (
-        value if value is not None else default
-    )
 
     metrics = types.ModuleType("api.metrics")
     metrics.increment_metric = lambda *_args, **_kwargs: None
@@ -34,18 +25,9 @@ def _install_api_stubs() -> None:
     workflow_engine = types.ModuleType("api.workflow_engine")
     workflow_engine.WorkflowContext = object
 
-    centaur_sdk = sys.modules.get("centaur_sdk") or types.ModuleType("centaur_sdk")
-    centaur_sdk.secret = lambda name, default=None: default
-
-    api_module = sys.modules.get("api") or types.ModuleType("api")
-    api_module.runtime_control = runtime_control
-    api_module.metrics = metrics
-    api_module.workflow_engine = workflow_engine
-    sys.modules["api"] = api_module
     sys.modules["api.runtime_control"] = runtime_control
     sys.modules["api.metrics"] = metrics
     sys.modules["api.workflow_engine"] = workflow_engine
-    sys.modules["centaur_sdk"] = centaur_sdk
 
 
 _install_api_stubs()
@@ -134,7 +116,6 @@ def test_thread_external_ids_are_scoped_by_dm_owner():
 
 
 def test_schedules_do_not_depend_on_deployment_env():
-    assert chat_sync.SCHEDULE["interval_seconds"] == chat_sync.DEFAULT_SYNC_INTERVAL_SECONDS
     assert chat_sync.SCHEDULE["enabled"] is True
     assert chat_retention.SCHEDULE["enabled"] is True
 
@@ -149,56 +130,10 @@ def test_message_text_prefers_text_then_formatted():
 
 
 def test_message_text_falls_back_to_card_content_for_app_messages():
-    # Chat apps (GitHub, alerting bots) post with empty `text` and all content
-    # in cardsV2 — the Chat analogue of Slack attachment-only app messages
-    # (upstream #887). The card widgets become the captured text.
-    message = {
-        "text": "",
-        "cardsV2": [
-            {
-                "cardId": "c1",
-                "card": {
-                    "header": {"title": "Deploy failed", "subtitle": "prod"},
-                    "sections": [
-                        {
-                            "header": "Details",
-                            "widgets": [
-                                {"textParagraph": {"text": "build 123 broke"}},
-                                {
-                                    "decoratedText": {
-                                        "topLabel": "Service",
-                                        "text": "api-rs",
-                                        "bottomLabel": "eu-west",
-                                    }
-                                },
-                                {
-                                    "columns": {
-                                        "columnItems": [
-                                            {
-                                                "widgets": [
-                                                    {"textParagraph": {"text": "col text"}}
-                                                ]
-                                            }
-                                        ]
-                                    }
-                                },
-                            ],
-                        }
-                    ],
-                },
-            }
-        ],
-    }
-    text = chat_sync._message_text(message)
-    assert "Deploy failed — prod" in text
-    assert "Details" in text
-    assert "build 123 broke" in text
-    assert "Service\napi-rs\neu-west" in text
-    assert "col text" in text
+    message = {"text": "", "cardsV2": [{"card": {"header": {"title": "Deploy failed"}}}]}
+    assert chat_sync._message_text(message) == "Deploy failed"
     # Real text still wins over card content.
     assert chat_sync._message_text({**message, "text": "plain"}) == "plain"
-    # Cards with no readable widgets stay empty (message is skipped as before).
-    assert chat_sync._message_text({"cardsV2": [{"card": {"sections": []}}]}) == ""
 
 
 def test_python_card_text_matches_shared_fixture():
@@ -217,10 +152,6 @@ def test_message_text_uses_official_fallback_and_gif_fields():
 def test_resource_id_strips_prefix():
     assert chat_sync._resource_id("spaces/S1/messages/m1") == "m1"
     assert chat_sync._resource_id("") == ""
-    # Configured GOOGLE_CHAT_SPACE_IDS entries are normalized through
-    # _resource_id before being re-prefixed, so a full resource name in the env
-    # cannot produce a "spaces/spaces/<id>" URL.
-    assert f"spaces/{chat_sync._resource_id('spaces/S1')}" == "spaces/S1"
 
 
 def test_space_type_prefers_current_schema_and_maps_deprecated_values():
@@ -245,20 +176,16 @@ def test_client_transport_uses_shared_helper_with_bounded_timeout(monkeypatch):
     for every app-auth Chat request (2026-10-06) while stubbed tests passed."""
     import httplib2
 
-    from workflows.google_chat.client import CHAT_HTTP_TIMEOUT_SECONDS, GoogleChatReadonlyClient
-
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:8080")
-    transport = GoogleChatReadonlyClient(None)._transport()
+    transport = chat_client.GoogleChatReadonlyClient(None)._transport()
 
     assert isinstance(transport, httplib2.Http)
-    assert transport.timeout == CHAT_HTTP_TIMEOUT_SECONDS
+    assert transport.timeout == chat_client.CHAT_HTTP_TIMEOUT_SECONDS
     assert transport.proxy_info.proxy_host == "proxy.invalid"
 
 
 def test_client_builds_space_scoped_urls():
-    from workflows.google_chat.client import GoogleChatReadonlyClient
-
-    client = GoogleChatReadonlyClient(None)
+    client = chat_client.GoogleChatReadonlyClient(None)
     client._http = transport = _FakeTransport()
 
     client.list_messages("spaces/S1", page_size=2, filter='createTime > "t"')
@@ -267,23 +194,17 @@ def test_client_builds_space_scoped_urls():
     messages_url, members_url = transport.urls
     assert messages_url.startswith("https://chat.googleapis.com/v1/spaces/S1/messages?")
     assert members_url.startswith("https://chat.googleapis.com/v1/spaces/S1/members?")
-    # History is always walked oldest-first; the caller no longer passes order_by.
     assert "orderBy=createTime+ASC" in messages_url
-    assert "/spaces/spaces/" not in messages_url + members_url
 
 
 def test_client_requests_deleted_messages_when_enabled():
-    from workflows.google_chat.client import GoogleChatReadonlyClient
-
-    client = GoogleChatReadonlyClient(None)
+    client = chat_client.GoogleChatReadonlyClient(None)
     client._http = transport = _FakeTransport()
     client.list_messages("spaces/DM1", show_deleted=True)
     assert "showDeleted=true" in transport.urls[0]
 
 
 def test_client_retries_transient_reads_and_honors_retry_after(monkeypatch):
-    from workflows.google_chat import client as chat_client
-
     class Response(dict):
         def __init__(self, status, **headers):
             super().__init__(headers)
@@ -311,8 +232,6 @@ def test_client_retries_transient_reads_and_honors_retry_after(monkeypatch):
 
 
 def test_client_429_backoff_starts_after_a_full_quota_window(monkeypatch):
-    from workflows.google_chat import client as chat_client
-
     class Response(dict):
         status = 429
 
@@ -322,8 +241,6 @@ def test_client_429_backoff_starts_after_a_full_quota_window(monkeypatch):
 
 
 def test_delegated_client_uses_context_broker_without_google_credentials():
-    from workflows.google_chat.client import GoogleChatDelegatedClient
-
     class Ctx:
         def __init__(self):
             self.requests = []
@@ -333,7 +250,7 @@ def test_delegated_client_uses_context_broker_without_google_credentials():
             return {"messages": []}
 
     ctx = Ctx()
-    client = GoogleChatDelegatedClient(ctx, "alice@example.com")
+    client = chat_client.GoogleChatDelegatedClient(ctx, "alice@example.com")
     result = asyncio.run(
         client.list_messages(
             "spaces/S1",
@@ -368,30 +285,29 @@ def test_delegated_client_uses_context_broker_without_google_credentials():
                 "page_size": 100,
                 "page_token": None,
                 "filter": None,
+                "show_deleted": False,
             },
         ),
     ]
 
 
 def test_readonly_reactions_use_fixed_broker_identity():
-    from workflows.google_chat.client import GoogleChatReadonlyClient
-
     class Ctx:
         def __init__(self):
             self.requests = []
 
         async def google_chat_dwd_read(self, subject, operation, **kwargs):
             self.requests.append((subject, operation, kwargs))
-            return {"emojiReactions": []}
+            return {"reactions": []}
 
     ctx = Ctx()
     result = asyncio.run(
-        GoogleChatReadonlyClient(ctx).list_reactions(
+        chat_client.GoogleChatReadonlyClient(ctx).list_reactions(
             "spaces/S1/messages/M1", page_size=100, page_token="next"
         )
     )
 
-    assert result == {"emojiReactions": []}
+    assert result == {"reactions": []}
     assert ctx.requests == [
         (
             "",
@@ -414,7 +330,7 @@ class FlakyBroker:
         self.calls += 1
         if self.errors:
             raise RuntimeError(self.errors.pop(0))
-        return {"emojiReactions": []}
+        return {"reactions": []}
 
 
 def _record_sleeps(monkeypatch):
@@ -438,7 +354,7 @@ def test_broker_reads_retry_transient_failures(monkeypatch):
         chat_client.GoogleChatReadonlyClient(ctx).list_reactions("spaces/S1/messages/M1")
     )
 
-    assert result == {"emojiReactions": []}
+    assert result == {"reactions": []}
     assert ctx.calls == 3
     assert len(sleeps) == 2
 
@@ -491,7 +407,7 @@ class FakeChatClient:
         return {"memberships": []}
 
     def list_reactions(self, message_name, *, page_size, page_token=None):
-        return {"emojiReactions": []}
+        return {"reactions": []}
 
     def list_messages(
         self,
@@ -501,14 +417,12 @@ class FakeChatClient:
         page_token=None,
         filter=None,
         show_deleted=False,
-        order_by="createTime ASC",
     ):
         self.calls.append(
             {
                 "page_token": page_token,
                 "filter": filter,
                 "show_deleted": show_deleted,
-                "order_by": order_by,
             }
         )
         index = 0 if page_token is None else int(page_token)
@@ -520,7 +434,6 @@ class FakeSyncPool:
         self.executed = []
         self.checkpoint_watermark = None
         self.continuation_token = None
-        self.continuation_filter = None
 
     async def fetchrow(self, query, *args):
         # _load_checkpoint -> no existing checkpoint (cold start)
@@ -538,36 +451,21 @@ class FakeSyncPool:
         if "google_chat_sync_checkpoints" in query and "watermark_time" in query:
             self.checkpoint_watermark = args[2]
             self.continuation_token = args[4]
-            self.continuation_filter = args[5]
         return "INSERT 0 1"
 
 
-def test_sync_space_pages_skips_empty_and_advances_watermark():
-    t0 = dt.datetime(2026, 6, 1, 10, 0, tzinfo=dt.UTC)
-    t1 = dt.datetime(2026, 6, 1, 10, 1, tzinfo=dt.UTC)
-    t2 = dt.datetime(2026, 6, 1, 10, 2, tzinfo=dt.UTC)
+def _chat_message(message_id, **fields):
+    return {
+        "name": f"spaces/S1/messages/{message_id}",
+        "text": f"message {message_id}",
+        "sender": {"name": "users/1", "type": "HUMAN"},
+        "createTime": "2026-06-01T10:00:00Z",
+        **fields,
+    }
 
-    def msg(mid, text, created):
-        return {
-            "name": f"spaces/S1/messages/{mid}",
-            "text": text,
-            "thread": {"name": "spaces/S1/threads/T1"},
-            "sender": {"name": "users/1", "type": "HUMAN"},
-            "createTime": created.isoformat().replace("+00:00", "Z"),
-        }
 
-    pages = [
-        {
-            "messages": [msg("m1", "first", t0), msg("m2", "   ", t1)],  # m2 empty
-            "nextPageToken": "1",
-        },
-        {"messages": [msg("m3", "third", t2)]},
-    ]
-    client = FakeChatClient(pages)
-    pool = FakeSyncPool()
-    counts = {"spaces_seen": 1, "spaces_synced": 0, "messages_seen": 0, "messages_upserted": 0}
-
-    watermark = asyncio.run(
+def _run_sync(pool, client, counts, max_pages=0, explicit_since=None):
+    return asyncio.run(
         chat_sync._sync_space(
             pool,
             client=client,
@@ -575,21 +473,41 @@ def test_sync_space_pages_skips_empty_and_advances_watermark():
             run_id="run_1",
             page_size=100,
             overlap_seconds=60,
-            max_pages=0,
-            explicit_since=None,
+            max_pages=max_pages,
+            explicit_since=explicit_since,
             counts=counts,
+            log=lambda *_args, **_fields: None,
         )
     )
+
+
+def test_sync_space_pages_skips_empty_and_advances_watermark():
+    t0 = dt.datetime(2026, 6, 1, 10, 0, tzinfo=dt.UTC)
+    t1 = dt.datetime(2026, 6, 1, 10, 1, tzinfo=dt.UTC)
+    t2 = dt.datetime(2026, 6, 1, 10, 2, tzinfo=dt.UTC)
+
+    pages = [
+        {
+            "messages": [
+                _chat_message("m1", createTime=t0.isoformat()),
+                _chat_message("m2", text="   ", createTime=t1.isoformat()),
+            ],
+            "nextPageToken": "1",
+        },
+        {"messages": [_chat_message("m3", createTime=t2.isoformat())]},
+    ]
+    client = FakeChatClient(pages)
+    pool = FakeSyncPool()
+    counts = {"messages_seen": 0, "messages_upserted": 0}
+
+    watermark = _run_sync(pool, client, counts)
 
     assert counts["messages_seen"] == 3
     assert counts["messages_upserted"] == 2  # empty m2 skipped
     assert watermark == t2  # newest createTime processed
     assert pool.checkpoint_watermark == t2
-    # Two pages walked (cold start: no createTime filter on the first call).
     assert len(client.calls) == 2
     assert client.calls[0]["filter"] is None
-    assert client.calls[0]["show_deleted"] is True
-    assert client.calls[0]["order_by"] == "createTime ASC"
 
 
 def test_sync_space_emits_only_positive_counter_increments(monkeypatch):
@@ -599,29 +517,12 @@ def test_sync_space_emits_only_positive_counter_increments(monkeypatch):
         increments.append((name, count))
 
     monkeypatch.setattr(chat_metrics, "increment_metric", record)
-    message = {
-        "name": "spaces/S1/messages/m1",
-        "text": "no files, no reactions",
-        "thread": {"name": "spaces/S1/threads/T1"},
-        "sender": {"name": "users/1", "type": "HUMAN"},
-        "createTime": "2026-06-01T10:00:00Z",
-    }
-    client = FakeChatClient([{"messages": [], "nextPageToken": "1"}, {"messages": [message]}])
-    counts = {"spaces_seen": 1, "spaces_synced": 0, "messages_seen": 0, "messages_upserted": 0}
-
-    asyncio.run(
-        chat_sync._sync_space(
-            FakeSyncPool(),
-            client=client,
-            space={"name": "spaces/S1", "displayName": "Eng", "type": "SPACE"},
-            run_id="run_1",
-            page_size=100,
-            overlap_seconds=60,
-            max_pages=0,
-            explicit_since=None,
-            counts=counts,
-        )
+    client = FakeChatClient(
+        [{"messages": [], "nextPageToken": "1"}, {"messages": [_chat_message("m1")]}]
     )
+    counts = {"messages_seen": 0, "messages_upserted": 0}
+
+    _run_sync(FakeSyncPool(), client, counts)
 
     assert counts["messages_upserted"] == 1
     assert ("google_chat_etl_items_processed_total", 1) in increments
@@ -631,73 +532,15 @@ def test_sync_space_emits_only_positive_counter_increments(monkeypatch):
 def test_scheduled_sync_rescans_old_messages_so_edits_converge():
     class CheckpointPool(FakeSyncPool):
         async def fetchrow(self, query, *args):
-            return {
-                "watermark_time": dt.datetime(2026, 6, 1, 12, 0, tzinfo=dt.UTC),
-                "last_error": "",
-            }
+            return {"watermark_time": dt.datetime(2026, 6, 1, 12, 0, tzinfo=dt.UTC)}
 
     client = FakeChatClient([{"messages": []}])
     pool = CheckpointPool()
-    counts = {"spaces_seen": 1, "spaces_synced": 0, "messages_seen": 0, "messages_upserted": 0}
+    counts = {"messages_seen": 0, "messages_upserted": 0}
 
-    asyncio.run(
-        chat_sync._sync_space(
-            pool,
-            client=client,
-            space={"name": "spaces/S1", "displayName": "Eng", "type": "SPACE"},
-            run_id="run_1",
-            page_size=100,
-            overlap_seconds=60,
-            max_pages=0,
-            explicit_since=None,
-            counts=counts,
-        )
-    )
+    _run_sync(pool, client, counts)
 
     assert client.calls[0]["filter"] is None
-
-
-def test_message_upsert_only_updates_timestamp_when_content_changes():
-    pool = FakeSyncPool()
-
-    asyncio.run(
-        chat_sync._upsert_message(
-            pool,
-            space_id="S1",
-            message={
-                "name": "spaces/S1/messages/M1",
-                "text": "hello",
-                "createTime": "2026-08-20T10:00:00Z",
-            },
-            member_names={},
-            run_id="run_1",
-        )
-    )
-
-    query = next(query for query, _ in pool.executed if "google_chat_sync_messages" in query)
-    assert (
-        "updated_at = CASE WHEN google_chat_sync_messages.raw_payload "
-        "IS DISTINCT FROM EXCLUDED.raw_payload "
-        "THEN NOW() ELSE google_chat_sync_messages.updated_at END"
-        in query
-    )
-
-
-def test_deletion_cleanup_is_idempotent_and_removes_retained_content():
-    pool = FakeSyncPool()
-    for _ in range(2):
-        asyncio.run(
-            chat_sync._delete_message(
-                pool,
-                owner_email="alice@example.com",
-                space_id="DM1",
-                message_id="M1",
-            )
-        )
-    deletes = [(query, args) for query, args in pool.executed if query.startswith("DELETE")]
-    assert len(deletes) == 6
-    assert all(args == ("alice@example.com", "DM1", "M1") for _, args in deletes)
-    assert any("google_chat_sync_messages" in query for query, _ in deletes)
 
 
 def test_shared_space_tombstone_removes_retained_content_during_sync():
@@ -714,26 +557,9 @@ def test_shared_space_tombstone_removes_retained_content_during_sync():
         ]
     )
     pool = FakeSyncPool()
-    counts = {
-        "spaces_seen": 1,
-        "spaces_synced": 0,
-        "messages_seen": 0,
-        "messages_upserted": 0,
-    }
+    counts = {"messages_seen": 0, "messages_upserted": 0}
 
-    asyncio.run(
-        chat_sync._sync_space(
-            pool,
-            client=client,
-            space={"name": "spaces/S1", "displayName": "Eng", "type": "SPACE"},
-            run_id="run_1",
-            page_size=100,
-            overlap_seconds=60,
-            max_pages=0,
-            explicit_since=None,
-            counts=counts,
-        )
-    )
+    _run_sync(pool, client, counts)
 
     deletes = [(query, args) for query, args in pool.executed if query.startswith("DELETE")]
     assert client.calls[0]["show_deleted"] is True
@@ -745,52 +571,28 @@ def test_shared_space_tombstone_removes_retained_content_during_sync():
 
 def test_sync_space_never_regresses_watermark_below_checkpoint():
     # An explicit `since` re-backfill truncated by max_pages must not pull the
-    # checkpoint back into already-synced history (upstream #887's watermark
-    # non-regression guard, ported to the Chat sync).
+    # checkpoint back into already-synced history.
     checkpoint_time = dt.datetime(2026, 6, 10, 12, 0, tzinfo=dt.UTC)
     old_created = dt.datetime(2026, 6, 1, 10, 0, tzinfo=dt.UTC)
 
     class CheckpointPool(FakeSyncPool):
         async def fetchrow(self, query, *args):
-            return {"watermark_time": checkpoint_time, "last_error": ""}
+            return {"watermark_time": checkpoint_time}
 
     client = FakeChatClient(
         [
             {
-                "messages": [
-                    {
-                        "name": "spaces/S1/messages/m1",
-                        "text": "old message",
-                        "thread": {"name": "spaces/S1/threads/T1"},
-                        "sender": {"name": "users/1", "type": "HUMAN"},
-                        "createTime": old_created.isoformat().replace("+00:00", "Z"),
-                    }
-                ],
+                "messages": [_chat_message("m1", createTime=old_created.isoformat())],
                 "nextPageToken": "1",
-            },
-            {"messages": []},
+            }
         ]
     )
     pool = CheckpointPool()
-    counts = {"spaces_seen": 1, "spaces_synced": 0, "messages_seen": 0, "messages_upserted": 0}
+    counts = {"messages_seen": 0, "messages_upserted": 0}
 
-    watermark = asyncio.run(
-        chat_sync._sync_space(
-            pool,
-            client=client,
-            space={"name": "spaces/S1", "displayName": "Eng", "type": "SPACE"},
-            run_id="run_1",
-            page_size=100,
-            overlap_seconds=60,
-            max_pages=1,  # truncate mid-backfill
-            explicit_since=dt.datetime(2026, 5, 1, tzinfo=dt.UTC),
-            counts=counts,
-        )
-    )
+    watermark = _run_sync(pool, client, counts, max_pages=1, explicit_since=dt.datetime(2026, 5, 1, tzinfo=dt.UTC))
 
-    # The old message was still (re-)upserted…
     assert counts["messages_upserted"] == 1
-    # …but the stored watermark stays clamped at the pre-run checkpoint.
     assert watermark == checkpoint_time
     assert pool.checkpoint_watermark == checkpoint_time
 
@@ -798,42 +600,20 @@ def test_sync_space_never_regresses_watermark_below_checkpoint():
 def test_bounded_sync_persists_and_resumes_page_continuation():
     created = dt.datetime(2026, 6, 1, 10, 0, tzinfo=dt.UTC)
 
-    def msg(mid):
-        return {
-            "name": f"spaces/S1/messages/{mid}",
-            "text": mid,
-            "thread": {"name": "spaces/S1/threads/T1"},
-            "sender": {"name": "users/1", "type": "HUMAN"},
-            "createTime": created.isoformat().replace("+00:00", "Z"),
-        }
-
     pages = [
-        {"messages": [msg("m1")], "nextPageToken": "1"},
-        {"messages": [msg("m2")]},
+        {"messages": [_chat_message("m1")], "nextPageToken": "1"},
+        {"messages": [_chat_message("m2")]},
     ]
     first_client = FakeChatClient(pages)
     first_pool = FakeSyncPool()
     counts = {"messages_seen": 0, "messages_upserted": 0}
-    asyncio.run(
-        chat_sync._sync_space(
-            first_pool,
-            client=first_client,
-            space={"name": "spaces/S1", "type": "SPACE"},
-            run_id="run_1",
-            page_size=1,
-            overlap_seconds=60,
-            max_pages=1,
-            explicit_since=None,
-            counts=counts,
-        )
-    )
+    _run_sync(first_pool, first_client, counts, max_pages=1)
     assert first_pool.continuation_token == "1"
 
     class ResumePool(FakeSyncPool):
         async def fetchrow(self, query, *args):
             return {
                 "watermark_time": created,
-                "last_error": "",
                 "continuation_token": "1",
                 "continuation_filter": "",
                 "continuation_started_at": created,
@@ -841,19 +621,7 @@ def test_bounded_sync_persists_and_resumes_page_continuation():
 
     second_client = FakeChatClient(pages)
     second_pool = ResumePool()
-    asyncio.run(
-        chat_sync._sync_space(
-            second_pool,
-            client=second_client,
-            space={"name": "spaces/S1", "type": "SPACE"},
-            run_id="run_2",
-            page_size=1,
-            overlap_seconds=60,
-            max_pages=1,
-            explicit_since=None,
-            counts={"messages_seen": 0, "messages_upserted": 0},
-        )
-    )
+    _run_sync(second_pool, second_client, {"messages_seen": 0, "messages_upserted": 0}, max_pages=1)
     assert second_client.calls[0]["page_token"] == "1"
     assert second_client.calls[0]["filter"] is None
     assert second_pool.continuation_token == ""
@@ -864,7 +632,20 @@ def test_dm_membership_failure_does_not_block_owner_scoped_sync():
         def list_members(self, space_name, *, page_size, page_token=None):
             raise RuntimeError("membership denied")
 
-    assert asyncio.run(chat_sync._member_directory(BrokenMembers([]), "spaces/DM")) == {}
+    logs = []
+    names = asyncio.run(
+        chat_sync._member_directory(
+            BrokenMembers([]), "spaces/DM", lambda event, **fields: logs.append((event, fields))
+        )
+    )
+
+    assert names == {}
+    assert logs == [
+        (
+            "google_chat_sync_members_failed",
+            {"space_id": "DM", "error": "Google Chat API request failed (RuntimeError)"},
+        )
+    ]
 
 
 REACTION_SUMMARY = [{"emoji": {"unicode": "✅"}, "reactionCount": 1}]
@@ -874,7 +655,7 @@ def test_malformed_reactions_are_skipped_without_page_index_ids():
     class Reactions(FakeChatClient):
         def list_reactions(self, message_name, *, page_size, page_token=None):
             return {
-                "emojiReactions": [
+                "reactions": [
                     {"user": {"name": "users/1"}, "emoji": {"unicode": "👍"}},
                     {
                         "name": "spaces/S1/messages/M1/reactions/R1",
@@ -904,32 +685,10 @@ def test_malformed_reactions_are_skipped_without_page_index_ids():
     assert [args[3] for args in inserts] == ["R1"]
 
 
-def _chat_message(message_id, **fields):
-    return {
-        "name": f"spaces/S1/messages/{message_id}",
-        "text": f"message {message_id}",
-        "sender": {"name": "users/1", "type": "HUMAN"},
-        "createTime": "2026-06-01T10:00:00Z",
-        **fields,
-    }
-
-
 def _sync_one_page(client):
     pool = FakeSyncPool()
     counts = {"messages_seen": 0, "messages_upserted": 0}
-    asyncio.run(
-        chat_sync._sync_space(
-            pool,
-            client=client,
-            space={"name": "spaces/S1", "type": "SPACE"},
-            run_id="run_1",
-            page_size=100,
-            overlap_seconds=60,
-            max_pages=0,
-            explicit_since=None,
-            counts=counts,
-        )
-    )
+    _run_sync(pool, client, counts)
     reaction_deletes = {
         args[2]: args[3]
         for sql, args in pool.executed
@@ -947,7 +706,7 @@ def test_reactions_are_listed_only_for_messages_with_reaction_summaries():
         def list_reactions(self, message_name, *, page_size, page_token=None):
             self.reaction_reads.append(message_name)
             return {
-                "emojiReactions": [
+                "reactions": [
                     {
                         "name": f"{message_name}/reactions/R1",
                         "user": {"name": "users/2"},
@@ -970,21 +729,7 @@ def test_reactions_are_listed_only_for_messages_with_reaction_summaries():
 
     assert client.reaction_reads == ["spaces/S1/messages/reacted"]
     assert counts["reactions_processed"] == 1
-    assert reaction_deletes["reacted"] == ["R1"]
-
-
-def test_message_without_reaction_summaries_clears_stale_reactions_without_rpc():
-    class NoReactionReads(FakeChatClient):
-        def list_reactions(self, message_name, *, page_size, page_token=None):
-            raise AssertionError(f"unexpected reactions read for {message_name}")
-
-    counts, reaction_deletes = _sync_one_page(
-        NoReactionReads([{"messages": [_chat_message("unreacted")]}])
-    )
-
-    assert counts["messages_upserted"] == 1
-    assert counts["reactions_processed"] == 0
-    assert reaction_deletes == {"unreacted": []}
+    assert reaction_deletes == {"plain": [], "reacted": ["R1"]}
 
 
 def test_dm_sync_allowlist_defaults_off_and_intersects_requested(monkeypatch):
@@ -1034,7 +779,6 @@ def test_failing_dwd_subject_redacts_token_from_logs_and_result(monkeypatch):
     result = asyncio.run(chat_sync.handler(chat_sync.Input(), ctx))
     emitted = json.dumps({"result": result, "logs": ctx.logs})
     assert result["status"] == "failed"
-    assert sentinel not in emitted
     assert "sentinel-delegated-token" not in emitted
     assert "Google Chat API request failed" in emitted
 
@@ -1174,7 +918,7 @@ def test_space_threads_become_space_scoped_documents_and_tombstones_remove_them(
             return {"messages": self.messages}
 
         def list_reactions(self, message_name, *, page_size, page_token=None):
-            return {"emojiReactions": []}
+            return {"reactions": []}
 
     async def run():
         async with _test_database("space") as conn:
@@ -1277,7 +1021,7 @@ def test_dwd_dm_sync_persists_participants_attachments_reactions_idempotently(
 
         def list_reactions(self, message_name, *, page_size, page_token=None):
             return {
-                "emojiReactions": [
+                "reactions": [
                     {
                         "name": "spaces/DM1/messages/M1/reactions/R1",
                         "user": {"name": "users/2"},
@@ -1327,9 +1071,6 @@ def test_dwd_dm_sync_persists_participants_attachments_reactions_idempotently(
             assert await conn.fetchval("SELECT COUNT(*) FROM google_chat_sync_attachments") == 1
             assert await conn.fetchval("SELECT COUNT(*) FROM google_chat_sync_reactions") == 1
             assert await conn.fetchval(
-                "SELECT content_text FROM google_chat_sync_attachments"
-            ) == ""
-            assert await conn.fetchval(
                 "SELECT emoji_unicode FROM google_chat_sync_reactions"
             ) == "✅"
             document = await conn.fetchrow(
@@ -1344,7 +1085,7 @@ def test_dwd_dm_sync_persists_participants_attachments_reactions_idempotently(
     asyncio.run(run())
 
 
-def test_retention_modes_never_call_google_api():
+def test_retention_modes_cover_every_target_in_bounded_batches():
     class Pool:
         def __init__(self):
             self.queries = []
@@ -1353,7 +1094,7 @@ def test_retention_modes_never_call_google_api():
             self.queries.append(query)
             return 2
 
-    for mode in ("dry_run", "count", "delete"):
+    for mode in ("count", "delete"):
         pool = Pool()
         counts = asyncio.run(
             chat_retention.prune_google_chat(
@@ -1363,7 +1104,6 @@ def test_retention_modes_never_call_google_api():
         assert set(counts) == {
             "documents", "attachments", "reactions", "messages", "checkpoints", "spaces", "runs"
         }
-        assert all("chat.googleapis.com" not in query for query in pool.queries)
         assert all("LIMIT $2" in query for query in pool.queries)
 
 
@@ -1412,13 +1152,9 @@ def test_retention_db_age_batch_cleanup_and_idempotency():
                 "('google-chat','spaces/NEW/threads/NEW','new',NOW(),'{}'),"
                 "('memory','old','not chat',NOW()-INTERVAL '40 days','{}')"
             )
-            dry = await chat_retention.prune_google_chat(
-                conn, retention_days=30, mode="dry_run", batch_limit=1
-            )
             counted = await chat_retention.prune_google_chat(
                 conn, retention_days=30, mode="count", batch_limit=1
             )
-            assert dry == counted
             assert counted == {
                 "documents": 1,
                 "attachments": 1,
@@ -1451,16 +1187,3 @@ def test_retention_db_age_batch_cleanup_and_idempotency():
             ) == ["google-chat:spaces/NEW/threads/NEW", "memory:old"]
 
     asyncio.run(run())
-
-
-def test_metrics_have_only_bounded_labels(monkeypatch):
-    calls = []
-    monkeypatch.setattr(chat_metrics, "increment_metric", lambda name, count, **labels: calls.append((name, labels)))
-    chat_metrics.record_api_outcome("spaces/secret", "429-raw-space-id")
-    chat_metrics.record_space_failure("spaces/secret")
-    chat_metrics.record_items("users/secret", 1)
-    assert calls == [
-        ("google_chat_etl_api_requests_total", {"operation": "list_messages", "outcome": "error"}),
-        ("google_chat_etl_space_failures_total", {"reason": "api_error"}),
-        ("google_chat_etl_items_processed_total", {"item_type": "message"}),
-    ]

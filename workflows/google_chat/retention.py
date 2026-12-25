@@ -23,10 +23,6 @@ def _nonnegative_int(value: int | str | None, default: int = 0) -> int:
     return parsed if parsed >= 0 else default
 
 
-def _configured_days() -> int:
-    return _nonnegative_int(os.getenv("GOOGLE_CHAT_RETENTION_DAYS"))
-
-
 def _configured_batch_limit() -> int:
     return positive_int(
         os.getenv("GOOGLE_CHAT_RETENTION_BATCH_LIMIT"), DEFAULT_BATCH_LIMIT
@@ -98,11 +94,10 @@ _TARGETS = (
 async def prune_google_chat(
     pool, *, retention_days: int, mode: str, batch_limit: int
 ) -> dict[str, int]:
-    if mode not in {"dry_run", "count", "delete"}:
-        raise ValueError("mode must be dry_run, count, or delete")
+    if mode not in {"count", "delete"}:
+        raise ValueError("mode must be count or delete")
     if retention_days <= 0:
         return {name: 0 for name, _, _ in _TARGETS}
-    limit = max(int(batch_limit), 1)
     counts: dict[str, int] = {}
     for name, table, predicate in _TARGETS:
         if mode == "delete":
@@ -111,12 +106,12 @@ async def prune_google_chat(
                 f"deleted AS (DELETE FROM {table.split()[0]} WHERE ctid IN "
                 "(SELECT ctid FROM candidates) RETURNING 1) SELECT COUNT(*) FROM deleted"
             )
-            value = await pool.fetchval(sql, retention_days, limit)
+            value = await pool.fetchval(sql, retention_days, batch_limit)
         else:
             value = await pool.fetchval(
                 f"SELECT COUNT(*) FROM (SELECT 1 FROM {table} WHERE {predicate} LIMIT $2) rows",
                 retention_days,
-                limit,
+                batch_limit,
             )
         counts[name] = int(value or 0)
         record_retention(mode, name, counts[name])
@@ -132,10 +127,10 @@ async def handler(inp: Input, ctx: WorkflowContext) -> dict[str, Any]:
             "status": "skipped",
             "reason": "google_chat_retention_disabled",
         }
-    days = (
-        _nonnegative_int(inp.retention_days)
+    days = _nonnegative_int(
+        inp.retention_days
         if inp.retention_days is not None
-        else _configured_days()
+        else os.getenv("GOOGLE_CHAT_RETENTION_DAYS")
     )
     counts = await prune_google_chat(
         ctx._pool,

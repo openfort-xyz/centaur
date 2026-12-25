@@ -96,7 +96,6 @@ class GoogleChatReadonlyClient:
 
     Uses raw REST (not the discovery client) because the bundled
     google-api-python-client static discovery does not always include Chat v1.
-    App-auth requests rely on iron-proxy; opt-in DM reads use subject-bound DWD.
     """
 
     def __init__(self, ctx: Any) -> None:
@@ -105,7 +104,6 @@ class GoogleChatReadonlyClient:
 
     def _transport(self) -> Any:
         if self._http is None:
-            # httplib2 applies `timeout` to every connection.
             http = build_http()
             http.timeout = CHAT_HTTP_TIMEOUT_SECONDS
             self._http = http
@@ -211,7 +209,7 @@ class GoogleChatDelegatedClient:
             page_size=page_size,
             page_token=page_token,
             filter=filter,
-            **({"show_deleted": True} if show_deleted else {}),
+            show_deleted=show_deleted,
         )
 
     async def list_spaces(

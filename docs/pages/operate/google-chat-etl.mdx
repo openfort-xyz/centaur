@@ -95,7 +95,7 @@ appropriate.
 | Table | Contents |
 | --- | --- |
 | `google_chat_sync_spaces` | Space metadata, owner identity, canonical member IDs, and display names. |
-| `google_chat_sync_messages` | Message/thread identity, sender, normalized text, timestamps, raw payload, and error state. |
+| `google_chat_sync_messages` | Message/thread identity, sender, normalized text, timestamps, and raw payload. |
 | `google_chat_sync_attachments` | Official message-qualified attachment metadata and raw payload. Google does not expose attachment text or byte size in this resource. |
 | `google_chat_sync_reactions` | Message-qualified reaction, user, Unicode/custom emoji, and raw payload. |
 | `google_chat_sync_checkpoints` | Watermarks, resumable continuations, and last error. |
@@ -218,7 +218,7 @@ curl --fail-with-body -sS -X POST \
   }' | jq
 ```
 
-`dry_run` and `count` report bounded candidate counts. `delete` removes, in
+`count` reports bounded candidate counts. `delete` removes, in
 dependency order, `google-chat` documents whose thread started before the
 cutoff, attachments, reactions,
 messages, completed checkpoints, empty spaces, and terminal runs. Active
@@ -233,7 +233,7 @@ backlog without one unbounded transaction.
 The workflow exports bounded-label metrics for:
 
 - run status and duration;
-- Chat API operations and rate limits;
+- Chat API operations by outcome, including rate limits;
 - messages, files, and reactions processed;
 - failed spaces and failure reason;
 - continuation age and watermark lag;

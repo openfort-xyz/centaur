@@ -6,8 +6,8 @@ rendered into one ``google-chat`` row of
 ``company_context_system.custom_documents``, readable only from the thread's
 space (DM-sync threads: only from the owner's DM with the bot). Scheduled
 runs rescan history because Chat's list filter is based on ``createTime`` and
-cannot select old messages edited later. Explicit manual ``since`` runs remain
-bounded by a per-space watermark. A page budget persists continuation tokens so
+cannot select old messages edited later. Explicit manual ``since`` runs read
+from that time minus the overlap. A page budget persists continuation tokens so
 large scans converge across several runs.
 
 Reads shared spaces as the Chat app through iron-proxy. Optional DM reads cross
@@ -22,6 +22,7 @@ import inspect
 import os
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -213,20 +214,10 @@ def _error_status(error: Exception) -> int | None:
 
 
 def _error_kind(error: Exception) -> str:
-    """Classify a Chat failure into a `_FAILURE_REASONS` label.
-
-    Prefers the HTTP status carried by `GoogleChatApiError`; the string sniffing
-    is only a fallback for transport errors (timeouts, DNS) that never got one.
-    """
-    status = _error_status(error)
-    if status is not None:
-        return {429: "rate_limited", 403: "permission_error"}.get(status, "api_error")
-    message = str(error).lower()
-    if "rate limit" in message:
-        return "rate_limited"
-    if "permission" in message or "denied" in message:
-        return "permission_error"
-    return "api_error"
+    """Metric reason for a Chat failure, from the HTTP status it carries, if any."""
+    return {429: "rate_limited", 403: "permission_error"}.get(
+        _error_status(error), "api_error"
+    )
 
 
 def _safe_error(error: Exception) -> str:
@@ -256,8 +247,8 @@ def _card_fallback_text(message: dict[str, Any]) -> str:
     Chat apps (GitHub, alerting integrations, our own bots) often post with an
     empty top-level `text` and put everything in `cardsV2` (or deprecated
     `cards`) widgets — the Chat analogue of Slack's legacy attachment-only app
-    messages (upstream #887). Collect documented rendered/default/accessibility
-    strings so the message is captured instead of dropped.
+    messages. Collect documented rendered/default/accessibility strings so the
+    message is captured instead of dropped.
     """
     parts: list[str] = []
 
@@ -479,9 +470,13 @@ def _message_text(message: dict[str, Any]) -> str:
 
 
 async def _member_directory(
-    client: GoogleChatSyncClient, space_name: str
+    client: GoogleChatSyncClient, space_name: str, log: Callable[..., None]
 ) -> dict[str, str]:
-    """Return canonical-user display names; Chat membership resources expose no email."""
+    """Return canonical-user display names; Chat membership resources expose no email.
+
+    A failed lookup only costs names, so it is logged and the sync goes on with
+    the names read so far.
+    """
     names: dict[str, str] = {}
     page_token: str | None = None
     try:
@@ -501,17 +496,21 @@ async def _member_directory(
             page_token = page.get("nextPageToken")
             if not page_token:
                 break
-    except Exception:
-        return names
+    except Exception as exc:
+        log(
+            "google_chat_sync_members_failed",
+            space_id=_resource_id(space_name),
+            error=_safe_error(exc),
+        )
     return names
 
 
 async def _load_checkpoint(
-    pool, space_id: str, owner_email: str = ""
+    pool, space_id: str, owner_email: str
 ) -> dict[str, Any] | None:
     row = await pool.fetchrow(
-        "SELECT watermark_time, last_error, continuation_token, "
-        "continuation_filter, continuation_started_at, continuation_updated_at "
+        "SELECT watermark_time, continuation_token, "
+        "continuation_filter, continuation_started_at "
         "FROM google_chat_sync_checkpoints WHERE owner_email = $1 AND space_id = $2",
         owner_email,
         space_id,
@@ -526,17 +525,15 @@ async def _update_checkpoint_success(
     owner_email: str,
     watermark_time: dt.datetime | None,
     run_id: str,
-    continuation_token: str = "",
-    continuation_filter: str = "",
-    continuation_started_at: dt.datetime | None = None,
+    continuation_token: str,
+    continuation_filter: str,
+    continuation_started_at: dt.datetime | None,
 ) -> None:
     await pool.execute(
         "INSERT INTO google_chat_sync_checkpoints ("
         "owner_email, space_id, watermark_time, last_run_id, last_success_at, last_error, "
-        "continuation_token, continuation_filter, continuation_started_at, "
-        "continuation_updated_at, updated_at"
-        ") VALUES ($1, $2, $3, $4, NOW(), '', $5, $6, $7, "
-        "CASE WHEN $5 = '' THEN NULL ELSE NOW() END, NOW()) "
+        "continuation_token, continuation_filter, continuation_started_at, updated_at"
+        ") VALUES ($1, $2, $3, $4, NOW(), '', $5, $6, $7, NOW()) "
         "ON CONFLICT (owner_email, space_id) DO UPDATE SET "
         "watermark_time = COALESCE(EXCLUDED.watermark_time, google_chat_sync_checkpoints.watermark_time), "
         "last_run_id = EXCLUDED.last_run_id, "
@@ -545,7 +542,6 @@ async def _update_checkpoint_success(
         "continuation_token = EXCLUDED.continuation_token, "
         "continuation_filter = EXCLUDED.continuation_filter, "
         "continuation_started_at = EXCLUDED.continuation_started_at, "
-        "continuation_updated_at = EXCLUDED.continuation_updated_at, "
         "updated_at = NOW()",
         owner_email,
         space_id,
@@ -580,8 +576,7 @@ async def _reap_abandoned_runs(pool) -> None:
 
     A run row is written before the first API call and updated at the end, so a
     host that dies mid-run strands it in `running` forever — no `except` is left
-    to run. A broken-pipe stretch on 2026-08-17 piled up 25 such rows. Nothing
-    else touches this table, so the next run reclaims them.
+    to run. Nothing else touches this table, so the next run reclaims them.
     """
     await pool.execute(
         "UPDATE google_chat_sync_runs SET "
@@ -602,12 +597,11 @@ async def _record_run_start(
     await _reap_abandoned_runs(pool)
     await pool.execute(
         "INSERT INTO google_chat_sync_runs ("
-        "run_id, workflow_run_id, mode, status, scopes_requested, metadata"
-        ") VALUES ($1, $2, 'incremental', 'running', '[]'::jsonb, $3::jsonb) "
+        "run_id, workflow_run_id, mode, status, metadata"
+        ") VALUES ($1, $2, 'incremental', 'running', $3::jsonb) "
         "ON CONFLICT (run_id) DO UPDATE SET "
         "workflow_run_id = EXCLUDED.workflow_run_id, "
         "status = 'running', "
-        "scopes_requested = '[]'::jsonb, "
         "scopes_synced = '[]'::jsonb, "
         "scopes_failed = '[]'::jsonb, "
         "spaces_seen = 0, "
@@ -631,7 +625,7 @@ async def _record_run_finish(
     scopes_synced: list[dict[str, str]],
     scopes_failed: list[dict[str, str]],
     counts: dict[str, int],
-    error_text: str = "",
+    error_text: str,
 ) -> None:
     await pool.execute(
         "UPDATE google_chat_sync_runs SET "
@@ -643,10 +637,10 @@ async def _record_run_finish(
         status,
         canonical_json(scopes_synced),
         canonical_json(scopes_failed),
-        counts.get("spaces_seen", 0),
-        counts.get("spaces_synced", 0),
-        counts.get("messages_seen", 0),
-        counts.get("messages_upserted", 0),
+        counts["spaces_seen"],
+        counts["spaces_synced"],
+        counts["messages_seen"],
+        counts["messages_upserted"],
         error_text,
     )
 
@@ -656,15 +650,15 @@ async def _upsert_space(
     *,
     space: dict[str, Any],
     run_id: str,
-    owner_email: str = "",
-    participant_emails: list[str] | None = None,
-) -> str:
+    owner_email: str,
+    participant_emails: list[str],
+) -> None:
     space_id = _resource_id(str(space.get("name") or ""))
     await pool.execute(
         "INSERT INTO google_chat_sync_spaces ("
         "owner_email, space_id, space_name, display_name, space_type, participant_emails, "
-        "raw_payload, source_run_id, last_seen_at, last_error, updated_at"
-        ") VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, NOW(), '', NOW()) "
+        "raw_payload, source_run_id, last_seen_at, updated_at"
+        ") VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, NOW(), NOW()) "
         "ON CONFLICT (owner_email, space_id) DO UPDATE SET "
         "space_name = EXCLUDED.space_name, "
         "display_name = EXCLUDED.display_name, "
@@ -673,18 +667,16 @@ async def _upsert_space(
         "raw_payload = EXCLUDED.raw_payload, "
         "source_run_id = EXCLUDED.source_run_id, "
         "last_seen_at = NOW(), "
-        "last_error = '', "
         "updated_at = NOW()",
         owner_email,
         space_id,
         str(space.get("name") or ""),
         str(space.get("displayName") or ""),
         _space_type(space),
-        participant_emails or [],
+        participant_emails,
         canonical_json(space),
         run_id,
     )
-    return space_id
 
 
 async def _upsert_message(
@@ -720,15 +712,15 @@ async def _upsert_message(
         "INSERT INTO google_chat_sync_messages ("
         "owner_email, space_id, message_id, message_name, thread_id, sender_id, sender_name, "
         "sender_type, text_content, source_create_time, "
-        "source_last_update_time, raw_payload, source_run_id, last_seen_at, "
-        "last_error, updated_at"
+        "source_last_update_time, raw_payload, source_run_id, last_seen_at, updated_at"
         ") VALUES ("
-        "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, NOW(), '', NOW()"
+        "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, NOW(), NOW()"
         ") ON CONFLICT (owner_email, space_id, message_id) DO UPDATE SET "
         "message_name = EXCLUDED.message_name, "
         "thread_id = EXCLUDED.thread_id, "
         "sender_id = EXCLUDED.sender_id, "
-        "sender_name = EXCLUDED.sender_name, "
+        "sender_name = COALESCE(NULLIF(EXCLUDED.sender_name, ''), "
+        "google_chat_sync_messages.sender_name), "
         "sender_type = EXCLUDED.sender_type, "
         "text_content = EXCLUDED.text_content, "
         "source_create_time = EXCLUDED.source_create_time, "
@@ -736,7 +728,6 @@ async def _upsert_message(
         "raw_payload = EXCLUDED.raw_payload, "
         "source_run_id = EXCLUDED.source_run_id, "
         "last_seen_at = NOW(), "
-        "last_error = '', "
         "updated_at = CASE WHEN google_chat_sync_messages.raw_payload "
         "IS DISTINCT FROM EXCLUDED.raw_payload "
         "THEN NOW() ELSE google_chat_sync_messages.updated_at END",
@@ -784,14 +775,13 @@ async def _replace_attachments(
         await pool.execute(
             "INSERT INTO google_chat_sync_attachments ("
             "owner_email, space_id, message_id, attachment_id, attachment_name, "
-            "content_name, content_type, source_uri, download_uri, size_bytes, "
-            "content_text, raw_payload, source_run_id, last_seen_at, updated_at"
-            ") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,NOW(),NOW()) "
+            "content_name, content_type, download_uri, raw_payload, source_run_id, "
+            "last_seen_at, updated_at"
+            ") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,NOW(),NOW()) "
             "ON CONFLICT (owner_email, space_id, message_id, attachment_id) DO UPDATE SET "
             "attachment_name=EXCLUDED.attachment_name, content_name=EXCLUDED.content_name, "
-            "content_type=EXCLUDED.content_type, source_uri=EXCLUDED.source_uri, "
-            "download_uri=EXCLUDED.download_uri, size_bytes=EXCLUDED.size_bytes, "
-            "content_text=EXCLUDED.content_text, raw_payload=EXCLUDED.raw_payload, "
+            "content_type=EXCLUDED.content_type, download_uri=EXCLUDED.download_uri, "
+            "raw_payload=EXCLUDED.raw_payload, "
             "source_run_id=EXCLUDED.source_run_id, last_seen_at=NOW(), updated_at=NOW()",
             owner_email,
             space_id,
@@ -800,10 +790,7 @@ async def _replace_attachments(
             attachment_name,
             str(attachment.get("contentName") or ""),
             str(attachment.get("contentType") or ""),
-            "",
             str(attachment.get("downloadUri") or ""),
-            None,
-            "",
             canonical_json(attachment),
             run_id,
         )
@@ -840,7 +827,7 @@ async def _replace_reactions(
             page_size=DEFAULT_PAGE_SIZE,
             page_token=page_token,
         )
-        for reaction in page.get("emojiReactions") or page.get("reactions") or []:
+        for reaction in page.get("reactions") or []:
             if not isinstance(reaction, dict):
                 continue
             reaction_name = str(reaction.get("name") or "")
@@ -1020,7 +1007,7 @@ async def _project_thread(
         "AND r.message_id=m.message_id), '') AS reactions "
         "FROM google_chat_sync_messages m LEFT JOIN google_chat_sync_spaces s "
         "ON s.owner_email=m.owner_email AND s.space_id=m.space_id "
-        "WHERE m.owner_email=$1 AND m.space_id=$2 AND m.thread_id=$3 AND m.last_error='' "
+        "WHERE m.owner_email=$1 AND m.space_id=$2 AND m.thread_id=$3 "
         "ORDER BY m.source_create_time NULLS LAST, m.message_id",
         owner_email,
         space_id,
@@ -1069,12 +1056,13 @@ async def _sync_space(
     max_pages: int,
     explicit_since: dt.datetime | None,
     counts: dict[str, int],
+    log: Callable[..., None],
     owner_email: str = "",
 ) -> dt.datetime | None:
     """Page one space's messages into the sync tables; return its new watermark."""
     space_id = _resource_id(str(space.get("name") or ""))
     space_name = str(space.get("name") or f"spaces/{space_id}")
-    member_names = await _member_directory(client, space_name)
+    member_names = await _member_directory(client, space_name, log)
     await _upsert_space(
         pool,
         space=space,
@@ -1092,14 +1080,15 @@ async def _sync_space(
     stored_token = str((checkpoint or {}).get("continuation_token") or "")
     stored_filter = str((checkpoint or {}).get("continuation_filter") or "")
     continuation_started_at = (checkpoint or {}).get("continuation_started_at")
-    watermark = explicit_since if explicit_since is not None else checkpoint_watermark
-    effective = watermark - dt.timedelta(seconds=overlap_seconds) if watermark else None
     # Scheduled runs rescan history so old edits converge; createTime cannot
     # select messages edited after their creation. Explicit `since` remains a
     # bounded manual-backfill option.
-    msg_filter = stored_filter if stored_token else (
-        f'createTime > "{_rfc3339(effective)}"' if explicit_since and effective else ""
-    )
+    msg_filter = ""
+    if stored_token:
+        msg_filter = stored_filter
+    elif explicit_since:
+        start = explicit_since - dt.timedelta(seconds=overlap_seconds)
+        msg_filter = f'createTime > "{_rfc3339(start)}"'
 
     successful_watermark: dt.datetime | None = None
     page_token: str | None = stored_token or None
@@ -1195,9 +1184,8 @@ async def _sync_space(
 
     # Never let the stored watermark regress past the pre-run checkpoint: an
     # explicit `since` re-backfill truncated by max_pages would otherwise pull
-    # the checkpoint back into already-synced history (upstream #887 adds the
-    # same guard to the Slack sync watermark). COALESCE in the upsert already
-    # handles the None case; this handles the "older but not None" case.
+    # the checkpoint back into already-synced history. COALESCE in the upsert
+    # already handles the None case; this handles the "older but not None" case.
     if (
         successful_watermark is not None
         and checkpoint_watermark is not None
@@ -1387,6 +1375,7 @@ async def handler(inp: Input, ctx: WorkflowContext) -> dict[str, Any]:
                 max_pages=max_pages,
                 explicit_since=explicit_since,
                 counts=counts,
+                log=ctx.log,
                 owner_email=owner_email,
             )
             counts["spaces_synced"] += 1
