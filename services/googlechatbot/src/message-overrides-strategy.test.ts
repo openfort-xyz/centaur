@@ -87,6 +87,7 @@ describe('createOpenAiMessageOverridesStrategy', () => {
       ['gpt-6.1-sol', 'codex'],
       ['gpt-5.6-sol', 'codex'],
       ['claude-fable-5-1', 'claudecode'],
+      ['claude-fable-5-2', 'claudecode'],
       ['claude-sonnet-5-5', 'claudecode'],
       ['claude-haiku-5-5', 'claudecode'],
       ['claude-opus-5-6', 'claudecode'],
@@ -181,7 +182,7 @@ describe('createOpenAiMessageOverridesStrategy', () => {
     })
     expect(await strategy('--fable review this')).toMatchObject({
       harnessType: 'claudecode',
-      model: 'claude-fable-5-1'
+      model: 'claude-fable-5-2'
     })
     expect(fetchFn).toHaveBeenCalledTimes(0)
   })
