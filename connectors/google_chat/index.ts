@@ -1,6 +1,6 @@
 import type { Ctx, RequestInit } from "../centaur";
 import { query, readJson, type Params } from "../_lib/http";
-import { downloadTo, multipart, outputPath, requireFiles, type SavedFile } from "../_lib/files";
+import { downloadTo, multipart, outputPath, requireFiles } from "../_lib/files";
 
 // Results are the Centaur API's Google Chat payloads, passed through: Google Chat's own resources
 // (`spaces/…`, `spaces/…/messages/…`) plus `next_page_token` for paging. The API checks the
@@ -44,6 +44,14 @@ export interface Scan<T> {
   /** More pages exist; continue with `next_page_token` or a higher `max_pages`. */
   truncated: boolean;
   next_page_token: string | null;
+}
+
+/** A file a connector function saved for the caller. */
+export interface SavedFile {
+  /** Absolute path in the sandbox. */
+  path: string;
+  bytes: number;
+  mime_type?: string;
 }
 
 /** A Google Chat attachment downloaded to the sandbox, with the API's metadata for it. */
