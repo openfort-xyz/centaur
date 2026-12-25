@@ -140,6 +140,9 @@ class GoogleChatReadonlyClient:
             params["pageToken"] = page_token
         return self._get(f"{CHAT_API_BASE}/spaces?{urlencode(params)}")
 
+    def get_space(self, space_name: str) -> dict[str, Any]:
+        return self._get(f"{CHAT_API_BASE}/{space_name}")
+
     def list_messages(
         self,
         space_name: str,

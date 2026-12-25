@@ -132,6 +132,8 @@ class GoogleChatSyncClient(Protocol):
         self, *, page_size: int, page_token: str | None = None
     ) -> dict[str, Any]: ...
 
+    def get_space(self, space_name: str) -> dict[str, Any]: ...
+
     def list_messages(
         self,
         space_name: str,
@@ -530,6 +532,21 @@ async def _member_directory(
     return names
 
 
+async def _pinned_space(
+    client: GoogleChatSyncClient, space_id: str, log: Callable[..., None]
+) -> dict[str, Any]:
+    """A pinned space's details; without them it still syncs, under its ID."""
+    stub = {"name": f"spaces/{space_id}", "type": "SPACE"}
+    try:
+        space = await _call_client(client.get_space, stub["name"])
+        record_api_outcome("get_space", "success")
+    except Exception as exc:
+        record_api_outcome("get_space", _api_outcome(exc))
+        log("google_chat_sync_get_space_failed", space_id=space_id, error=_safe_error(exc))
+        return stub
+    return {**stub, **space}
+
+
 async def _load_checkpoint(
     pool, space_id: str, owner_email: str
 ) -> dict[str, Any] | None:
@@ -696,7 +713,8 @@ async def _upsert_space(
         ") VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, NOW(), NOW()) "
         "ON CONFLICT (owner_email, space_id) DO UPDATE SET "
         "space_name = EXCLUDED.space_name, "
-        "display_name = EXCLUDED.display_name, "
+        "display_name = COALESCE(NULLIF(EXCLUDED.display_name, ''), "
+        "google_chat_sync_spaces.display_name), "
         "space_type = EXCLUDED.space_type, "
         "participant_emails = EXCLUDED.participant_emails, "
         "raw_payload = EXCLUDED.raw_payload, "
@@ -1347,7 +1365,7 @@ async def handler(inp: Input, ctx: WorkflowContext) -> dict[str, Any]:
     # still requires the app to be a member of every space it reads.
     if explicit_space_ids:
         work = [
-            (client, {"name": f"spaces/{sid}", "type": "SPACE"}, "")
+            (client, await _pinned_space(client, sid, ctx.log), "")
             for sid in sorted(explicit_space_ids)
         ]
 

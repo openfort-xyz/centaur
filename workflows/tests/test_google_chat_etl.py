@@ -993,6 +993,12 @@ def test_space_threads_become_space_scoped_documents_and_tombstones_remove_them(
 
         def __init__(self, messages):
             self.messages = messages
+            self.space_error = None
+
+        def get_space(self, space_name):
+            if self.space_error:
+                raise self.space_error
+            return {"name": space_name, "displayName": "Engineering", "spaceType": "SPACE"}
 
         def list_members(self, space_name, *, page_size, page_token=None):
             return {"memberships": []}
@@ -1025,6 +1031,8 @@ def test_space_threads_become_space_scoped_documents_and_tombstones_remove_them(
                 result = await chat_sync.handler(
                     chat_sync.Input(space_ids=["spaces/S1"]), _Ctx(run_id, conn)
                 )
+                # The second run cannot read the space; its stored name must stay.
+                client.space_error = RuntimeError("space lookup failed")
                 assert result["status"] == "completed"
 
             rows = await conn.fetch(
@@ -1040,6 +1048,7 @@ def test_space_threads_become_space_scoped_documents_and_tombstones_remove_them(
             assert thread["readers"] == ["principal:gchat-space-s1"]
             assert thread["title"] == "ship it?"
             assert "after canary" in thread["body"]
+            assert "- Space: Engineering" in thread["body"]
             assert json.loads(thread["metadata"])["message_count"] == 2
 
             client.messages = [
