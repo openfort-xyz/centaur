@@ -28,6 +28,7 @@ import {
   SANDBOX_RERUN_HARNESS,
   isHarnessEnabled,
   resolveEnabledOverrides,
+  sandboxRerunOverrides,
   sandboxRerunReason
 } from './harness-routing'
 import { resolveSenderEmail } from './sender-lookup'
@@ -1659,14 +1660,14 @@ async function handoffTurn(
   // GOOGLECHATBOT_MESSAGE_OVERRIDES_STRATEGY=llm swaps the literal-flag parser
   // for an LLM that also understands natural-language requests.
   const parsedOverrides = await runtime.messageOverrides(execute.text)
-  // A sandbox rerun is this same message with `--claude` on it.
-  const overrides = sandboxRerun
-    ? { ...parsedOverrides, harnessType: SANDBOX_RERUN_HARNESS }
-    : parsedOverrides
+  const overrides = sandboxRerun ? sandboxRerunOverrides(parsedOverrides) : parsedOverrides
   execute.text = overrides.cleanedText
   // Explicit harness/model/provider selections are sticky per thread. Reasoning
   // remains a per-turn override and is deliberately not persisted.
-  const spaceDefault = resolveSpaceDefault(runtime.spaceDefaults, threadKey)
+  const configuredDefault = resolveSpaceDefault(runtime.spaceDefaults, threadKey)
+  const spaceDefault = sandboxRerun && configuredDefault
+    ? sandboxRerunOverrides(configuredDefault)
+    : configuredDefault
   let resolvedHarnessType =
     overrides.harnessType ?? threadState.harnessType ?? spaceDefault?.harnessType
   let resolvedModel =

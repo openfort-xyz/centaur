@@ -106,6 +106,27 @@ describe('a nanocode answer that asks for the sandbox reruns the same message th
     expect(chatTexts().some(text => text.includes('RERUN_IN_SANDBOX'))).toBe(false)
   }, 20_000)
 
+  test('a model picked for nanocode, on the message or the space, does not follow the rerun', async () => {
+    const cases: Array<[Record<string, string>, string]> = [
+      [{}, '--model gpt-6.1-sol open the dashboard'],
+      [{ GOOGLECHATBOT_SPACE_DEFAULTS: JSON.stringify({ DM: { model: 'gpt-6.1-sol' } }) }, 'open the dashboard']
+    ]
+    for (const [index, [env, text]] of cases.entries()) {
+      const { app } = bot(env)
+      await app.request('/api/chat/events', dmEvent(`M${index}`, text))
+      const [first, second] = [`exec-${index * 2 + 1}`, `exec-${index * 2 + 2}`]
+      await waitFor(() => mock.streams.has(first))
+      mock.finish(first, SENTINEL)
+      await waitFor(() => mock.streams.has(second))
+      const [asked, rerun] = bodies('/execute').slice(index * 2)
+      expect(JSON.stringify(asked!.input_lines)).toContain('gpt-6.1-sol')
+      expect(JSON.stringify(rerun!.input_lines)).not.toContain('gpt-6.1-sol')
+      mock.finish(second, 'The chart shows 42 signups.')
+      await waitFor(() => posted('spaces/DM').some(([, message]) => String(message.text).includes('42 signups')))
+      for (const [name] of posted('spaces/DM')) mock.messages.delete(name)
+    }
+  }, 30_000)
+
   test('nothing reruns off nanocode, with a harness chosen on the message, or with the sandbox disabled', async () => {
     const cases: Array<[Record<string, string>, string]> = [
       [{ GOOGLECHATBOT_DEFAULT_HARNESS: 'codex' }, 'open the dashboard'],
