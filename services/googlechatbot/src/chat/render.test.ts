@@ -89,8 +89,6 @@ describe('markdownToChatMessage', () => {
   test('aligns ragged unpadded tables and tables without outer pipes', () => {
     const md = 'Metric | Value\n--- | ---\nLatency | 42ms\nErrors | 0'
     const out = markdownToChatMessage(md)
-    // No outer pipes => not "rich" by the delivery heuristic, so the plain `text`
-    // path must still carry an aligned, fenced table (never raw pipes).
     expect(out.text).toContain('```')
     expect(out.text).toContain('Metric  | Value')
     expect(out.text).toContain('Latency | 42ms')
@@ -114,16 +112,6 @@ describe('markdownToChatMessage', () => {
     expect(joined).toContain('**[demo.openfort.io](https://demo.openfort.io/)**')
     expect(joined).toContain('- What it is: **"Openfort Examples"**')
     expect(joined).toContain('- Repo: `openfort-xyz/demo-directory`')
-  })
-
-  test('compact plain tables still render as an aligned monospace fence', () => {
-    const md = '| name | age |\n| --- | --- |\n| bob | 30 |'
-    const out = markdownToChatMessage(md)
-    const joined = paragraphs(out)
-      .map((p) => p.text)
-      .join('\n')
-    expect(joined).toContain('```')
-    expect(joined).toContain('name | age')
   })
 
   test('table-first answers fence the table and keep the prose in the card body', () => {

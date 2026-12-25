@@ -12,9 +12,6 @@ export function messageUtf8Bytes(message: unknown): number {
   return Buffer.byteLength(JSON.stringify(message), 'utf8')
 }
 
-/** Google Chat renders Markdown in card text only when textSyntax is MARKDOWN. */
-const MARKDOWN = 'MARKDOWN' as const
-
 export function markdownToChatMessage(markdown: string): {
   /** Full answer for the card-less (plain) path. */
   text: string
@@ -25,18 +22,9 @@ export function markdownToChatMessage(markdown: string): {
   // either a column-aligned monospace fence (compact, plain tables) or a
   // responsive record list (wide/link-heavy tables). Applied to BOTH the card
   // body and the plain-text path so a table never leaks raw `| a | b |` pipes
-  // or dash soup regardless of which delivery path is taken. (Name kept for the
-  // public test import; it now does more than fence.)
+  // or dash soup regardless of which delivery path is taken.
   const fenced = fenceMarkdownTables(trimmed)
 
-  // The card body and the plain `text` field disagree on newlines (verified live
-  // by posting probe cards): a card textParagraph renders a single `\n` as a line
-  // break but COLLAPSES a blank line (`\n\n`) to nothing, mashing consecutive
-  // paragraphs onto one line ("…no new package releases.**Product & SDK**"). The
-  // plain `text` field does the opposite (blank line = paragraph break). So
-  // normalise the CARD source only — collapse blank lines to single breaks —
-  // and flatten inline markup in card prose, which cards would otherwise
-  // fragment onto separate lines (see flattenCardProseInline).
   const cards = splitMarkdownToCards(flattenCardProseInline(normalizeCardBreaks(fenced)))
   const cardsV2 = cards.map((card, index) => ({
     cardId: `card-${index}`,
@@ -47,6 +35,10 @@ export function markdownToChatMessage(markdown: string): {
     text: toChatTextMarkup(fenced),
     cardsV2
   }
+}
+
+function isListItem(line: string): boolean {
+  return /^\s*([-*+]|\d+\.)\s/.test(line)
 }
 
 /**
@@ -65,13 +57,8 @@ export function markdownToChatMessage(markdown: string): {
  * Card-path only; the plain `text` field already treats a blank line as a break.
  */
 export function normalizeCardBreaks(markdown: string): string {
-  const isListItem = (l: string) => /^\s*([-*+]|\d+\.)\s/.test(l)
   const isHorizontalRule = (l: string) => /^\s*([-*_])\1{2,}\s*$/.test(l)
-  // A `<br>` directly before a list item orphans the item (renders literal), and
-  // a card already breaks on a single `\n`, so a raw `<br>` the model emits is
-  // redundant at best and harmful before a list — turn each into a real newline
-  // (fence-aware: never touch `<br>` inside a ``` code block).
-  const lines = expandBreaksOutsideFences(markdown)
+  const lines = mapOutsideFences(markdown, line => line.replace(/<br\s*\/?>/gi, '\n')).split('\n')
   const out: string[] = []
   let inFence = false
   let lastContent: string | null = null
@@ -105,23 +92,16 @@ export function normalizeCardBreaks(markdown: string): string {
   return out.join('\n')
 }
 
-/** Split into lines, turning `<br>` into newlines on non-fence lines only. */
-function expandBreaksOutsideFences(markdown: string): string[] {
-  const out: string[] = []
+/** Rewrite each line outside ``` fences; fences and the code in them stay as they are. */
+function mapOutsideFences(markdown: string, rewrite: (line: string) => string): string {
   let inFence = false
-  for (const line of markdown.split('\n')) {
+  return markdown.split('\n').map(line => {
     if (line.trimStart().startsWith('```')) {
       inFence = !inFence
-      out.push(line)
-      continue
+      return line
     }
-    if (inFence) {
-      out.push(line)
-      continue
-    }
-    out.push(...line.replace(/<br\s*\/?>/gi, '\n').split('\n'))
-  }
-  return out
+    return inFence ? line : rewrite(line)
+  }).join('\n')
 }
 
 /** Strip inline markdown that a card section `header` (plain text only) can't render. */
@@ -213,45 +193,28 @@ export function hasStandaloneImage(markdown: string): boolean {
  * `<url|label>`, and has no heading concept — so without this they leak as
  * literal asterisks, raw URLs, and `#` prefixes (observed live on a weather
  * answer). The plain surface is the primary one: card textParagraphs fragment
- * every inline span onto its own line (see NEEDS_CARD_RE in renderer.ts), so
+ * every inline span onto its own line (see RenderTarget in renderer.ts), so
  * answers are only readable here. Fence-aware: lines inside ``` blocks pass
  * through untouched (Chat renders the fence natively, and a `# comment` inside
  * code must not become a bold line).
  */
 export function toChatTextMarkup(text: string): string {
-  const out: string[] = []
-  let inFence = false
-  for (const line of text.split('\n')) {
-    if (line.trimStart().startsWith('```')) {
-      inFence = !inFence
-      out.push(line)
-      continue
-    }
-    if (inFence) {
-      out.push(line)
-      continue
-    }
+  return mapOutsideFences(text, line => {
     // `# Heading` → a bold line (`*Heading*`), the closest Chat-markup analog.
     // Inner markers are stripped first so `## **X**` nests to `*X*`, not `***X***`.
     const heading = headingText(line)
-    if (heading) {
-      out.push(`*${stripInlineMarkdown(heading)}*`)
-      continue
-    }
-    out.push(
-      line
-        // `[label](url)` → `<url|label>`; skip image embeds (`![alt](url)`).
-        .replace(/(?<!!)\[([^\]]+)\]\(([^)\s]+)\)/g, '<$2|$1>')
-        // GFM `*italic*` → Chat `_italic_` — in Chat markup a single `*` is
-        // BOLD, so leaving it would silently promote italics. Runs before the
-        // `**bold**` conversion; the lookarounds keep it off `**` runs.
-        .replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '_$1_')
-        .replace(/\*\*([^*\n]+)\*\*/g, '*$1*') // **bold** → *bold*
-        .replace(/__([^_\n]+)__/g, '*$1*') // __bold__ → *bold*
-        .replace(/~~([^~\n]+)~~/g, '~$1~') // ~~strike~~ → ~strike~
-    )
-  }
-  return out.join('\n')
+    if (heading) return `*${stripInlineMarkdown(heading)}*`
+    return line
+      // `[label](url)` → `<url|label>`; skip image embeds (`![alt](url)`).
+      .replace(/(?<!!)\[([^\]]+)\]\(([^)\s]+)\)/g, '<$2|$1>')
+      // GFM `*italic*` → Chat `_italic_` — in Chat markup a single `*` is
+      // BOLD, so leaving it would silently promote italics. Runs before the
+      // `**bold**` conversion; the lookarounds keep it off `**` runs.
+      .replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '_$1_')
+      .replace(/\*\*([^*\n]+)\*\*/g, '*$1*') // **bold** → *bold*
+      .replace(/__([^_\n]+)__/g, '*$1*') // __bold__ → *bold*
+      .replace(/~~([^~\n]+)~~/g, '~$1~') // ~~strike~~ → ~strike~
+  })
 }
 
 /**
@@ -275,37 +238,19 @@ export function toChatTextMarkup(text: string): string {
  * markup fine via toChatTextMarkup.
  */
 export function flattenCardProseInline(markdown: string): string {
-  const isListItem = (l: string) => /^\s*([-*+]|\d+\.)\s/.test(l)
   const isHeading = (l: string) => /^\s*#{1,6}\s/.test(l)
   const isWholeLineBold = (l: string) => /^\s*\*\*[^*]+\*\*:?\s*$/.test(l)
-  const out: string[] = []
-  let inFence = false
-  for (const line of markdown.split('\n')) {
-    if (line.trimStart().startsWith('```')) {
-      inFence = !inFence
-      out.push(line)
-      continue
+  return mapOutsideFences(markdown, line => {
+    if (isListItem(line) || isHeading(line) || isWholeLineBold(line) || standaloneImage(line)) {
+      return line
     }
-    if (
-      inFence
-      || isListItem(line)
-      || isHeading(line)
-      || isWholeLineBold(line)
-      || standaloneImage(line)
-    ) {
-      out.push(line)
-      continue
-    }
-    out.push(
-      line
-        .replace(/(?<!!)\[([^\]]+)\]\(([^)\s]+)\)/g, '$1 ($2)') // [label](url) → label (url)
-        .replace(/(\*\*|__)([^*_\n]+)\1/g, '$2') // **bold** / __bold__ → bold
-        .replace(/(\*|_)([^*_\n]+)\1/g, '$2') // *italic* / _italic_ → italic
-        .replace(/~~([^~\n]+)~~/g, '$1') // ~~strike~~ → strike
-        .replace(/`([^`\n]+)`/g, '$1') // `code` → code
-    )
-  }
-  return out.join('\n')
+    return line
+      .replace(/(?<!!)\[([^\]]+)\]\(([^)\s]+)\)/g, '$1 ($2)') // [label](url) → label (url)
+      .replace(/(\*\*|__)([^*_\n]+)\1/g, '$2') // **bold** / __bold__ → bold
+      .replace(/(\*|_)([^*_\n]+)\1/g, '$2') // *italic* / _italic_ → italic
+      .replace(/~~([^~\n]+)~~/g, '$1') // ~~strike~~ → strike
+      .replace(/`([^`\n]+)`/g, '$1') // `code` → code
+  })
 }
 
 /**
@@ -410,7 +355,7 @@ function splitMarkdownToCards(markdown: string): GoogleChatCardSection[][] {
 
 function buildTextWidgets(text: string): GoogleChatCardWidget[] {
   return splitUtf8Text(text, MAX_TEXT_BYTES).map((part) => ({
-    textParagraph: { text: part, textSyntax: MARKDOWN }
+    textParagraph: { text: part, textSyntax: 'MARKDOWN' }
   }))
 }
 
@@ -476,7 +421,6 @@ export function fenceMarkdownTables(markdown: string): string {
       !inFence &&
       line.includes('|') &&
       next !== undefined &&
-      next.includes('|') &&
       isTableSeparator(next)
 
     if (!isTableStart) {
@@ -486,7 +430,7 @@ export function fenceMarkdownTables(markdown: string): string {
 
     const block: string[] = [line]
     i += 1
-    while (i < lines.length && lines[i]!.includes('|') && lines[i]!.trim() !== '') {
+    while (i < lines.length && lines[i]!.includes('|')) {
       block.push(lines[i]!)
       i += 1
     }
