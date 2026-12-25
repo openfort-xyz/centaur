@@ -36,8 +36,9 @@ limited to `googlechatbot.eventsPath`.
    `chat.app.messages.readonly` scope.
 4. Store the service-account JSON as `GOOGLE_SERVICE_ACCOUNT_JSON` in the
    Secret selected by `secretManager.existingSecretName`.
-5. Set a random `GOOGLECHATBOT_INTERNAL_API_KEY` in that Secret. The chart
-   injects it into api-rs and googlechatbot; never expose it to a sandbox.
+5. Set a random `GOOGLECHATBOT_INTERNAL_API_KEY` in that Secret
+   (`just bootstrap-secrets` generates one). The chart injects it into api-rs
+   and googlechatbot; never expose it to a sandbox.
 
 The normal app credential uses these scopes:
 
