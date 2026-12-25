@@ -267,6 +267,37 @@ async fn verified_google_dm_rechecks_current_requester_and_stable_google_account
 }
 
 #[tokio::test]
+async fn resending_the_same_permissions_keeps_their_rows() {
+    let Some(pool) = common::database().await else {
+        return;
+    };
+    let unique = format!("{:016x}", rand::random::<u64>());
+    let user = user(&pool, &format!("gchat-order-{unique}@example.test")).await;
+    // Byte order and a linguistic collation sort these two names differently.
+    let permissions = json!([
+        {"space_name":"spaces/AAAb","send_enabled":true},
+        {"space_name":"spaces/AAaa","send_enabled":true}
+    ]);
+    let principal = principals::create_principal(
+        &pool,
+        &serde_json::from_value(json!({
+            "kind":"gchat_dm", "name":"Order", "google_chat_space_permissions":permissions
+        }))
+        .unwrap(),
+        user,
+    )
+    .await
+    .unwrap();
+    let id = principal.row.id;
+    let before = cache(&pool, id).await;
+    let rows: Vec<SpaceWrite> = serde_json::from_value(permissions).unwrap();
+    perms::replace::<SpacePermission>(&pool, Grantee::Principal(id), &rows)
+        .await
+        .unwrap();
+    assert_eq!(cache(&pool, id).await, before);
+}
+
+#[tokio::test]
 async fn updating_only_google_chat_permissions_writes_them() {
     let Some(pool) = common::database().await else {
         return;

@@ -168,9 +168,11 @@ pub fn normalized<P: Permission>(writes: &[P::Write]) -> Result<Vec<P>> {
     Ok(rows)
 }
 
+/// Sorted by key in byte order, as `merged` sorts, so `replace_in_tx` can
+/// compare the stored rows with the requested ones.
 pub async fn load<P: Permission>(conn: &mut PgConnection, owner: Grantee) -> crate::Result<Vec<P>> {
     let rows: Vec<Json<P>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT to_jsonb(p) FROM {} p WHERE {} = $1 ORDER BY {}, id",
+        "SELECT to_jsonb(p) FROM {} p WHERE {} = $1 ORDER BY {} COLLATE \"C\", id",
         P::TABLE,
         owner.column(),
         P::KEY
