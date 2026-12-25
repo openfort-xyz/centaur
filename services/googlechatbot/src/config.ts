@@ -160,8 +160,8 @@ const EnvSchema = z.object({
   GOOGLECHATBOT_MESSAGE_OVERRIDES_STRATEGY: z
     .enum(['flags', 'llm'])
     .default('flags'),
-  // Required for the "llm" strategy; the strategy no-ops (no overrides) when
-  // unset. Wired by the chart from the same secret key slackbotv2 reads.
+  // Required for the "llm" strategy; without it only literal --flags
+  // are parsed. Wired by the chart from the same secret key slackbotv2 reads.
   OPENAI_API_KEY: z.string().optional(),
   GOOGLECHATBOT_MESSAGE_OVERRIDES_OPENAI_BASE_URL: z.string().optional(),
   GOOGLECHATBOT_MESSAGE_OVERRIDES_MODEL: z.string().default('gpt-6-luna'),

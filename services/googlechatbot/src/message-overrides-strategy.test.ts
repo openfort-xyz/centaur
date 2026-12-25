@@ -223,11 +223,12 @@ describe('messageOverridesStrategyFromConfig', () => {
     expect(out.cleanedText).toBe('go')
   })
 
-  test('falls back to a no-op strategy when llm mode has no API key', async () => {
+  test('falls back to the flag strategy when llm mode has no API key', async () => {
     const strategy = messageOverridesStrategyFromConfig(
       loadConfig({ GOOGLECHATBOT_MESSAGE_OVERRIDES_STRATEGY: 'llm' })
     )
     expect(await strategy('use max effort')).toEqual({ cleanedText: 'use max effort' })
+    expect(await strategy('--claude fix the bug')).toMatchObject({ cleanedText: 'fix the bug', harnessType: 'claudecode' })
   })
 })
 

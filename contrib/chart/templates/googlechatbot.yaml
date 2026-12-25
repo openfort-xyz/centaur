@@ -258,7 +258,7 @@ spec:
             - name: GOOGLECHATBOT_RESPONSE_SERVICE_TIER_ENABLED
               value: {{ $v.responseServiceTierEnabled | quote }}
             # Shared with slackbotv2: same OPENAI_API_KEY secret key, optional so
-            # a deployment without it still starts (llm mode then no-ops).
+            # a deployment without it still starts (llm mode then parses only --flags).
             - name: OPENAI_API_KEY
               valueFrom:
                 secretKeyRef:

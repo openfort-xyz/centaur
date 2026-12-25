@@ -292,7 +292,7 @@ export function messageOverridesStrategyFromConfig(config: AppConfig): MessageOv
     logWarn('googlechatbot_message_overrides_strategy_missing_api_key', {
       strategy: 'llm'
     })
-    return async text => ({ cleanedText: text })
+    return createFlagMessageOverridesStrategy()
   }
   return createOpenAiMessageOverridesStrategy({
     apiKey: config.OPENAI_API_KEY,
