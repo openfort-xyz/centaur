@@ -572,6 +572,47 @@ describe('googlechatbot webhook e2e', () => {
     }
   })
 
+  test('a refused stream is re-opened, now or by recovery, and its answer still arrives', async () => {
+    for (const refusals of [1, 3]) {
+      const thread = `REOPEN${refusals}`
+      const threadKey = `chat:spaces:AAAA:spaces:AAAA:threads:${thread}`
+      const inner = globalThis.fetch
+      let opens = 0
+      globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+        if (String(input).includes('/events?') && ++opens <= refusals) {
+          return new Response('{}', { status: 502 })
+        }
+        return inner(input as string, init)
+      }) as typeof fetch
+      mock.answers.push({ threadKey, answer: `answer after ${refusals}` })
+      const bot = createGooglechatbot(loadConfig({
+        ...CHATBOT_ENV, GOOGLECHATBOT_RECOVERY_SWEEP_INTERVAL_MS: '200'
+      }), { state: createMemoryState() })
+
+      await postEvent(bot.app, {
+        type: 'MESSAGE',
+        eventTime: NOW_ISO,
+        space: { name: 'spaces/AAAA', spaceType: 'DIRECT_MESSAGE', singleUserBotDm: true },
+        message: {
+          name: `spaces/AAAA/messages/${thread}`,
+          text: 'long job',
+          thread: { name: `spaces/AAAA/threads/${thread}` },
+          sender: { name: 'users/U1', type: 'HUMAN' }
+        },
+        user: { name: 'users/U1' }
+      })
+
+      const patches = () => mock.calls
+        .filter(c => c.method === 'PATCH')
+        .map(c => (c.body as { text?: string }).text)
+      await waitFor(() => patches().includes(`answer after ${refusals}`))
+      expect(patches().some(text => text?.includes('could not start'))).toBe(false)
+      expect(opens).toBe(refusals + 1)
+      await bot.shutdown(5_000)
+      globalThis.fetch = inner
+    }
+  }, 30_000)
+
   test('abandoned work replaces its thinking message and frees the thread', async () => {
     const state = createMemoryState()
     await state.connect()

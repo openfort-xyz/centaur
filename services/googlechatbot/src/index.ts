@@ -113,6 +113,7 @@ import {
   emitWorkflowEvent,
   executeSession,
   interruptSessionExecution,
+  isRetryableSessionApiError,
   openSessionEventStream,
   turnMessagesFromEvent
 } from './session-api'
@@ -129,6 +130,8 @@ export function clampPlainText(text: string): string {
 
 /** Bounded re-opens of a dropped SSE stream before we give up and deliver. */
 const MAX_RESUME_ATTEMPTS = 3
+/** Doubles after each refused re-open, so a restarting api-rs has time to answer. */
+const STREAM_REOPEN_DELAY_MS = 1_000
 
 /**
  * Everything the identity gate needs about a request: whether GOOGLE signed it,
@@ -1566,6 +1569,9 @@ async function driveSession(
     if (started) await renderTurn(config, client, event, ackMessageName, durableState, work, leaseLost, started)
   } catch (error) {
     if (error instanceof LeaseLostError) throw error
+    // The run goes on in api-rs and only its stream is out of reach: recovery
+    // re-opens it and delivers the answer.
+    if (work.executionId && !work.canonicalFinal && isRetryableSessionApiError(error)) throw error
     incr('googlechatbot_runs_total', { outcome: 'failed' })
     incr('centaur_session_delivery_total', { delivery_status: 'failed' })
     logError('googlechatbot_session_drive_failed', error)
@@ -1997,15 +2003,23 @@ async function renderTurn(
   let lastEventId = 0
   for (let attempt = 0; attempt < MAX_RESUME_ATTEMPTS && !state.terminal; attempt += 1) {
     leaseLost.throwIfAborted()
-    const stream = await openSessionEventStream(
-      config,
-      threadKey,
-      lastEventId,
-      execution.execution_id,
-      id => {
-        if (id > lastEventId) lastEventId = id
-      }
-    )
+    let stream
+    try {
+      stream = await openSessionEventStream(
+        config,
+        threadKey,
+        lastEventId,
+        execution.execution_id,
+        id => {
+          if (id > lastEventId) lastEventId = id
+        }
+      )
+    } catch (error) {
+      if (!isRetryableSessionApiError(error) || attempt + 1 >= MAX_RESUME_ATTEMPTS) throw error
+      logWarn('googlechatbot_render_stream_reopen_failed', error, { thread_key: threadKey })
+      await new Promise(resolve => setTimeout(resolve, STREAM_REOPEN_DELAY_MS * 2 ** attempt))
+      continue
+    }
     await consumeRenderStream(client, stream, target, state)
     if (!state.terminal && attempt + 1 < MAX_RESUME_ATTEMPTS) {
       incr('googlechatbot_render_resumes_total')
