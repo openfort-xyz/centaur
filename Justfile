@@ -130,7 +130,7 @@ _build-teamsbot:
     {{docker_build}} -t centaur-teamsbot:latest -f services/teamsbot/Dockerfile .
 
 _build-googlechatbot:
-    docker build -t centaur-googlechatbot:latest -f services/googlechatbot/Dockerfile .
+    {{docker_build}} -t centaur-googlechatbot:latest -f services/googlechatbot/Dockerfile .
 
 _build-agent:
     {{docker_build}} --target "{{agent_build_target}}" -t "{{agent_image}}" -f "{{agent_dockerfile}}" .
