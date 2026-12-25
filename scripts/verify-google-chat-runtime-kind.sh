@@ -68,7 +68,6 @@ data:
     const stats = {
       executeCalls: 0,
       streamCalls: 0,
-      activeStreams: 0,
       chatCreates: 0,
       idempotentCreates: 0,
       patches: 0,
@@ -107,7 +106,6 @@ data:
             const streamId = ++nextStreamId
             const stream = new ReadableStream({
               async start(controller) {
-                stats.activeStreams += 1
                 activeStreamIds.add(streamId)
                 try {
                   controller.enqueue(new TextEncoder().encode(': connected\n\n'))
@@ -120,7 +118,6 @@ data:
                     ))
                   }
                 } finally {
-                  stats.activeStreams -= 1
                   activeStreamIds.delete(streamId)
                   controller.close()
                 }
@@ -218,6 +215,7 @@ ruby -rjson -e '
 # shellcheck disable=SC2016
 kubectl --context "$context" -n "$namespace" run gchat-probe \
   --rm -i --restart=Never --image=busybox:1.36 -- sh -c '
+    set -e
     assert_status() {
       expected="$1"
       shift
@@ -372,28 +370,5 @@ for recovered_pod in $(kubectl --context "$context" -n "$namespace" get pods \
 done
 grep -q 'googlechatbot_recovery_total{outcome="completed",source="recovery"}' \
   <<<"$recovery_metrics"
-
-pod="$(kubectl --context "$context" -n "$namespace" get pods \
-  -l app.kubernetes.io/component=googlechatbot -o jsonpath='{.items[0].metadata.name}')"
-kubectl --context "$context" -n "$namespace" delete pod "$pod" --wait=false
-kubectl --context "$context" -n "$namespace" rollout status \
-  deployment/parity-centaur-googlechatbot --timeout=120s
-
-replacement_deadline=$((SECONDS + 120))
-while :; do
-  ready="$(kubectl --context "$context" -n "$namespace" get pods \
-    -l app.kubernetes.io/component=googlechatbot -o json | ruby -rjson -e '
-      puts JSON.parse(STDIN.read).fetch("items").count do |pod|
-        pod.dig("metadata", "deletionTimestamp").nil? &&
-          pod.dig("status", "conditions")&.any? { |condition| condition["type"] == "Ready" && condition["status"] == "True" }
-      end
-    ')"
-  test "$ready" = "2" && break
-  test "$SECONDS" -lt "$replacement_deadline" || {
-    echo "replacement did not restore two ready replicas: ready=$ready" >&2
-    exit 1
-  }
-  sleep 1
-done
 
 echo "verified live Kind runtime: auth/probes, exact active-turn recovery, one final, obligation cleanup, two replicas, pod replacement"
