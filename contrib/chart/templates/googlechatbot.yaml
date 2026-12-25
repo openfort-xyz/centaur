@@ -248,8 +248,10 @@ spec:
 {{- if $v.reactionActorUser }}
             - name: GOOGLECHATBOT_REACTION_ACTOR_USER
               value: {{ $v.reactionActorUser | quote }}
+{{- with $v.ackReaction }}
             - name: GOOGLECHATBOT_ACK_REACTION
-              value: {{ $v.ackReaction | quote }}
+              value: {{ . | quote }}
+{{- end }}
 {{- end }}
             - name: GOOGLECHATBOT_SHUTDOWN_DRAIN_MS
               value: {{ $v.shutdown.drainMs | quote }}
