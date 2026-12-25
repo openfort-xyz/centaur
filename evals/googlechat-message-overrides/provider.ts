@@ -5,7 +5,7 @@ import type { ApiProvider, ProviderOptions, ProviderResponse } from 'promptfoo'
 import { createOpenAiMessageOverridesStrategy } from '../../services/googlechatbot/src/message-overrides-strategy'
 
 type Config = {
-  model?: string
+  model: string
   timeoutMs?: number
 }
 
@@ -14,7 +14,7 @@ export default class MessageOverridesProvider implements ApiProvider {
   private readonly providerId: string
 
   constructor(options: ProviderOptions) {
-    this.config = (options.config ?? {}) as Config
+    this.config = options.config as Config
     this.providerId = options.id ?? `message-overrides:${this.config.model}`
   }
 
@@ -43,11 +43,11 @@ export default class MessageOverridesProvider implements ApiProvider {
       }) as typeof fetch,
       logger: {
         info: () => undefined,
-        warn: (message: string, fields?: { error?: string }) => {
-          failure = `${message}: ${fields?.error ?? 'unknown error'}`
+        warn: (event, fields) => {
+          failure = `${event}: ${fields.error}`
         }
       },
-      model: this.config.model ?? 'gpt-6-luna',
+      model: this.config.model,
       timeoutMs: this.config.timeoutMs
     })
 
