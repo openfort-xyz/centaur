@@ -228,7 +228,7 @@ def _scope_ref(space_id: str, reason: str | None = None) -> dict[str, str]:
 
 
 def _error_status(error: Exception) -> int | None:
-    """HTTP status of a `GoogleChatApiError`, or None for a transport failure."""
+    """HTTP status a Chat client error carries, or None for a transport failure."""
     status = getattr(error, "status", None)
     return status if isinstance(status, int) else None
 
@@ -238,6 +238,11 @@ def _error_kind(error: Exception) -> str:
     return {429: "rate_limited", 403: "permission_error"}.get(
         _error_status(error), "api_error"
     )
+
+
+def _api_outcome(error: Exception) -> str:
+    """Metric outcome of a failed Chat request."""
+    return "rate_limited" if _error_kind(error) == "rate_limited" else "error"
 
 
 def _safe_error(error: Exception) -> str:
@@ -252,10 +257,10 @@ def _safe_error(error: Exception) -> str:
     status = _error_status(error)
     # Without this the generic bucket is undiagnosable: every 4xx, 5xx and
     # timeout collapses into one string with nothing left to tell them apart.
-    if status is not None:
-        detail = f"HTTP {status}"
-    elif isinstance(error, GoogleChatBrokerError):
+    if isinstance(error, GoogleChatBrokerError):
         detail = str(error)
+    elif status is not None:
+        detail = f"HTTP {status}"
     else:
         detail = type(error).__name__
     return f"Google Chat API request failed ({detail})"
@@ -588,6 +593,16 @@ async def _update_checkpoint_failure(
         space_id,
         run_id,
         error,
+    )
+
+
+async def _clear_continuation(pool, *, space_id: str, owner_email: str) -> None:
+    await pool.execute(
+        "UPDATE google_chat_sync_checkpoints SET continuation_token = '', "
+        "continuation_filter = '', continuation_started_at = NULL "
+        "WHERE owner_email = $1 AND space_id = $2",
+        owner_email,
+        space_id,
     )
 
 
@@ -1168,8 +1183,10 @@ async def _sync_space(
             )
             record_api_outcome("list_messages", "success")
         except Exception as exc:
-            outcome = "rate_limited" if "429" in str(exc) else "error"
-            record_api_outcome("list_messages", outcome)
+            record_api_outcome("list_messages", _api_outcome(exc))
+            if stored_token and page_token == stored_token and _error_status(exc) == 400:
+                # Google no longer takes this token; the next run starts a fresh scan.
+                await _clear_continuation(pool, space_id=space_id, owner_email=owner_email)
             raise
         messages = [m for m in page.get("messages", []) if isinstance(m, dict)]
         counts["messages_seen"] += len(messages)
@@ -1358,9 +1375,8 @@ async def handler(inp: Input, ctx: WorkflowContext) -> dict[str, Any]:
                 if not page_token:
                     break
     except Exception as exc:
-        kind = _error_kind(exc)
         error = _safe_error(exc)
-        record_api_outcome("list_spaces", "rate_limited" if kind == "rate_limited" else "error")
+        record_api_outcome("list_spaces", _api_outcome(exc))
         await _record_run_finish(
             ctx._pool,
             run_id=run_id,
@@ -1403,12 +1419,9 @@ async def handler(inp: Input, ctx: WorkflowContext) -> dict[str, Any]:
                     break
             record_api_outcome("list_dm_spaces", "success")
         except Exception as exc:
-            kind = _error_kind(exc)
             error = _safe_error(exc)
-            record_api_outcome(
-                "list_dm_spaces", "rate_limited" if kind == "rate_limited" else "error"
-            )
-            record_space_failure(kind)
+            record_api_outcome("list_dm_spaces", _api_outcome(exc))
+            record_space_failure(_error_kind(exc))
             set_last_failure_time(dt.datetime.now(dt.timezone.utc).timestamp())
             enumeration_failures.append(_scope_ref("direct_messages", error))
             ctx.log("google_chat_sync_dm_subject_failed", owner_email=subject, error=error)
@@ -1451,10 +1464,9 @@ async def handler(inp: Input, ctx: WorkflowContext) -> dict[str, Any]:
                 watermark=_rfc3339(watermark) if watermark else "",
             )
         except Exception as exc:
-            kind = _error_kind(exc)
             error = _safe_error(exc)
             failed.append(_scope_ref(space_id, error))
-            record_space_failure(kind)
+            record_space_failure(_error_kind(exc))
             set_last_failure_time(dt.datetime.now(dt.timezone.utc).timestamp())
             await _update_checkpoint_failure(
                 ctx._pool,

@@ -73,8 +73,14 @@ class GoogleChatBrokerError(RuntimeError):
     """A Chat read through the api-rs DWD broker that failed.
 
     The message is api-rs's fixed reason text (no subject, URL or token), so
-    the caller may show it to operators.
+    the caller may show it to operators. `status` is the HTTP status that text
+    reports, or None when the broker gave no answer.
     """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        match = re.search(r" with status (\d{3})\b", reason)
+        self.status = int(match[1]) if match else None
 
 
 async def _broker_read(ctx: Any, subject: str, operation: str, **kwargs: Any) -> dict[str, Any]:

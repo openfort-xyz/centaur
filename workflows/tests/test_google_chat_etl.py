@@ -665,6 +665,41 @@ def test_bounded_sync_persists_and_resumes_page_continuation():
     assert since_client.calls[0]["filter"] == 'createTime > "2026-06-01T09:59:00Z"'
 
 
+def test_rejected_continuation_token_is_dropped_so_the_next_run_starts_over(monkeypatch):
+    class StalePool(FakeSyncPool):
+        async def fetchrow(self, query, *args):
+            return {
+                "watermark_time": None,
+                "continuation_token": "stale",
+                "continuation_filter": "",
+                "continuation_started_at": None,
+            }
+
+    class RejectingClient(FakeChatClient):
+        def __init__(self, status):
+            super().__init__([])
+            self.status = status
+
+        def list_messages(self, space_name, **kwargs):
+            # The space id holds "429", which must not read as a rate limit.
+            raise chat_client.GoogleChatApiError("GET spaces/x429 failed", self.status)
+
+    outcomes = []
+    monkeypatch.setattr(
+        chat_sync, "record_api_outcome", lambda operation, outcome: outcomes.append(outcome)
+    )
+    for status, cleared in ((400, True), (503, False)):
+        pool = StalePool()
+        try:
+            _run_sync(pool, RejectingClient(status), {"messages_seen": 0, "messages_upserted": 0})
+        except chat_client.GoogleChatApiError:
+            pass
+        else:
+            raise AssertionError("the failed read must fail the space")
+        assert any("SET continuation_token = ''" in query for query, _ in pool.executed) is cleared
+    assert outcomes == ["error", "error"]
+
+
 def test_dm_membership_failure_does_not_block_owner_scoped_sync():
     class BrokenMembers(FakeChatClient):
         def list_members(self, space_name, *, page_size, page_token=None):
@@ -857,6 +892,16 @@ def test_error_classification_uses_status_not_string_sniffing():
     assert chat_sync._safe_error(api_error("boom", 429)) == "Google Chat API rate limited"
     assert chat_sync._error_kind(api_error("boom", 403)) == "permission_error"
     assert chat_sync._safe_error(api_error("boom", 403)) == "Google Chat API permission denied"
+
+    # A broker failure reports Google's status in api-rs's fixed text.
+    broker_error = chat_client.GoogleChatBrokerError
+    denied = broker_error("Google Chat DWD broker request failed with status 403 Forbidden")
+    assert chat_sync._error_kind(denied) == "permission_error"
+    limited = broker_error("Google Chat DWD broker request failed with status 429 Too Many Requests")
+    assert chat_sync._error_kind(limited) == "rate_limited"
+    outage = broker_error("Google Chat DWD broker request failed with status 502 Bad Gateway")
+    assert chat_sync._error_kind(outage) == "api_error"
+    assert "502 Bad Gateway" in chat_sync._safe_error(outage)
 
     # Transport failures never carry a status; the type still names the cause.
     assert chat_sync._error_kind(TimeoutError("timed out")) == "api_error"
