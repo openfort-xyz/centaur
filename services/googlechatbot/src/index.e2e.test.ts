@@ -572,6 +572,31 @@ describe('googlechatbot webhook e2e', () => {
     }
   })
 
+  test('abandoned work replaces its thinking message and frees the thread', async () => {
+    const state = createMemoryState()
+    await state.connect()
+    const work = obligation({
+      ackMessageName: 'spaces/AAAA/messages/ACK1',
+      executionId: 'exec-abandoned',
+      failures: 5,
+      stage: 'rendering'
+    })
+    await acceptWork(state, work)
+    const key = threadStateKey(work.event!.thread_key)
+    await state.set(key, {
+      activeExecution: true, activeExecutionId: 'exec-abandoned'
+    } satisfies GoogleChatThreadState)
+
+    createGooglechatbot(loadConfig(CHATBOT_ENV), { state })
+    await waitFor(async () => (await state.get(workKey(work.workId))) === null)
+
+    const updates = mock.calls.filter(c => c.method === 'PATCH' && c.url.includes('/ACK1'))
+    expect(updates.map(c => c.body)).toEqual([
+      { text: expect.stringContaining('could not finish this run'), cardsV2: [] }
+    ])
+    expect((await state.get<GoogleChatThreadState>(key))?.activeExecution).toBe(false)
+  })
+
   test('two recovery instances lease one action and clean stale/failure-budget work', async () => {
     const state = createMemoryState()
     await state.connect()

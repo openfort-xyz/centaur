@@ -175,6 +175,7 @@ const RECOVERY_CONCURRENCY = 8
 const PROACTIVE_HISTORY_MESSAGES = 20
 const BOT_DISPLAY_NAME = 'Centaur'
 const STOPPED_BEFORE_START_TEXT = '⏹️ Stopped before the run started.'
+const ABANDONED_TEXT = '⚠️ Centaur could not finish this run. Send the message again to retry.'
 const SANDBOX_RERUN_STATUS = '_Centaur · continuing in the sandbox…_'
 const SANDBOX_RERUN_FAILED_TEXT = '⚠️ This request needs the sandbox, and the sandbox run could not complete it.'
 
@@ -1043,7 +1044,7 @@ export async function processWorkObligation(
       || age > config.GOOGLECHATBOT_RECOVERY_MAX_OBLIGATION_AGE_MS
       || work.failures >= config.GOOGLECHATBOT_RECOVERY_FAILURE_BUDGET
     ) {
-      await finishWork(client, state, work)
+      await abandonWork(client, state, work)
       incr('googlechatbot_recovery_total', { outcome: 'abandoned', source })
       return
     }
@@ -1225,6 +1226,27 @@ async function finishWork(
   await state.delete(workKey(work.workId))
   await clearWorkStop(state, work.workId).catch(() => undefined)
   addGauge('googlechatbot_pending_render_obligations', -1)
+}
+
+/** Give up on work past its age or failure budget. Its thread is told and
+ * freed, or "thinking" and the active-run flag would stay for good. */
+async function abandonWork(
+  client: ChatEdgeClient,
+  state: StateAdapter,
+  work: GoogleChatWorkObligation
+): Promise<void> {
+  if (work.event && work.ackMessageName && work.stage !== 'final') {
+    await clearStopControl(state, work.ackMessageName)
+    try {
+      await client.updateMessage(work.ackMessageName, { text: ABANDONED_TEXT, cardsV2: [] })
+    } catch (error) {
+      logWarn('googlechatbot_abandoned_ack_update_failed', error, { work_id: work.workId })
+    }
+    if (work.executionId) {
+      await finishThreadRun(client, state, work.event.thread_key, work.executionId)
+    }
+  }
+  await finishWork(client, state, work)
 }
 
 /** React to the message that starts a turn as the delegated actor. Never
