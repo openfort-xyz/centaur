@@ -30,6 +30,7 @@ const COUNTERS: CounterSpec[] = [
     name: 'centaur_session_delivery_total',
     help: 'User-visible delivery outcome of an agent run.'
   },
+  { name: 'googlechatbot_card_clicks_total', help: 'Card actions and app commands by dispatch outcome.' },
   { name: 'googlechatbot_dedupe_total', help: 'Durable event dedupe outcomes.' },
   { name: 'googlechatbot_recovery_total', help: 'Durable work recovery outcomes.' },
   { name: 'googlechatbot_upstream_timeouts_total', help: 'Upstream timeouts by operation.' },

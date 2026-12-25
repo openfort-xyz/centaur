@@ -466,6 +466,8 @@ describe('googlechatbot webhook e2e', () => {
         user_name: 'Alice'
       }
     })
+    await waitFor(() =>
+      renderMetrics().includes('googlechatbot_card_clicks_total{outcome="dispatched"} 1'))
   })
 
   test('persists an action before 200 and recovers it after background dispatch failure', async () => {
