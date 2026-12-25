@@ -567,12 +567,12 @@ def test_shared_space_tombstone_removes_retained_content_during_sync():
 
     _run_sync(pool, client, counts)
 
-    deletes = [(query, args) for query, args in pool.executed if query.startswith("DELETE")]
+    deletes = [(query, args) for query, args in pool.executed if "DELETE FROM" in query]
     assert client.calls[0]["show_deleted"] is True
     assert counts["messages_seen"] == 1
     assert counts["messages_upserted"] == 0
     assert len(deletes) == 3
-    assert all(args == ("", "S1", "M1") for _, args in deletes)
+    assert all(args[:3] == ("", "S1", "M1") for _, args in deletes)
 
 
 def test_sync_never_reads_messages_past_the_retention_cutoff(monkeypatch):
@@ -933,6 +933,8 @@ def test_space_threads_become_space_scoped_documents_and_tombstones_remove_them(
     monkeypatch,
 ):
     class AppClient:
+        fails_on_next_page = False
+
         def __init__(self, messages):
             self.messages = messages
 
@@ -942,6 +944,10 @@ def test_space_threads_become_space_scoped_documents_and_tombstones_remove_them(
         def list_messages(
             self, space_name, *, page_size, page_token=None, filter=None, show_deleted=False
         ):
+            if page_token:
+                raise RuntimeError("second page failed")
+            if self.fails_on_next_page:
+                return {"messages": self.messages, "nextPageToken": "2"}
             return {"messages": self.messages}
 
         def list_reactions(self, message_name, *, page_size, page_token=None):
@@ -984,10 +990,12 @@ def test_space_threads_become_space_scoped_documents_and_tombstones_remove_them(
                 _space_message("M1", "T1", "", deleteTime="2026-08-15T10:00:00Z"),
                 _space_message("M2", "T1", "", deleteTime="2026-08-15T10:00:00Z"),
             ]
+            # The deleted text must go even when the rest of the space fails to sync.
+            client.fails_on_next_page = True
             result = await chat_sync.handler(
                 chat_sync.Input(space_ids=["S1"]), _Ctx("workflow-3", conn)
             )
-            assert result["status"] == "completed"
+            assert result["status"] == "failed"
             assert await conn.fetchval(
                 "SELECT array_agg(external_id) FROM company_context_system.custom_documents"
             ) == ["spaces/S1/threads/T2"]

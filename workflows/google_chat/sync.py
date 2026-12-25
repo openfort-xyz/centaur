@@ -896,6 +896,8 @@ async def _delete_message(
 ) -> str | None:
     """Remove retained content when a showDeleted tombstone arrives.
 
+    The document of a thread left without messages goes in the same statement:
+    a later tombstone finds no row, so nothing would name its thread again.
     Returns the deleted message's thread id, or None if it was not stored.
     """
     for table in ("google_chat_sync_attachments", "google_chat_sync_reactions"):
@@ -906,11 +908,18 @@ async def _delete_message(
             message_id,
         )
     return await pool.fetchval(
-        "DELETE FROM google_chat_sync_messages "
-        "WHERE owner_email=$1 AND space_id=$2 AND message_id=$3 RETURNING thread_id",
+        "WITH deleted AS (DELETE FROM google_chat_sync_messages "
+        "WHERE owner_email=$1 AND space_id=$2 AND message_id=$3 RETURNING thread_id), "
+        "emptied AS (DELETE FROM company_context_system.custom_documents d USING deleted "
+        "WHERE d.source=$4 AND d.external_id=$5 || deleted.thread_id "
+        "AND NOT EXISTS (SELECT 1 FROM google_chat_sync_messages m WHERE m.owner_email=$1 "
+        "AND m.space_id=$2 AND m.thread_id=deleted.thread_id AND m.message_id<>$3)) "
+        "SELECT thread_id FROM deleted",
         owner_email,
         space_id,
         message_id,
+        DOCUMENT_SOURCE,
+        _thread_external_id(owner_email, space_id, ""),
     )
 
 
