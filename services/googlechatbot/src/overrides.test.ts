@@ -105,6 +105,18 @@ test('Pi flags and strategy preserve the selected harness and effort', () => {
   })
 })
 
+test('a multi-provider harness keeps a named OpenAI or Claude model but not an Amp mode', () => {
+  for (const harness of ['nanocode', 'pi', 'omp']) {
+    for (const model of ['gpt-6.1-sol', 'claude-opus-5-6']) {
+      expect(validateStrategyOverrides({ harness, model, reasoning: 'high' })).toMatchObject({
+        harnessType: harness, model, reasoning: 'high'
+      })
+    }
+    expect(validateStrategyOverrides({ harness, model: 'deep' })).toEqual({})
+  }
+  expect(validateStrategyOverrides({ harness: 'codex', model: 'claude-opus-5-6' })).toEqual({})
+})
+
 test('inferred Claude effort is dropped while explicit flags retain it', () => {
   for (const reasoning of ['high', 'xhigh']) {
     expect(validateStrategyOverrides({ harness: 'claudecode', reasoning })).toMatchObject({

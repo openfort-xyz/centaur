@@ -239,6 +239,8 @@ function stripMatch(text: string, match: RegExpExecArray): string {
 // and provider sets are also the choices message-overrides-strategy offers the
 // model; its model and reasoning choices are separate lists with descriptions.
 export const STRATEGY_HARNESSES = new Set(['amp', 'claudecode', 'codex', 'hermes', 'nanocode', 'pi', 'omp'])
+// Harnesses that run both OpenAI and Claude model ids.
+const MULTI_PROVIDER_HARNESSES = new Set(['nanocode', 'pi', 'omp'])
 export const STRATEGY_PROVIDERS = new Set(['amazon-bedrock', 'openrouter', 'responses'])
 const STRATEGY_REASONING_EFFORTS = new Set(Object.values(REASONING_EFFORTS))
 
@@ -320,7 +322,10 @@ export function validateStrategyOverrides(
   if (modelRaw) {
     const modelHarness = STRATEGY_MODEL_HARNESSES[modelRaw.toLowerCase()]
     if (!modelHarness) return {}
-    if (harnessType && harnessType !== modelHarness && harnessType !== 'pi' && harnessType !== 'omp') return {}
+    const runsModel = !harnessType
+      || harnessType === modelHarness
+      || (MULTI_PROVIDER_HARNESSES.has(harnessType) && modelHarness !== 'amp')
+    if (!runsModel) return {}
     model = modelRaw.toLowerCase()
     harnessType ??= modelHarness
   }
