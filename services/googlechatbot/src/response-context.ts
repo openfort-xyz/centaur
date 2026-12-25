@@ -4,23 +4,12 @@ import claudeSettings from '../../../harness/claude/settings.json'
 import codexConfig from '../../../harness/codex/config.toml'
 
 const HARNESS_DISPLAY_NAMES: Record<string, string> = {
-  amp: 'Amp',
   claudecode: 'Claude Code',
-  codex: 'Codex',
-  nanocode: 'Nanocode',
-  pi: 'Pi',
   omp: 'OMP'
 }
 
 const REASONING_DISPLAY_NAMES: Record<string, string> = {
-  none: 'None',
-  minimal: 'Minimal',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'XHigh',
-  max: 'Max',
-  ultra: 'Ultra'
+  xhigh: 'XHigh'
 }
 
 const STANDARD_CODEX_REASONING_EFFORTS = new Set(['none', 'low', 'medium', 'high', 'xhigh'])
@@ -70,9 +59,9 @@ const CODEX_REASONING_EFFORTS_BY_MODEL: Record<string, ReadonlySet<string>> = {
 }
 
 const CODEX_CONFIG = codexConfig as {
-  model?: unknown
-  model_reasoning_effort?: unknown
-  service_tier?: unknown
+  model?: string
+  model_reasoning_effort?: string
+  service_tier?: string
 }
 
 // Default model each harness runs when no --model/--opus/... override is set,
@@ -84,21 +73,16 @@ const CODEX_CONFIG = codexConfig as {
 // chart and passed here through AppConfig, which takes precedence. Amp has no
 // fixed default model (deep/fast modes), so it is intentionally absent.
 const BAKED_DEFAULT_MODELS: Record<string, string | undefined> = {
-  claudecode: typeof claudeSettings.model === 'string' ? claudeSettings.model : undefined,
-  codex: typeof CODEX_CONFIG.model === 'string' ? CODEX_CONFIG.model : undefined,
-  nanocode: typeof CODEX_CONFIG.model === 'string' ? CODEX_CONFIG.model : undefined
+  claudecode: claudeSettings.model,
+  codex: CODEX_CONFIG.model,
+  nanocode: CODEX_CONFIG.model
 }
-
-const BAKED_CODEX_EFFORT =
-  typeof CODEX_CONFIG.model_reasoning_effort === 'string'
-    ? CODEX_CONFIG.model_reasoning_effort
-    : undefined
 
 // Nanocode shares Codex's default reasoning policy and the same
 // CODEX_MODEL_REASONING_EFFORT deployment override.
 const BAKED_DEFAULT_REASONING: Record<string, string | undefined> = {
-  codex: BAKED_CODEX_EFFORT,
-  nanocode: BAKED_CODEX_EFFORT
+  codex: CODEX_CONFIG.model_reasoning_effort,
+  nanocode: CODEX_CONFIG.model_reasoning_effort
 }
 
 /** Card textParagraph text is HTML-flavoured: `&`, `<`, `>` must be escaped. */
@@ -114,11 +98,6 @@ function titleCase(value: string): string {
     .join(' ')
 }
 
-/**
- * Maps a harness wire value (codex | claudecode | amp) to a human display name.
- * Unknown harnesses fall back to a title-cased form of the raw value. Returns
- * undefined when no harness is provided.
- */
 function harnessDisplayName(harnessType: string | null | undefined): string | undefined {
   if (!harnessType) return undefined
   const key = harnessType.trim().toLowerCase()
@@ -126,13 +105,6 @@ function harnessDisplayName(harnessType: string | null | undefined): string | un
   return HARNESS_DISPLAY_NAMES[key] ?? titleCase(key)
 }
 
-/**
- * Returns the model a harness runs by default (no explicit override):
- * the deployment-configured value (CLAUDE_MODEL / CODEX_MODEL via the chart,
- * keyed by harness wire value) when set, else the model pinned in this repo's
- * harness config files. Undefined for harnesses without a fixed default (amp,
- * unknown harnesses).
- */
 export function defaultModelForHarness(
   harnessType: string | null | undefined,
   configured?: Record<string, string>
@@ -142,13 +114,10 @@ export function defaultModelForHarness(
   return configured?.[key]?.trim() || BAKED_DEFAULT_MODELS[key]
 }
 
-/** Returns the configured or baked default reasoning effort for a harness. */
 function defaultReasoningForHarness(
-  harnessType: string | null | undefined,
+  key: string,
   configured?: Record<string, string>
 ): string | undefined {
-  if (!harnessType) return undefined
-  const key = harnessType.trim().toLowerCase()
   return configured?.[key]?.trim().toLowerCase() || BAKED_DEFAULT_REASONING[key]
 }
 
@@ -157,7 +126,7 @@ export function defaultServiceTierForHarness(
   harnessType: string | null | undefined
 ): string | undefined {
   if (harnessType?.trim().toLowerCase() !== 'codex') return undefined
-  return typeof CODEX_CONFIG.service_tier === 'string' ? CODEX_CONFIG.service_tier : undefined
+  return CODEX_CONFIG.service_tier
 }
 
 /** Resolves the effort the selected harness actually runs for this turn. */
@@ -193,9 +162,6 @@ export function reasoningForModel(
   }
   if (!selectedModel || !effort) return undefined
   if (harness !== 'codex' && harness !== 'nanocode') return undefined
-  if (selectedModel === 'gpt-5.6') {
-    return GPT_5_6_REASONING_EFFORTS.has(effort) ? effort : undefined
-  }
   const supported = Object.entries(CODEX_REASONING_EFFORTS_BY_MODEL).find(
     ([modelId]) => selectedModel === modelId || selectedModel.startsWith(`${modelId}-20`)
   )?.[1]
@@ -255,9 +221,6 @@ export function personaFallbackNotice(
     : `Persona "${unavailablePersonaId}" isn't available. Continuing without a persona.`
 }
 
-/**
- * Builds the response metadata widget or a persona fallback notice.
- */
 export function buildResponseContextWidget(params: {
   harnessType?: string | null
   metadataEnabled?: boolean

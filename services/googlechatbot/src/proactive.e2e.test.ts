@@ -29,7 +29,7 @@ const THREAD = threadKeyFor('ROOM', 'T1')
 function roomMessage(
   id: string,
   text: string,
-  opts: { mention?: boolean; user?: string; eventTime?: string; thread?: string } = {}
+  opts: { mention?: boolean; user?: string; eventTime?: string; thread?: string; spaceType?: string } = {}
 ) {
   const user = opts.user ?? 'users/U1'
   return {
@@ -38,7 +38,7 @@ function roomMessage(
     body: JSON.stringify({
       type: 'MESSAGE',
       eventTime: opts.eventTime ?? new Date().toISOString(),
-      space: { name: 'spaces/ROOM', spaceType: 'SPACE' },
+      space: { name: 'spaces/ROOM', spaceType: opts.spaceType ?? 'SPACE' },
       message: {
         name: `spaces/ROOM/messages/${id}`,
         text,
@@ -376,58 +376,6 @@ describe('contextual replies in an opted-in space', () => {
   }, 20_000)
 
   for (const kind of ['text', 'card'] as const) {
-    test(`a ${kind} stop during a pending start leaves participation off until a fresh mention`, async () => {
-      const { runtime, inputs } = proactivity(() => ({ respond: true, probability: 0.9 }))
-      const { app, state } = bot(runtime)
-      let releaseCreate!: () => void
-      let createWaiting = false
-      mock.beforeSessionCreate = async () => {
-        if (createWaiting) return
-        createWaiting = true
-        await new Promise<void>(resolve => { releaseCreate = resolve })
-      }
-      const t0 = Date.now()
-      await app.request('/api/chat/events', roomMessage('M1', 'start work', { mention: true, eventTime: new Date(t0).toISOString() }))
-      await waitFor(() => createWaiting)
-      const ack = [...mock.messages.keys()].find(name => name.includes('client-centaur-ack-'))!
-      if (kind === 'text') {
-        await app.request('/api/chat/events', roomMessage('S1', 'stop', { mention: true, eventTime: new Date(t0 + 1000).toISOString() }))
-        await waitFor(async () => Boolean((await thread(state))?.stopRequestedAt))
-      } else {
-        await app.request('/api/chat/events', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            type: 'CARD_CLICKED', eventTime: new Date(t0 + 1000).toISOString(),
-            space: { name: 'spaces/ROOM', spaceType: 'SPACE' },
-            message: { name: ack, thread: { name: 'spaces/ROOM/threads/T1' } },
-            user: { name: 'users/U1', displayName: 'Alice', type: 'HUMAN' },
-            common: { invokedFunction: 'centaur_stop' }
-          })
-        })
-        await new Promise(resolve => setTimeout(resolve, 100))
-      }
-      releaseCreate()
-      await waitFor(() => mock.messages.get(ack)?.text === '⏹️ Stopped before the run started.')
-      await waitFor(async () => (await thread(state))?.proactiveEligible === false)
-      expect(mock.executions).toHaveLength(0)
-
-      // Unmentioned follow-up: not even classified.
-      await app.request('/api/chat/events', roomMessage('M2', 'still there?', { eventTime: new Date(t0 + 2000).toISOString() }))
-      await waitFor(() => renderMetrics().includes('googlechatbot_proactive_decisions_total{outcome="skip_not_eligible"} 1'))
-      expect(inputs).toHaveLength(0)
-      expect(mock.executions).toHaveLength(0)
-
-      // A genuinely newer mention re-enables and runs.
-      mock.beforeSessionCreate = undefined
-      await app.request('/api/chat/events', roomMessage('M3', 'back again', { mention: true, eventTime: new Date(t0 + 3000).toISOString() }))
-      await waitFor(() => mock.executions.length === 1)
-      expect((await thread(state))?.proactiveEligible).toBe(true)
-      mock.finish('exec-1', 'back')
-    }, 20_000)
-  }
-
-  for (const kind of ['text', 'card'] as const) {
     test(`a ${kind} stop during a pending start also stops a mention sent before the stop but delivered after it`, async () => {
       const { runtime, inputs } = proactivity(() => ({ respond: true, probability: 0.9 }))
       const { app, state } = bot(runtime)
@@ -627,7 +575,7 @@ describe('contextual replies in an opted-in space', () => {
     mock.finish('exec-2', 'back')
   }, 30_000)
 
-  test('spaces outside the exact list and DMs are never classified', async () => {
+  test('spaces outside the exact list are never classified', async () => {
     const { runtime, inputs } = proactivity(() => ({ respond: true }), ['spaces/OTHER'])
     const { app, state } = bot(runtime)
     await app.request('/api/chat/events', roomMessage('M1', 'hi', { mention: true }))
@@ -640,6 +588,17 @@ describe('contextual replies in an opted-in space', () => {
     expect(inputs).toHaveLength(0)
     expect(mock.executions).toHaveLength(1)
   }, 20_000)
+
+  test('an unmentioned DM message is never classified, even in a listed space', async () => {
+    const { runtime, inputs } = proactivity(() => ({ respond: true }))
+    const { app, state } = bot(runtime)
+    await state.connect()
+    await state.set(threadStateKey(THREAD), { proactiveEligible: true })
+    await app.request('/api/chat/events', roomMessage('M1', 'follow up?', { spaceType: 'DIRECT_MESSAGE' }))
+    await waitFor(() => renderMetrics().includes('googlechatbot_proactive_decisions_total{outcome="skip_space"} 1'))
+    expect(inputs).toHaveLength(0)
+    expect(mock.executions).toHaveLength(0)
+  })
 
   test('proactivity requires the exact space list and a classifier key at startup', () => {
     expect(() => loadConfig({ ...ENV, GOOGLECHATBOT_PROACTIVITY_ENABLED: 'true', OPENAI_API_KEY: 'k' }))

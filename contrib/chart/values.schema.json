@@ -702,7 +702,6 @@
           "type": "object",
           "properties": {
             "enabled": { "type": "boolean" },
-            "classifier": { "type": "string", "enum": ["openai"] },
             "model": { "type": "string", "minLength": 1 },
             "openaiBaseUrl": { "type": "string" },
             "spaces": { "type": "array", "items": { "type": "string", "minLength": 1 } },

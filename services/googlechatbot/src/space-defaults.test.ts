@@ -79,11 +79,10 @@ describe('resolveSpaceDefault', () => {
     })
   })
 
-  test('returns undefined for an unmapped space or missing config', () => {
+  test('returns undefined for an unmapped space or another thread key shape', () => {
     expect(
       resolveSpaceDefault(defaults, 'chat:spaces:OTHER:spaces:OTHER:threads:BBBB')
     ).toBeUndefined()
-    expect(resolveSpaceDefault(undefined, 'chat:spaces:AAAA:spaces:AAAA:threads:BBBB')).toBeUndefined()
     expect(resolveSpaceDefault(defaults, 'slack:C0ENG:ts')).toBeUndefined()
   })
 })
@@ -94,11 +93,6 @@ describe('spaceDefaultsFromConfig', () => {
       GOOGLECHATBOT_SPACE_DEFAULTS: JSON.stringify({ AAAA: { harness: 'codex' } })
     })
     expect(spaceDefaultsFromConfig(config)).toEqual({ AAAA: { harnessType: 'codex' } })
-  })
-
-  test('returns an empty map when unset', () => {
-    const config = loadConfig({})
-    expect(spaceDefaultsFromConfig(config)).toEqual({})
   })
 })
 

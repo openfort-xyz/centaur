@@ -91,7 +91,7 @@ export function createOpenAiProactiveClassifier(
   const decisionsUrl = `${stripTrailingSlashes(options.baseUrl ?? 'https://api.openai.com/v1')}/decisions`
   const fetchFn = options.fetch ?? fetch
   return async (input, signal) => {
-    const rules = input.rules?.length ? input.rules : undefined
+    const { rules } = input
     const response = await fetchFn(decisionsUrl, {
       body: JSON.stringify({
         input: [
@@ -160,7 +160,6 @@ function firstMatchingRule(rules: ProactivityRule[], probabilities: number[]): P
   return { probability: probabilities[index], respond: true, rule: rules[index]!.name }
 }
 
-/** The classifier missed its deadline. */
 export class ProactiveClassifierTimeoutError extends Error {
   constructor(timeoutMs: number) {
     super(`proactive classifier timed out after ${timeoutMs}ms`)

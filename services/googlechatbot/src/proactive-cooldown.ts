@@ -50,10 +50,6 @@ export function normalizeAlertTitle(text: string): string {
   return /\p{L}/u.test(key) ? key : ''
 }
 
-export function ruleCooldownKey(spaceName: string, rule: string, title: string): string {
-  return `${KEY_PREFIX}${spaceName}:${rule}:${title}`
-}
-
 export type RuleCooldownClaim = {
   cooldownMs: number
   messageName: string
@@ -74,7 +70,7 @@ export async function claimRuleCooldown(
 ): Promise<RuleCooldownHit | undefined> {
   const title = normalizeAlertTitle(claim.text)
   if (!title) return undefined
-  const key = ruleCooldownKey(claim.spaceName, claim.rule, title)
+  const key = `${KEY_PREFIX}${claim.spaceName}:${claim.rule}:${title}`
   const mine: CooldownRecord = {
     messageName: claim.messageName,
     startedAt: Date.now(),

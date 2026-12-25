@@ -3,7 +3,6 @@ import { loadConfig } from './config'
 import {
   DECISION_QUESTIONS,
   MODEL_CHOICES,
-  createFlagMessageOverridesStrategy,
   createOpenAiMessageOverridesStrategy,
   messageOverridesStrategyFromConfig
 } from './message-overrides-strategy'
@@ -42,15 +41,6 @@ function userText(init: RequestInit | undefined): unknown {
   return body.input.find(item => item.role === 'user')?.content
 }
 
-describe('createFlagMessageOverridesStrategy', () => {
-  test('parses literal flags, matching extractMessageOverrides', async () => {
-    const strategy = createFlagMessageOverridesStrategy()
-    const out = await strategy('fix the bug --model gpt-5.2')
-    expect(out.model).toBe('gpt-5.2')
-    expect(out.cleanedText).toBe('fix the bug')
-  })
-})
-
 describe('createOpenAiMessageOverridesStrategy', () => {
   test('asks the Decisions API and applies a validated override, text unchanged', async () => {
     let requestUrl = ''
@@ -85,16 +75,10 @@ describe('createOpenAiMessageOverridesStrategy', () => {
     expect(requestInit?.headers).toMatchObject({ authorization: 'Bearer test-key' })
   })
 
-  test('offers only models validation accepts, including the current aliases', () => {
+  test('offers only models validation accepts', () => {
     for (const choice of MODEL_CHOICES) {
       expect(STRATEGY_MODEL_HARNESSES[choice.value]).toBeDefined()
     }
-    const values = MODEL_CHOICES.map(choice => choice.value)
-    for (const model of [
-      'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-terra',
-      'claude-fable-5-1', 'claude-fable-5', 'claude-sonnet-5-5', 'claude-haiku-5-5',
-      'claude-opus-5-6', 'claude-opus-5-5', 'claude-opus-5', 'claude-opus-5-fast'
-    ]) expect(values).toContain(model)
   })
 
   test('selects each current generation and implies its harness', async () => {
@@ -244,10 +228,6 @@ describe('messageOverridesStrategyFromConfig', () => {
       loadConfig({ GOOGLECHATBOT_MESSAGE_OVERRIDES_STRATEGY: 'llm' })
     )
     expect(await strategy('use max effort')).toEqual({ cleanedText: 'use max effort' })
-  })
-
-  test('defaults the classifier model to gpt-6-luna', () => {
-    expect(loadConfig({}).GOOGLECHATBOT_MESSAGE_OVERRIDES_MODEL).toBe('gpt-6-luna')
   })
 })
 

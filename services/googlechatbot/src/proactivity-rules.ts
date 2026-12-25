@@ -48,7 +48,6 @@ export function loadProactivityRules(dir: string): ProactivityRules {
   )
   for (const name of names) {
     const key = name.slice(0, -RULES_FILE_SUFFIX.length)
-    if (!key) continue
     const list = parseRules(readFileSync(join(dir, name), 'utf8'), name)
     if (key === DEFAULT_RULES_NAME) {
       rules.default = list

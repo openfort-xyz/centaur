@@ -230,8 +230,6 @@ spec:
 {{- if not $v.proactivity.spaces }}
 {{- fail "googlechatbot.proactivity.spaces must list the exact spaces when proactivity is enabled" }}
 {{- end }}
-            - name: GOOGLECHATBOT_PROACTIVITY_CLASSIFIER
-              value: {{ $v.proactivity.classifier | quote }}
             - name: GOOGLECHATBOT_PROACTIVITY_MODEL
               value: {{ $v.proactivity.model | quote }}
             - name: GOOGLECHATBOT_PROACTIVITY_OPENAI_BASE_URL

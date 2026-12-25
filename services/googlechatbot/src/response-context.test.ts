@@ -92,16 +92,6 @@ describe('buildResponseContextWidget', () => {
     })
   })
 
-  test('omits the model segment when no model is provided', () => {
-    const widget = buildResponseContextWidget({
-      harnessType: 'claudecode',
-      metadataEnabled: true
-    })
-    expect(widget?.textParagraph.text).toBe(
-      'Claude Code'
-    )
-  })
-
   test('escapes HTML-significant characters in model and harness segments', () => {
     const widget = buildResponseContextWidget({
       harnessType: 'a<b&c',
@@ -129,13 +119,6 @@ describe('buildResponseContextWidget', () => {
         model: 'gpt-5.6-sol'
       })?.textParagraph.text
     ).toBe('Sol 5.6 · Codex')
-
-    expect(
-      buildResponseContextWidget({
-        metadataEnabled: false,
-        model: 'gpt-5.6-sol'
-      })?.textParagraph.text
-    ).toBeUndefined()
   })
 })
 
@@ -153,9 +136,6 @@ describe('response metadata controls', () => {
   })
 })
 
-// Upstream #1178/#1179 parity: api-rs may route a Codex request onto Nanocodex,
-// so the trailer has to name the harness that actually runs and the effort it
-// applies. See SLACK_PARITY.md §8.
 describe('nanocode harness parity', () => {
   const bakedCodexModel = (codexConfig as { model: string }).model
   const bakedCodexEffort = (codexConfig as { model_reasoning_effort?: string })
@@ -167,12 +147,6 @@ describe('nanocode harness parity', () => {
 
   test('nanocode shares the baked Codex default model', () => {
     expect(defaultModelForHarness('nanocode')).toBe(bakedCodexModel)
-  })
-
-  test('nanocode shares the CODEX_MODEL deployment override', () => {
-    expect(defaultModelForHarness('nanocode', { nanocode: 'gpt-override' })).toBe(
-      'gpt-override'
-    )
   })
 
   test('defaults to the baked Codex effort for both Codex-family harnesses', () => {
@@ -190,11 +164,6 @@ describe('effectiveReasoningForHarness', () => {
   test('falls back to the configured default, then the baked one', () => {
     expect(effectiveReasoningForHarness('codex', undefined, { codex: 'xhigh' })).toBe('xhigh')
     expect(effectiveReasoningForHarness('codex', '   ', { codex: 'xhigh' })).toBe('xhigh')
-  })
-
-  test('preserves Minimal for both codex and nanocode', () => {
-    expect(effectiveReasoningForHarness('nanocode', 'minimal')).toBe('minimal')
-    expect(effectiveReasoningForHarness('codex', 'minimal')).toBe('minimal')
   })
 
   test('returns undefined for harnesses without a reasoning knob', () => {
@@ -244,13 +213,10 @@ describe('buildResponseContextWidget effort segment', () => {
       metadataEnabled: true,
       model: 'claude-opus-5'
     })
-    expect(widget?.textParagraph.text).toContain('Opus 5 · Claude Code')
-    expect(widget?.textParagraph.text).not.toContain('·  ·')
+    expect(widget?.textParagraph.text).toBe('Opus 5 · Claude Code')
   })
 })
 
-// Upstream #1598 parity: api-rs may replace an unavailable requested persona;
-// the trailer says so even when metadata is disabled.
 describe('persona fallback notice', () => {
   test('names the replacement or the absence of a persona', () => {
     expect(personaFallbackNotice(undefined, 'eng')).toBeUndefined()

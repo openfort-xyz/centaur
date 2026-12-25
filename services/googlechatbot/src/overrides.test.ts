@@ -70,8 +70,6 @@ describe('extractMessageOverrides', () => {
   })
 })
 
-// Upstream #1595/#1599 parity: --persona pins the thread's persona at session
-// creation; gpt-6-astra adds the ultra effort level.
 describe('persona and astra flags', () => {
   test('extracts --persona in both spellings and strips it from the prompt', () => {
     expect(extractMessageOverrides('--persona eng fix the bug')).toMatchObject({
