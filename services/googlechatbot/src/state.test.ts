@@ -52,6 +52,28 @@ test('steering ack names append on hold and clear on an empty update', async () 
   await state.disconnect()
 })
 
+test('overlapping updates to one thread wait for each other', async () => {
+  const state = createMemoryState()
+  await state.connect()
+  await Promise.all(['m1', 'm2', 'm3'].map(id =>
+    updateThreadState(state, 'thread-busy', { executedMessageIds: [id] })))
+  const stored = await state.get<GoogleChatThreadState>(threadStateKey('thread-busy'))
+  expect(stored?.executedMessageIds?.toSorted()).toEqual(['m1', 'm2', 'm3'])
+  await state.disconnect()
+})
+
+test('an update without transcript entries leaves a longer transcript whole', async () => {
+  const state = createMemoryState()
+  await state.connect()
+  const transcript = Array.from({ length: 120 }, (_, index) =>
+    transcriptEntryFromTurn(assistantTurnMessage(`m${index}`, 'hi')))
+  await updateThreadState(state, 'thread-long', { transcript }, 200)
+  await updateThreadState(state, 'thread-long', { activeExecution: false })
+  const stored = await state.get<GoogleChatThreadState>(threadStateKey('thread-long'))
+  expect(stored?.transcript).toHaveLength(120)
+  await state.disconnect()
+})
+
 describe('durable Google Chat state', () => {
   test('readiness stays disconnected through bounded exponential retries', async () => {
     const state = createMemoryState()

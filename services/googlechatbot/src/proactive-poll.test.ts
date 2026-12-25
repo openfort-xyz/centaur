@@ -329,14 +329,20 @@ describe('threads the app posted in', () => {
     await state.connect()
     await state.set(threadStateKey(THREAD_KEY), running)
 
-    const turnLock = await state.acquireLock(threadStateKey(THREAD_KEY), 30_000)
+    const acquireLock = state.acquireLock.bind(state)
+    state.acquireLock = async () => { throw new Error('database unavailable') }
     await pollSpace(deps, SPACE, 1000)
+    state.acquireLock = acquireLock
     expect(await thread(state)).toEqual(running)
     expect(await state.get<PollCursor>(cursorKey(SPACE))).toEqual({ createTime: at(0), names: [] })
     expect(renderMetrics()).toContain('googlechatbot_proactive_poll_total{outcome="halted"} 1')
 
+    const turnLock = await state.acquireLock(threadStateKey(THREAD_KEY), 30_000)
+    const polling = pollSpace(deps, SPACE, 1000)
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(await thread(state)).toEqual(running)
     await state.releaseLock(turnLock!)
-    await pollSpace(deps, SPACE, 1000)
+    await polling
     expect(await thread(state)).toEqual({
       ...running,
       proactiveEligible: true,

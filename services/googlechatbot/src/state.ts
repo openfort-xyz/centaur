@@ -232,6 +232,18 @@ export function workLeaseKey(workId: string): string {
 const HANDOFF_TTL_MS = 30_000
 const HANDOFF_RENEW_MS = 10_000
 const HANDOFF_WAIT_MS = 90_000
+const THREAD_STATE_LOCK_TTL_MS = 30_000
+const THREAD_STATE_WAIT_MS = 10_000
+
+/** Retry a lock that another holder may have, until `waitMs` is over. */
+async function waitForLock<T>(acquire: () => Promise<T | null>, waitMs: number): Promise<T | null> {
+  const deadline = Date.now() + waitMs
+  while (true) {
+    const lock = await acquire()
+    if (lock || Date.now() >= deadline) return lock
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+}
 
 export function threadHandoffKey(threadKey: string): string {
   return `googlechatbot:handoff:${threadKey}`
@@ -253,13 +265,11 @@ export async function withThreadHandoff<T>(
   run: (lost: AbortSignal) => Promise<T>
 ): Promise<T> {
   const key = threadHandoffKey(threadKey)
-  const deadline = Date.now() + HANDOFF_WAIT_MS
-  let lease = await acquireLease(state, key, HANDOFF_TTL_MS, HANDOFF_RENEW_MS)
-  while (!lease) {
-    if (Date.now() >= deadline) throw new Error(`Google Chat thread handoff is busy: ${threadKey}`)
-    await new Promise(resolve => setTimeout(resolve, 50))
-    lease = await acquireLease(state, key, HANDOFF_TTL_MS, HANDOFF_RENEW_MS)
-  }
+  const lease = await waitForLock(
+    () => acquireLease(state, key, HANDOFF_TTL_MS, HANDOFF_RENEW_MS),
+    HANDOFF_WAIT_MS
+  )
+  if (!lease) throw new Error(`Google Chat thread handoff is busy: ${threadKey}`)
   try {
     return await run(lease.lost)
   } finally {
@@ -379,7 +389,10 @@ export async function updateThreadState(
   transcriptLimit: number = DEFAULT_THREAD_HISTORY_LIMIT
 ): Promise<GoogleChatThreadState> {
   const key = threadStateKey(threadKey)
-  const lock = await state.acquireLock(key, 30_000)
+  const lock = await waitForLock(
+    () => state.acquireLock(key, THREAD_STATE_LOCK_TTL_MS),
+    THREAD_STATE_WAIT_MS
+  )
   if (!lock) throw new Error(`Google Chat thread state is busy: ${threadKey}`)
   try {
     const current = (await state.get<GoogleChatThreadState>(key)) ?? {}
@@ -410,9 +423,10 @@ export async function updateThreadState(
           ...update.steeringAckMessageNames
         ])
     }
-    if (next.transcript) {
+    // Only an update that adds to the transcript knows its limit.
+    if (update.transcript) {
       next.transcript = capTranscript(
-        [...(current.transcript ?? []), ...(update.transcript ?? [])],
+        [...(current.transcript ?? []), ...update.transcript],
         transcriptLimit
       )
     }
