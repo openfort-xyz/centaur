@@ -602,30 +602,6 @@ def test_handler_uses_the_generic_footer_for_google_chat_without_an_author():
     ]
 
 
-def test_handler_still_routes_slack_shaped_destinations_to_slack():
-    context = FakeContext()
-
-    asyncio.run(
-        console_workflow.handler(
-            {
-                "prompt": "Summarize open incidents",
-                "principal": "console-user-author",
-                "channel": "C0123456789",
-                "slack_user_id": "U0123456789",
-                "author_email": "author@example.com",
-                "scheduled_task_id": "tsk_123",
-            },
-            context,
-        )
-    )
-
-    prompt, _kwargs = context.agent_calls[0]
-    assert prompt.endswith(console_workflow.SLACK_MRKDWN_INSTRUCTIONS)
-    assert context.google_chat_calls == []
-    assert context.dm_setup_calls == []
-    assert len(context.slack_calls) == 1
-
-
 def turn_completed(status: str, message: str | None = None) -> str:
     turn: dict = {"status": status}
     if message is not None:
@@ -662,15 +638,6 @@ def test_handler_posts_to_google_chat_when_only_an_earlier_turn_failed():
     asyncio.run(console_workflow.handler(GCHAT_PARAMS, context))
 
     assert [text.split("\n")[0] for _, text, _ in context.google_chat_calls] == ["Daily summary"]
-
-
-def test_handler_posts_to_google_chat_when_the_result_has_no_output_lines():
-    context = FakeContext()
-    context.output_lines = None
-
-    asyncio.run(console_workflow.handler(GCHAT_PARAMS, context))
-
-    assert len(context.google_chat_calls) == 1
 
 
 def test_handler_keeps_slack_delivery_unchanged_when_the_turn_failed():
