@@ -123,6 +123,9 @@ function target(email: string): string {
 
 const pageToken = (page: Body): string | null => page.next_page_token || page.nextPageToken || null;
 
+/** Google's page plus `next_page_token`, which the spaces and files routes already send. */
+const withPageToken = (page: Body): Body => ({ ...page, next_page_token: pageToken(page) });
+
 /** Content type for an upload, from the file name's extension; Chat uses it for previews. */
 function mimeFor(filename: string): string {
   const extension = filename.split(".").pop()?.toLowerCase() ?? "";
@@ -206,9 +209,10 @@ export async function members(
   args: { space: string; page_size?: number; page_token?: string },
   ctx: Ctx,
 ): Promise<Body> {
-  return api(ctx, `${spacePath(args.space)}/members`, {
+  const page = await api(ctx, `${spacePath(args.space)}/members`, {
     params: { page_size: args.page_size ?? 20, page_token: args.page_token },
   });
+  return withPageToken(page);
 }
 
 /**
@@ -220,9 +224,10 @@ export async function list_messages(
   args: { space: string; page_size?: number; page_token?: string; filter?: string; order_by?: string },
   ctx: Ctx,
 ): Promise<Body> {
-  return api(ctx, `${spacePath(args.space)}/messages`, {
+  const page = await api(ctx, `${spacePath(args.space)}/messages`, {
     params: { page_size: args.page_size ?? 20, page_token: args.page_token, filter: args.filter, order_by: args.order_by },
   });
+  return withPageToken(page);
 }
 
 /** One page of a thread's messages; `thread` is `spaces/AAAA/threads/BBBB`. */
@@ -231,9 +236,10 @@ export async function thread(
   ctx: Ctx,
 ): Promise<Body> {
   const [space, id] = parse(args.thread, /^spaces\/([^/]+)\/threads\/([^/]+)$/, "spaces/AAAA/threads/BBBB");
-  return api(ctx, `/api/google-chat/spaces/${space}/threads/${id}`, {
+  const page = await api(ctx, `/api/google-chat/spaces/${space}/threads/${id}`, {
     params: { page_size: args.page_size ?? 20, page_token: args.page_token },
   });
+  return withPageToken(page);
 }
 
 /** Reactions on one message; `message` is `spaces/AAAA/messages/BBBB`. */
@@ -241,9 +247,10 @@ export async function message_reactions(
   args: { message: string; page_size?: number; page_token?: string },
   ctx: Ctx,
 ): Promise<Body> {
-  return api(ctx, `${messagePath(args.message)}/reactions`, {
+  const page = await api(ctx, `${messagePath(args.message)}/reactions`, {
     params: { page_size: args.page_size ?? 20, page_token: args.page_token },
   });
+  return withPageToken(page);
 }
 
 /** Every scanned message's first page of reactions, each tagged with `messageName`. */
