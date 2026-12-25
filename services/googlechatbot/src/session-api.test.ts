@@ -980,8 +980,8 @@ describe('parseChatBody', () => {
     expect(envelope?.type).toBe('ADDED_TO_SPACE')
   })
 
-  test('returns null for invalid JSON', () => {
-    expect(parseChatBody('not json')).toBeNull()
+  test.each(['not json', 'null', '[]', '"text"'])('returns null for %s', body => {
+    expect(parseChatBody(body)).toBeNull()
   })
 })
 

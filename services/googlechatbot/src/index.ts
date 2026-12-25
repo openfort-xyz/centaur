@@ -2802,6 +2802,7 @@ export function parseChatBody(rawBody: string): GoogleChatEnvelope | null {
   } catch {
     return null
   }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
 
   // Google Workspace Add-ons (v2) envelopes nest the v1 fields under `chat`,
   // split into typed payload buckets. Unwrap into the v1 shape normalize.ts
