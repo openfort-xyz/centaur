@@ -401,13 +401,21 @@ function requesterEmail(
   return email
 }
 
+type AppendMessagesResponse = {
+  /** Absent when api-rs had nothing to steer with. */
+  steering?: { status: 'delivered' | 'no_active_execution' | 'not_delivered' | 'delivery_unknown' }
+}
+
+/** Returns whether the messages were stored without reaching any harness, so
+ * they still need a run. `delivery_unknown` is not that: the harness may have
+ * them, and a run of their own could answer them twice. */
 export async function appendSessionMessages(
   config: AppConfig,
   threadKey: string,
   messages: GoogleChatTurnMessage[],
   opts: { forwardToActiveExecution?: boolean } = {}
-): Promise<void> {
-  if (messages.length === 0) return
+): Promise<{ needsOwnRun: boolean }> {
+  if (messages.length === 0) return { needsOwnRun: false }
   const body: AppendMessagesRequest = {
     ...(opts.forwardToActiveExecution === undefined
       ? {} : { forward_to_active_execution: opts.forwardToActiveExecution }),
@@ -418,7 +426,7 @@ export async function appendSessionMessages(
       metadata: sessionMetadata(threadKey, message)
     }))
   }
-  await sessionApiRequest('append_messages', 'append session messages', signal =>
+  const response = await sessionApiRequest('append_messages', 'append session messages', signal =>
     fetch(apiSessionUrl(config, threadKey, 'messages'), {
       method: 'POST',
       headers: apiHeaders(config),
@@ -426,6 +434,8 @@ export async function appendSessionMessages(
       signal
     }), config.GOOGLECHATBOT_SESSION_API_TIMEOUT_MS
   )
+  const status = ((await response.json()) as AppendMessagesResponse).steering?.status
+  return { needsOwnRun: status === 'no_active_execution' || status === 'not_delivered' }
 }
 
 export type TurnOverrides = {

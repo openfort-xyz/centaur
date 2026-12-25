@@ -122,7 +122,7 @@ function installMockFetch(): {
         headers: { 'content-type': 'application/json' }
       })
     }
-    // The remaining api-rs calls, whose response bodies the bot does not read.
+    // The remaining api-rs calls answer with nothing the bot needs.
     return new Response('{}', {
       status: 200,
       headers: { 'content-type': 'application/json' }

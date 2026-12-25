@@ -38,6 +38,8 @@ export type SessionMock = {
   beforeSessionCreate?: () => Promise<void>
   /** Report the harness each session create asked for instead of `codex`. */
   echoHarness?: boolean
+  /** Steering outcome reported for appended messages. */
+  steeringStatus?: string
   /** When set, any card button whose action does not call back to exactly
    * this endpoint is rejected (400), as Google would never deliver its click
    * to a Workspace Add-on. */
@@ -220,6 +222,9 @@ export function installSessionMock(): SessionMock {
           }
         })
         return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      if (action === 'messages' && mock.steeringStatus) {
+        return json({ ok: true, steering: { status: mock.steeringStatus } })
       }
       return json({ ok: true })
     }

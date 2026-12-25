@@ -1786,21 +1786,24 @@ async function handoffTurn(
     // turn that holds the starter's grants after all.
     const steered = event.space_type === 'DIRECT_MESSAGE' ? appended : [execute]
     handoffLost.throwIfAborted()
-    await appendSessionMessages(config, threadKey, steered)
-    const held = await holdSteeringAck(client, ackMessageName)
-    await updateThreadState(durableState, threadKey, {
-      activeExecution: true,
-      forwardedMessageIds: steered.map(message => message.id),
-      ...(held ? { steeringAckMessageNames: [ackMessageName] } : {}),
-      ...dmTranscriptUpdate(event, execute),
-      ...eligibility
-    }, config.GOOGLECHATBOT_THREAD_HISTORY_LIMIT)
-    incr('googlechatbot_runs_total', { outcome: 'folded' })
-    logWarn('googlechatbot_folded_into_active_run', {
-      thread_key: threadKey,
-      message_id: execute.id
-    })
-    return noRun()
+    const { needsOwnRun } = await appendSessionMessages(config, threadKey, steered)
+    if (!needsOwnRun) {
+      const held = await holdSteeringAck(client, ackMessageName)
+      await updateThreadState(durableState, threadKey, {
+        activeExecution: true,
+        forwardedMessageIds: steered.map(message => message.id),
+        ...(held ? { steeringAckMessageNames: [ackMessageName] } : {}),
+        ...dmTranscriptUpdate(event, execute),
+        ...eligibility
+      }, config.GOOGLECHATBOT_THREAD_HISTORY_LIMIT)
+      incr('googlechatbot_runs_total', { outcome: 'folded' })
+      logWarn('googlechatbot_folded_into_active_run', {
+        thread_key: threadKey,
+        message_id: execute.id
+      })
+      return noRun()
+    }
+    // The run ended before the message reached it, so the message starts its own.
   }
 
   // Deliberately NOT appended before the execute: api-rs forwards appended
@@ -2650,7 +2653,9 @@ async function foldIntoActiveRun(
     await refuseFoldForOtherRequester(client, ackMessageName, threadKey, execute.id)
     return 'refused'
   }
-  await appendSessionMessages(config, threadKey, [execute])
+  // The other run ended first: report the refused execute rather than claim the
+  // message was added to it.
+  if ((await appendSessionMessages(config, threadKey, [execute])).needsOwnRun) return false
   const steeringAckHeld = await holdSteeringAck(client, ackMessageName)
   incr('googlechatbot_runs_total', { outcome: 'folded' })
   logWarn('googlechatbot_folded_into_active_run', {

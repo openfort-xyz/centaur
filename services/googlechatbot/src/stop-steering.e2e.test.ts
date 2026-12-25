@@ -147,6 +147,18 @@ describe('stop reaches api-rs while the response stream is open', () => {
     expect(renderMetrics()).toContain('googlechatbot_stop_commands_total{outcome="interrupted",source="card"} 1')
   }, 20_000)
 
+  test('a follow-up whose run ended before it arrived gets a run of its own', async () => {
+    const { app } = bot()
+    mock.active.add(DM_THREAD)
+    mock.steeringStatus = 'no_active_execution'
+    await app.request('/api/chat/events', dmEvent('M1', 'and also this'))
+    await waitFor(() => mock.streams.has('exec-1'))
+    mock.finish('exec-1', 'did that too')
+    const [ackName] = ackOf(mock)
+    await waitFor(() => mock.messages.get(ackName)?.text === 'did that too')
+    expect(mock.executions).toHaveLength(1)
+  }, 20_000)
+
   test('status PATCHes keep the Stop control; the final replaces it', async () => {
     const { app } = bot()
     await app.request('/api/chat/events', dmEvent('M1', 'status please'))
