@@ -837,6 +837,22 @@ describe('openSessionEventStream', () => {
     expect(events[1]?.eventKind).toBe('session.execution_completed')
   })
 
+  test('keeps reading past Codex errors that Codex itself retries', async () => {
+    const line = (payload: unknown) =>
+      `event: session.output.line\ndata: ${JSON.stringify(payload)}\n\n`
+    const retry = { method: 'error', params: { error: { message: 'Reconnecting... 1/5' }, willRetry: true } }
+    const fatal = { method: 'error', params: { error: { message: 'gave up' }, willRetry: false } }
+    globalThis.fetch = (async () =>
+      new Response(
+        [retry, retry, retry, fatal].map(line).join('') + line({ type: 'late' })
+      )) as unknown as typeof fetch
+
+    const stream = await openSessionEventStream(loadConfig({}), 'chat:spaces:AAAA:threads:T1', 0, 'e1', () => {})
+    const lines = []
+    for await (const event of stream) lines.push(event.data)
+    expect(lines).toEqual([retry, retry, retry, fatal].map(payload => JSON.stringify(payload)))
+  })
+
   test('does not apply the connection deadline to an established stream and releases it', async () => {
     let cancelled = false
     let signal: AbortSignal | undefined

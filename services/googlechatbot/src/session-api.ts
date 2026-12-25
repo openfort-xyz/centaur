@@ -1,4 +1,5 @@
 import type { RustSessionStreamEvent } from '@centaur/harness-events'
+import { isRetryableCodexErrorNotification } from '@centaur/rendering'
 import { isHarnessEnabled } from './harness-routing'
 import type { AppConfig } from './config'
 import { centaurApiKey } from './config'
@@ -1137,6 +1138,8 @@ function isTerminalCodexOutputLine(line: string): boolean {
     return false
   }
   if (typeof payload !== 'object' || payload === null) return false
+  // Codex reports a dropped model stream it is about to retry; the turn goes on.
+  if (isRetryableCodexErrorNotification(payload)) return false
   const record = payload as Record<string, unknown>
   return (
     record.type === 'turn.completed' ||
