@@ -837,6 +837,18 @@ describe('operator rules answer unmentioned messages', () => {
       mock.finish(`exec-${executions}`, 'Investigated.')
     }
 
+    test('an alert whose run could not start does not silence its next firing', async () => {
+      const { runtime } = proactivity(alertRuleClassifier)
+      await pollingBot({ ...runtime, rules: ALERT_RULES })
+      mock.beforeSessionCreate = async () => { throw new Error('api-rs is down') }
+      mock.listed.push(alert('B1', 'FIRING: disk almost full'))
+      await waitFor(() => [...mock.messages.values()].some(m => String(m.text).includes('could not start this run')))
+      await waitFor(() => renderMetrics().includes('googlechatbot_pending_render_obligations 0'))
+
+      mock.beforeSessionCreate = undefined
+      await investigate('B2', 'FIRING: disk almost full', 1)
+    }, 20_000)
+
     test('a repeat inside the window starts no turn and links the first investigation once', async () => {
       const { runtime } = proactivity(alertRuleClassifier)
       await pollingBot({ ...runtime, rules: ALERT_RULES })

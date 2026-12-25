@@ -73,7 +73,7 @@ import {
   type ProactiveDecision,
   type ProactiveThreadMessage
 } from './proactive-classifier'
-import { claimRuleCooldown, repeatNotice } from './proactive-cooldown'
+import { claimRuleCooldown, releaseRuleCooldown, repeatNotice } from './proactive-cooldown'
 import { startProactivePoller } from './proactive-poll'
 import {
   loadProactivityRules,
@@ -1211,7 +1211,8 @@ async function sharedThreadHistory(
 }
 
 /** Every path through an obligation ends here, so this is where the delegated
- * reaction (if any) comes off the original message, whatever the outcome. */
+ * reaction (if any) comes off the original message, whatever the outcome, and
+ * where an alert that never got its run gives back its cooldown window. */
 async function finishWork(
   client: ChatEdgeClient,
   state: StateAdapter,
@@ -1225,6 +1226,15 @@ async function finishWork(
       incr('googlechatbot_reactions_total', { operation: 'delete', outcome: 'failed' })
       logWarn('googlechatbot_ack_reaction_delete_failed', error, { work_id: work.workId })
     }
+  }
+  const messageName = work.event?.chat.message_name
+  if (work.appSender && work.event && messageName && work.proactiveRule && !work.executionId) {
+    await releaseRuleCooldown(state, {
+      messageName,
+      rule: work.proactiveRule,
+      spaceName: work.event.space_name,
+      text: normalizedEventText(work.event)
+    })
   }
   await state.delete(workKey(work.workId))
   await clearWorkStop(state, work.workId).catch(() => undefined)
