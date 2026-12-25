@@ -206,6 +206,51 @@ describe('markdownToChatMessage', () => {
     expect(flattenCardProseInline('```\n**not stripped**\n```')).toBe('```\n**not stripped**\n```')
   })
 
+  test('identifiers in headings keep their underscores and asterisks', () => {
+    expect(toChatTextMarkup('## Rename max_widget_count')).toBe('*Rename max_widget_count*')
+    expect(toChatTextMarkup('## Set `GOOGLE_CHAT_URL` now')).toBe('*Set GOOGLE_CHAT_URL now*')
+    expect(stripInlineMarkdown('***Both*** _and max_count_ **a *b* c**')).toBe('Both and max_count a b c')
+  })
+
+  test('toChatTextMarkup leaves inline code and URLs verbatim, also inside emphasis', () => {
+    for (const line of [
+      'Runs on `0 9 * * 1-5` daily',
+      'Edit `__init__.py`',
+      '`**/*.ts` and `src/*`',
+      '`f(**kw)` and `g(**kw)`',
+      'See https://x.io/__init__/a_b_c'
+    ]) expect(toChatTextMarkup(line)).toBe(line)
+    expect(toChatTextMarkup('**use `a * b * c` now** and [`x_y_z`](https://x.io/__a__)')).toBe(
+      '*use `a * b * c` now* and <https://x.io/__a__|`x_y_z`>'
+    )
+    expect(toChatTextMarkup('**https://x.io/a**')).toBe('*https://x.io/a*')
+  })
+
+  test('toChatTextMarkup does not read multiplication signs or star bullets as emphasis', () => {
+    expect(toChatTextMarkup('Cost is 2 * 3 * 4')).toBe('Cost is 2 * 3 * 4')
+    expect(toChatTextMarkup('2 ** 3 ** 4')).toBe('2 ** 3 ** 4')
+    expect(toChatTextMarkup('* High on *what* only')).toBe('* High on _what_ only')
+  })
+
+  test('emphasis patterns stay fast on long unclosed markers', () => {
+    const started = performance.now()
+    for (const unit of ['_a ', '*a ', '__a ', '**a ', '_a_a', '`a ', 'https://_']) {
+      toChatTextMarkup(unit.repeat(10_000))
+      stripInlineMarkdown(unit.repeat(10_000))
+    }
+    expect(performance.now() - started).toBeLessThan(2_000)
+  })
+
+  test('card prose keeps URLs, identifiers, and code that would read as emphasis', () => {
+    expect(flattenCardProseInline('See [docs](https://x.io/a_b_c) or https://x.io/d_e_f')).toBe(
+      'See docs (https://x.io/a_b_c) or https://x.io/d_e_f'
+    )
+    expect(flattenCardProseInline('Set max_widget_count, _then_ `retry_max_count`')).toBe(
+      'Set max_widget_count, then retry_max_count'
+    )
+    expect(flattenCardProseInline('Edit `__init__.py`')).toBe('Edit `__init__.py`')
+  })
+
   test('normalizeCardBreaks collapses mashing blank lines but keeps lists and gaps after lists', () => {
     // Blank line between two TEXT lines (which a card collapses → mash) becomes a
     // single `\n` break; a blank line AFTER a list item is kept (safe + a gap).

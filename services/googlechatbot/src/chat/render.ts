@@ -104,29 +104,47 @@ function mapOutsideFences(markdown: string, rewrite: (line: string) => string): 
   }).join('\n')
 }
 
-/** Strip inline markdown that a card section `header` (plain text only) can't render. */
-export function stripInlineMarkdown(text: string): string {
-  let plain = stripMarkdownLinkTargets(text)
-  for (const marker of ['**', '__', '*', '_']) plain = stripPairedMarker(plain, marker)
-  return plain
-    .replace(/~~(.+?)~~/g, '$1') // ~~strike~~ → strike
-    .replace(/`([^`]+)`/g, '$1') // `code` → code
-    .trim()
+// Emphasis needs a non-space character just inside both markers, and `_` never
+// opens or closes inside a word: `2 * 3 * 4` and `max_widget_count` are text.
+const STAR_ITALIC = /(?<!\*)\*(?![\s*])([^*\n]*[^\s*])\*(?!\*)/g
+const STAR_BOLD = /\*\*(?!\s)([^*\n]*[^\s*])\*\*/g
+const UNDERSCORE_ITALIC = underscoreEmphasis('_')
+const UNDERSCORE_BOLD = underscoreEmphasis('__')
+
+function underscoreEmphasis(marker: string): RegExp {
+  const word = '[\\p{L}\\p{N}]'
+  const content = `((?:[^_\\n]|(?<=${word})_+(?=${word}))+)`
+  return new RegExp(`(?<!${word}|_)${marker}(?![\\s_])${content}(?<!\\s)${marker}(?!${word}|_)`, 'gu')
 }
 
-function stripPairedMarker(text: string, marker: string): string {
-  const out: string[] = []
-  let cursor = 0
-  while (cursor < text.length) {
-    const start = text.indexOf(marker, cursor)
-    if (start < 0) break
-    const end = text.indexOf(marker, start + marker.length)
-    if (end < 0) break
-    out.push(text.slice(cursor, start), text.slice(start + marker.length, end))
-    cursor = end + marker.length
-  }
-  out.push(text.slice(cursor))
-  return out.join('')
+/** Rewrite a line's markup with its `code` spans and URLs set aside, so they stay verbatim. */
+function rewriteMarkup(line: string, rewrite: (masked: string) => string): string {
+  const verbatim: string[] = []
+  const masked = line.replace(
+    /`[^`\n]+`|https?:\/\/[^\s<>|()[\]*`~]*[^\s<>|()[\]*`~_]/g,
+    match => `\uE000${verbatim.push(match) - 1}\uE001`
+  )
+  return rewrite(masked)
+    .replace(/\uE000(\d+)\uE001/g, (match, index) => verbatim[Number(index)] ?? match)
+}
+
+function stripEmphasis(text: string): string {
+  return text
+    .replace(STAR_ITALIC, '$1')
+    .replace(STAR_BOLD, '$1')
+    .replace(STAR_ITALIC, '$1') // the italic left over from ***both***
+    .replace(UNDERSCORE_BOLD, '$1')
+    .replace(UNDERSCORE_ITALIC, '$1')
+}
+
+/** Strip inline markdown that a card section `header` (plain text only) can't render. */
+export function stripInlineMarkdown(text: string): string {
+  return rewriteMarkup(
+    stripMarkdownLinkTargets(text),
+    masked => stripEmphasis(masked).replace(/~~(.+?)~~/g, '$1') // ~~strike~~ → strike
+  )
+    .replace(/`([^`]+)`/g, '$1') // `code` → code
+    .trim()
 }
 
 function stripMarkdownLinkTargets(text: string): string {
@@ -204,16 +222,16 @@ export function toChatTextMarkup(text: string): string {
     // Inner markers are stripped first so `## **X**` nests to `*X*`, not `***X***`.
     const heading = headingText(line)
     if (heading) return `*${stripInlineMarkdown(heading)}*`
-    return line
+    return rewriteMarkup(line, masked => masked
       // `[label](url)` → `<url|label>`; skip image embeds (`![alt](url)`).
       .replace(/(?<!!)\[([^\]]+)\]\(([^)\s]+)\)/g, '<$2|$1>')
       // GFM `*italic*` → Chat `_italic_` — in Chat markup a single `*` is
       // BOLD, so leaving it would silently promote italics. Runs before the
       // `**bold**` conversion; the lookarounds keep it off `**` runs.
-      .replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '_$1_')
-      .replace(/\*\*([^*\n]+)\*\*/g, '*$1*') // **bold** → *bold*
-      .replace(/__([^_\n]+)__/g, '*$1*') // __bold__ → *bold*
-      .replace(/~~([^~\n]+)~~/g, '~$1~') // ~~strike~~ → ~strike~
+      .replace(STAR_ITALIC, '_$1_')
+      .replace(STAR_BOLD, '*$1*') // **bold** → *bold*
+      .replace(UNDERSCORE_BOLD, '*$1*') // __bold__ → *bold*
+      .replace(/~~([^~\n]+)~~/g, '~$1~')) // ~~strike~~ → ~strike~
   })
 }
 
@@ -228,11 +246,7 @@ export function toChatTextMarkup(text: string): string {
  *  - whole-line bold (`**Pseudo heading**`, record-list row titles) — the span
  *    already owns the line, so "fragmenting" it changes nothing and the bold
  *    is wanted;
- *  - standalone image embeds — the italic rule below eats paired `_` out of the
- *    URL (`screenshot_2026_08_19.png` → `screenshot202608_19.png`), and the line
- *    still matches standaloneImage afterwards, so a widget is emitted pointing at
- *    a URL that 404s. A broken imageUrl is not an API error, so the card just
- *    renders blank with nothing logged.
+ *  - standalone image embeds — they become image widgets downstream.
  * Fences pass through untouched. Links become `label (url)` — an `<a>`/`[]()`
  * span would fragment too. Card-path only; the plain path renders inline
  * markup fine via toChatTextMarkup.
@@ -244,12 +258,11 @@ export function flattenCardProseInline(markdown: string): string {
     if (isListItem(line) || isHeading(line) || isWholeLineBold(line) || standaloneImage(line)) {
       return line
     }
-    return line
-      .replace(/(?<!!)\[([^\]]+)\]\(([^)\s]+)\)/g, '$1 ($2)') // [label](url) → label (url)
-      .replace(/(\*\*|__)([^*_\n]+)\1/g, '$2') // **bold** / __bold__ → bold
-      .replace(/(\*|_)([^*_\n]+)\1/g, '$2') // *italic* / _italic_ → italic
-      .replace(/~~([^~\n]+)~~/g, '$1') // ~~strike~~ → strike
-      .replace(/`([^`\n]+)`/g, '$1') // `code` → code
+    return rewriteMarkup(line, masked => stripEmphasis(
+      masked.replace(/(?<!!)\[([^\]]+)\]\(([^)\s]+)\)/g, '$1 ($2)') // [label](url) → label (url)
+    ).replace(/~~([^~\n]+)~~/g, '$1')) // ~~strike~~ → strike
+      // `code` → code, unless the card would then read the code as emphasis.
+      .replace(/`([^`\n]+)`/g, (span, code) => stripEmphasis(code) === code ? code : span)
   })
 }
 
