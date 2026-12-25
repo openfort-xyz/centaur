@@ -613,6 +613,22 @@ async def _update_checkpoint_failure(
     )
 
 
+async def _report_checkpoint_gauges(pool, run_id: str) -> None:
+    """Report the run's oldest continuation and watermark.
+
+    The gauges carry no space label, so each is set once, for the worst space.
+    """
+    row = await pool.fetchrow(
+        "SELECT EXTRACT(EPOCH FROM NOW() - MIN(continuation_started_at)) AS continuation_age, "
+        "EXTRACT(EPOCH FROM NOW() - MIN(watermark_time)) AS watermark_lag "
+        "FROM google_chat_sync_checkpoints WHERE last_run_id = $1",
+        run_id,
+    )
+    set_continuation_age(row["continuation_age"] or 0)
+    if row["watermark_lag"] is not None:
+        set_watermark_lag(row["watermark_lag"])
+
+
 async def _clear_continuation(pool, *, space_id: str, owner_email: str) -> None:
     await pool.execute(
         "UPDATE google_chat_sync_checkpoints SET continuation_token = '', "
@@ -1303,17 +1319,6 @@ async def _sync_space(
         continuation_filter=msg_filter if continuing else "",
         continuation_started_at=continuation_started_at if continuing else None,
     )
-    if continuing and continuation_started_at:
-        set_continuation_age(
-            (dt.datetime.now(dt.timezone.utc) - continuation_started_at).total_seconds()
-        )
-    else:
-        set_continuation_age(0)
-    final_watermark = successful_watermark or checkpoint_watermark
-    if final_watermark:
-        set_watermark_lag(
-            (dt.datetime.now(dt.timezone.utc) - final_watermark).total_seconds()
-        )
     return successful_watermark
 
 
@@ -1458,6 +1463,7 @@ async def handler(inp: Input, ctx: WorkflowContext) -> dict[str, Any]:
 
     for space_client, space, owner_email in work:
         space_id = _resource_id(str(space.get("name") or ""))
+        before = dict(counts)
         try:
             watermark = await _sync_space(
                 ctx._pool,
@@ -1477,8 +1483,8 @@ async def handler(inp: Input, ctx: WorkflowContext) -> dict[str, Any]:
             ctx.log(
                 "google_chat_sync_space_completed",
                 space_id=space_id,
-                messages_seen=counts["messages_seen"],
-                messages_upserted=counts["messages_upserted"],
+                messages_seen=counts["messages_seen"] - before["messages_seen"],
+                messages_upserted=counts["messages_upserted"] - before["messages_upserted"],
                 watermark=_rfc3339(watermark) if watermark else "",
             )
         except Exception as exc:
@@ -1494,6 +1500,9 @@ async def handler(inp: Input, ctx: WorkflowContext) -> dict[str, Any]:
                 error=error,
             )
             ctx.log("google_chat_sync_space_failed", space_id=space_id, error=error)
+
+    if work:
+        await _report_checkpoint_gauges(ctx._pool, run_id)
 
     status = "completed"
     error_text = ""

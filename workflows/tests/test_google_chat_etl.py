@@ -970,8 +970,10 @@ class _Ctx:
         self.run_id = run_id
         self._pool = pool
 
-    def log(self, _event, **_fields):
-        pass
+        self.logs = []
+
+    def log(self, event, **fields):
+        self.logs.append((event, fields))
 
 
 def _space_message(message_id, thread_id, text, **fields):
@@ -1066,6 +1068,54 @@ def test_space_threads_become_space_scoped_documents_and_tombstones_remove_them(
             ) == ["spaces/S1/threads/T2"]
 
     asyncio.run(run())
+
+
+def test_run_reports_the_worst_space_and_logs_counts_per_space(monkeypatch):
+    now = dt.datetime.now(dt.UTC)
+
+    class AppClient(FakeChatClient):
+        def get_space(self, space_name):
+            return {"name": space_name}
+
+        def list_messages(self, space_name, *, page_token=None, **_kwargs):
+            # "A" is far behind and unfinished; "B", synced after it, is up to date.
+            behind = space_name == "spaces/A"
+            created = now - dt.timedelta(days=9 if behind else 0)
+            message = {
+                **_chat_message("M1", createTime=created.isoformat()),
+                "name": f"{space_name}/messages/M1",
+            }
+            return {"messages": [message], **({"nextPageToken": "2"} if behind else {})}
+
+    gauges = {}
+    monkeypatch.setattr(chat_metrics, "set_gauge", gauges.__setitem__)
+    monkeypatch.setattr(chat_sync, "_client", lambda _ctx: AppClient([]))
+    monkeypatch.setenv("GOOGLE_CHAT_ETL_ENABLED", "true")
+    monkeypatch.delenv("GOOGLE_CHAT_DWD_DM_SYNC_ENABLED", raising=False)
+
+    async def run():
+        async with _test_database("gauges") as conn:
+            inp = chat_sync.Input(space_ids=["A", "B"], max_pages_per_run=1)
+            await chat_sync.handler(inp, _Ctx("workflow-1", conn))
+            await conn.execute(
+                "UPDATE google_chat_sync_checkpoints "
+                "SET continuation_started_at = NOW() - INTERVAL '5 days' WHERE space_id = 'A'"
+            )
+            ctx = _Ctx("workflow-2", conn)
+            await chat_sync.handler(inp, ctx)
+            return ctx.logs
+
+    logs = asyncio.run(run())
+
+    day = 24 * 60 * 60
+    assert round(gauges["google_chat_etl_continuation_age_seconds"] / day) == 5
+    assert round(gauges["google_chat_etl_watermark_lag_seconds"] / day) == 9
+    seen = [
+        fields["messages_seen"]
+        for event, fields in logs
+        if event == "google_chat_sync_space_completed"
+    ]
+    assert seen == [1, 1]
 
 
 def test_dwd_dm_sync_persists_participants_attachments_reactions_idempotently(
