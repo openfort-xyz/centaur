@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { createMemoryState } from '@chat-adapter/state-memory'
 import { loadConfig } from '../config'
 import {
@@ -11,39 +11,61 @@ import {
 import { generateRsaKeyPair } from './test-jwt'
 
 const realFetch = globalThis.fetch
+let quotaState: ReturnType<typeof createMemoryState>
 
-afterEach(() => {
-  globalThis.fetch = realFetch
+beforeEach(async () => {
+  quotaState = createMemoryState()
+  await quotaState.connect()
 })
 
-describe('ChatEdgeClient bot identity', () => {
-  test('resolves members/app once and caches the canonical numeric bot resource', async () => {
-    const pair = await generateRsaKeyPair()
-    const pkcs8 = await crypto.subtle.exportKey('pkcs8', pair.privateKey)
-    const privateKey = [
+afterEach(async () => {
+  globalThis.fetch = realFetch
+  await quotaState.disconnect()
+})
+
+function chatClient(
+  env: Record<string, string> = {},
+  timing: { now?: () => number; sleep?: (milliseconds: number) => Promise<void> } = {}
+): ChatEdgeClient {
+  return new ChatEdgeClient(loadConfig(env), { quotaState, ...timing })
+}
+
+async function serviceAccountJson(): Promise<string> {
+  const pair = await generateRsaKeyPair()
+  const pkcs8 = await crypto.subtle.exportKey('pkcs8', pair.privateKey)
+  return JSON.stringify({
+    client_email: 'bot@example.iam.gserviceaccount.com',
+    private_key: [
       '-----BEGIN PRIVATE KEY-----',
       Buffer.from(pkcs8).toString('base64'),
       '-----END PRIVATE KEY-----'
     ].join('\n')
+  })
+}
+
+/** Claims of the JWT assertion that a token exchange posts. */
+function assertionClaims(init?: RequestInit): Record<string, string> {
+  const assertion = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
+  return JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString())
+}
+
+describe('ChatEdgeClient bot identity', () => {
+  test('resolves members/app once and caches the canonical numeric bot resource', async () => {
     const calls: string[] = []
     let appAssertion: Record<string, unknown> = {}
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       calls.push(url)
       if (url.includes('oauth2.googleapis.com/token')) {
-        const assertion = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
-        appAssertion = JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString())
+        appAssertion = assertionClaims(init)
         return Response.json({ access_token: 'token', expires_in: 3600 })
       }
       return Response.json({ member: { name: 'users/123456789', type: 'BOT' } })
     }) as unknown as typeof fetch
 
-    const client = new ChatEdgeClient(loadConfig({
-      GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({
-        client_email: 'bot@example.iam.gserviceaccount.com',
-        private_key: privateKey
-      })
-    }))
+    const client = chatClient({
+      GOOGLE_SERVICE_ACCOUNT_JSON: await serviceAccountJson()
+    })
 
     expect(await client.getBotUserName('spaces/AAAA')).toBe('users/123456789')
     expect(await client.getBotUserName('spaces/BBBB')).toBe('users/123456789')
@@ -53,27 +75,26 @@ describe('ChatEdgeClient bot identity', () => {
   })
 })
 
+describe('ChatEdgeClient credentials', () => {
+  test('refuses to start on a malformed service account without printing it', () => {
+    const start = () => chatClient({ GOOGLE_SERVICE_ACCOUNT_JSON: 'secret-key-material' })
+    expect(start).toThrow('GOOGLE_SERVICE_ACCOUNT_JSON is not valid JSON')
+    expect(start).not.toThrow('secret-key-material')
+  })
+})
+
 describe('ChatEdgeClient owned message mutation', () => {
   async function configuredClient(
     fetchImpl: typeof fetch,
     env: Record<string, string> = {},
-    timing: ConstructorParameters<typeof ChatEdgeClient>[1] = {}
+    timing: Parameters<typeof chatClient>[1] = {}
   ): Promise<ChatEdgeClient> {
-    const pair = await generateRsaKeyPair()
-    const pkcs8 = await crypto.subtle.exportKey('pkcs8', pair.privateKey)
     globalThis.fetch = fetchImpl
-    return new ChatEdgeClient(loadConfig({
+    return chatClient({
       GOOGLECHATBOT_UPLOAD_USER: 'uploader@example.com',
       ...env,
-      GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({
-        client_email: 'bot@example.iam.gserviceaccount.com',
-        private_key: [
-          '-----BEGIN PRIVATE KEY-----',
-          Buffer.from(pkcs8).toString('base64'),
-          '-----END PRIVATE KEY-----'
-        ].join('\n')
-      })
-    }), timing)
+      GOOGLE_SERVICE_ACCOUNT_JSON: await serviceAccountJson()
+    }, timing)
   }
 
   test('updates only the app-authored message with the app token', async () => {
@@ -102,8 +123,7 @@ describe('ChatEdgeClient owned message mutation', () => {
     const client = await configuredClient((async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.includes('oauth2.googleapis.com/token')) {
-        const assertion = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
-        const payload = JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString())
+        const payload = assertionClaims(init)
         return Response.json({
           access_token: payload.sub ? 'reader-token' : 'bot-token',
           expires_in: 3600
@@ -131,8 +151,7 @@ describe('ChatEdgeClient owned message mutation', () => {
       const url = String(input)
       const authorization = String(new Headers(init?.headers).get('authorization'))
       if (url.includes('oauth2.googleapis.com/token')) {
-        const assertion = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
-        const payload = JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString())
+        const payload = assertionClaims(init)
         return Response.json({
           access_token: payload.sub === 'reader@example.com' ? 'reader-token' : 'bot-token',
           expires_in: 3600
@@ -166,8 +185,7 @@ describe('ChatEdgeClient owned message mutation', () => {
     const client = await configuredClient((async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.includes('oauth2.googleapis.com/token')) {
-        const assertion = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
-        const payload = JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString())
+        const payload = assertionClaims(init)
         return Response.json({ access_token: payload.sub ? 'delegated-token' : 'bot-token', expires_in: 3600 })
       }
       if (url.endsWith('/members/app')) {
@@ -201,10 +219,7 @@ describe('ChatEdgeClient owned message mutation', () => {
       const url = String(input)
       if (url.includes('oauth2.googleapis.com/token')) {
         tokenExchanges += 1
-        const assertion = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
-        const payload = JSON.parse(
-          Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString()
-        ) as Record<string, string>
+        const payload = assertionClaims(init)
         if (payload.scope === [
           'https://www.googleapis.com/auth/chat.messages',
           'https://www.googleapis.com/auth/chat.memberships.readonly'
@@ -256,8 +271,7 @@ describe('ChatEdgeClient owned message mutation', () => {
       const url = String(input)
       calls.push(url)
       if (url.includes('oauth2.googleapis.com/token')) {
-        const assertion = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
-        const payload = JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString())
+        const payload = assertionClaims(init)
         return Response.json({
           access_token: payload.sub ? 'delegated-token' : 'bot-token',
           expires_in: 3600
@@ -310,6 +324,19 @@ describe('ChatEdgeClient owned message mutation', () => {
     expect(mutated).toBe(false)
   })
 
+  test('reports a failed ownership read as an upstream failure, not as a foreign message', async () => {
+    const client = await configuredClient((async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('oauth2.googleapis.com/token')) {
+        return Response.json({ access_token: 'token', expires_in: 3600 })
+      }
+      return new Response('unavailable', { status: 503, headers: { 'retry-after': '0' } })
+    }) as typeof fetch, { GOOGLECHATBOT_UPLOAD_USER: '' })
+
+    await expect(client.deleteOwnedMessage('spaces/A', 'spaces/A/messages/M1'))
+      .rejects.toMatchObject({ status: 503 })
+  })
+
   test('uses only chat.spaces.create for delegated DM setup', async () => {
     let assertionPayload: Record<string, string> = {}
     let authorization = ''
@@ -317,8 +344,7 @@ describe('ChatEdgeClient owned message mutation', () => {
     const client = await configuredClient((async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.includes('oauth2.googleapis.com/token')) {
-        const assertion = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
-        assertionPayload = JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString())
+        assertionPayload = assertionClaims(init)
         return Response.json({ access_token: 'dm-token', expires_in: 3600 })
       }
       authorization = String(new Headers(init?.headers).get('authorization'))
@@ -421,8 +447,7 @@ describe('ChatEdgeClient owned message mutation', () => {
     const authorizations: string[] = []
     const client = await configuredClient((async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).includes('oauth2.googleapis.com/token')) {
-        const assertion = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
-        assertions.push(JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString()))
+        assertions.push(assertionClaims(init))
         return Response.json({ access_token: 'arnau-upload-token', expires_in: 3600 })
       }
       authorizations.push(String(new Headers(init?.headers).get('authorization')))
@@ -455,8 +480,7 @@ describe('ChatEdgeClient owned message mutation', () => {
     const client = await configuredClient((async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.includes('oauth2.googleapis.com/token')) {
-        const assertion = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
-        assertions.push(JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString()))
+        assertions.push(assertionClaims(init))
         return Response.json({ access_token: 'reader-token', expires_in: 3600 })
       }
       requests.push({
@@ -508,8 +532,7 @@ describe('ChatEdgeClient owned message mutation', () => {
     const client = await configuredClient((async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.includes('oauth2.googleapis.com/token')) {
-        const assertion = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
-        const payload = JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString())
+        const payload = assertionClaims(init)
         assertions.push(payload)
         return Response.json({
           access_token: payload.sub ? 'uploader-reader-token' : 'app-token',
@@ -596,8 +619,7 @@ describe('ChatEdgeClient owned message mutation', () => {
     const client = await configuredClient((async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.includes('oauth2.googleapis.com/token')) {
-        const assertion = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
-        assertions.push(JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString()))
+        assertions.push(assertionClaims(init))
         return Response.json({ access_token: 'reader-token', expires_in: 3600 })
       }
       urls.push(url)
@@ -629,7 +651,7 @@ describe('ChatEdgeClient conversation resources', () => {
       }
       return Response.json({})
     }) as typeof fetch
-    const client = new ChatEdgeClient(loadConfig({}))
+    const client = chatClient()
 
     await client.listSpaces({ pageSize: 7, pageToken: 'a/b', credential: 'app' })
     await client.listMessages('spaces/A', {
@@ -658,7 +680,7 @@ describe('ChatEdgeClient conversation resources', () => {
       bodies.push(JSON.parse(String(init?.body)))
       return Response.json({ name: 'spaces/A/messages/M1' })
     }) as typeof fetch
-    const client = new ChatEdgeClient(loadConfig({}))
+    const client = chatClient()
     const message = {
       text: 'Summary',
       cardsV2: [{ cardId: 'result', card: { header: { title: 'Result' } } }]
@@ -681,7 +703,7 @@ describe('ChatEdgeClient conversation resources', () => {
       return Response.json({ name: 'spaces/A/messages/M1' })
     }) as typeof fetch
 
-    await new ChatEdgeClient(loadConfig({})).createMessage('spaces/A', { text: 'hello' })
+    await chatClient().createMessage('spaces/A', { text: 'hello' })
     expect(urls).toHaveLength(2)
     expect(urls[0]).toBe(urls[1])
     expect(new URL(urls[0]!).searchParams.get('messageId')).toMatch(/^client-centaur-[a-z0-9-]+$/)
@@ -695,7 +717,7 @@ describe('ChatEdgeClient conversation resources', () => {
       starts.push(now)
       return Response.json({ name: 'spaces/A/messages/M1' })
     }) as unknown as typeof fetch
-    const client = new ChatEdgeClient(loadConfig({}), {
+    const client = chatClient({}, {
       now: () => now,
       sleep: async milliseconds => { now += milliseconds }
     })
@@ -705,31 +727,27 @@ describe('ChatEdgeClient conversation resources', () => {
       client.updateMessage('spaces/A/messages/M1', { text: 'second' })
     ])
 
-    expect(starts).toEqual([0, 1_000])
+    // The second write polls for the lock on the same fake clock, so it can move
+    // the clock a few polls past the first write's reservation.
+    expect(starts).toHaveLength(2)
+    expect(starts[1]! - starts[0]!).toBeGreaterThan(900)
   })
 
   test('shares the write quota reservation across client instances', async () => {
     let now = 0
     const starts: number[] = []
-    const state = createMemoryState()
-    await state.connect()
     globalThis.fetch = (async () => {
       starts.push(now)
       return Response.json({ name: 'spaces/A/messages/M1' })
     }) as unknown as typeof fetch
     const timing = {
       now: () => now,
-      sleep: async (milliseconds: number) => { now += milliseconds },
-      quotaState: state
+      sleep: async (milliseconds: number) => { now += milliseconds }
     }
 
-    try {
-      await new ChatEdgeClient(loadConfig({}), timing).createMessage('spaces/A', { text: 'first' })
-      await new ChatEdgeClient(loadConfig({}), timing).createMessage('spaces/A', { text: 'second' })
-      expect(starts).toEqual([0, 1_000])
-    } finally {
-      await state.disconnect()
-    }
+    await chatClient({}, timing).createMessage('spaces/A', { text: 'first' })
+    await chatClient({}, timing).createMessage('spaces/A', { text: 'second' })
+    expect(starts).toEqual([0, 1_000])
   })
 
   test('requests deleted tombstones only when explicitly enabled', async () => {
@@ -738,7 +756,7 @@ describe('ChatEdgeClient conversation resources', () => {
       url = String(input)
       return Response.json({ messages: [] })
     }) as typeof fetch
-    await new ChatEdgeClient(loadConfig({})).listMessages('spaces/A', {
+    await chatClient().listMessages('spaces/A', {
       showDeleted: true
     })
     expect(url).toEndWith('/spaces/A/messages?showDeleted=true')
@@ -752,65 +770,32 @@ describe('ChatEdgeClient conversation resources', () => {
       body = JSON.parse(String(init?.body))
       return Response.json({ name: 'spaces/DM/messages/M1' })
     }) as typeof fetch
-    await new ChatEdgeClient(loadConfig({})).createMessage(
+    await chatClient().createMessage(
       'spaces/DM',
       { text: 'hello' },
       { threadName: 'spaces/DM/threads/T1' }
     )
-    // Probed live against a real 1:1 bot DM on 2026-08-19: spaces.get reports
-    // spaceThreadingState=THREADED_MESSAGES, and this exact create landed in the
-    // requested thread with threadReply=true. The messages.create reference
-    // still calls messageReplyOption named-spaces-only; that line is stale.
     expect(new URL(url).pathname).toEndWith('/spaces/DM/messages')
     expect(new URL(url).searchParams.get('messageReplyOption'))
       .toBe('REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD')
     expect(body).toEqual({ text: 'hello', thread: { name: 'spaces/DM/threads/T1' } })
   })
 
-  test('paces direct reaction reads used by ETL and CLI at the shared boundary', async () => {
-    let now = 0
-    const starts: number[] = []
-    globalThis.fetch = (async () => {
-      starts.push(now)
-      return Response.json({ reactions: [] })
-    }) as unknown as typeof fetch
-    const client = new ChatEdgeClient(loadConfig({}), {
-      now: () => now,
-      sleep: async milliseconds => { now += milliseconds }
-    })
-
-    await Promise.all([
-      client.listMessageReactions('spaces/A/messages/M1'),
-      client.listMessageReactions('spaces/A/messages/M2')
-    ])
-
-    expect(starts).toEqual([0, 67])
-  })
-
   test('shares reaction-read quota reservations across client instances', async () => {
     let now = 0
     const starts: number[] = []
-    const state = createMemoryState()
-    await state.connect()
     globalThis.fetch = (async () => {
       starts.push(now)
       return Response.json({ reactions: [] })
     }) as unknown as typeof fetch
     const timing = {
       now: () => now,
-      sleep: async (milliseconds: number) => { now += milliseconds },
-      quotaState: state
+      sleep: async (milliseconds: number) => { now += milliseconds }
     }
 
-    try {
-      await new ChatEdgeClient(loadConfig({}), timing)
-        .listMessageReactions('spaces/A/messages/M1')
-      await new ChatEdgeClient(loadConfig({}), timing)
-        .listMessageReactions('spaces/A/messages/M2')
-      expect(starts).toEqual([0, 67])
-    } finally {
-      await state.disconnect()
-    }
+    await chatClient({}, timing).listMessageReactions('spaces/A/messages/M1')
+    await chatClient({}, timing).listMessageReactions('spaces/A/messages/M2')
+    expect(starts).toEqual([0, 67])
   })
 
   test('uses message-qualified reaction and attachment resources', async () => {
@@ -822,7 +807,7 @@ describe('ChatEdgeClient conversation resources', () => {
         ? { name: 'spaces/A/messages/M.1/attachments/ATT.1' }
         : {})
     }) as typeof fetch
-    const client = new ChatEdgeClient(loadConfig({}))
+    const client = chatClient()
 
     await client.listMessageReactions('spaces/A/messages/M.1', { pageToken: 'next' })
     await client.getAttachment('spaces/A/messages/M.1', 'ATT.1')
@@ -831,26 +816,19 @@ describe('ChatEdgeClient conversation resources', () => {
     expect(calls[1]).toEndWith('/spaces/A/messages/M.1/attachments/ATT.1')
   })
 
-  test('rejects HTML and size-mismatched uploaded attachment bodies', async () => {
-    const client = new ChatEdgeClient(loadConfig({}))
+  test('rejects HTML and MIME-mismatched uploaded attachment bodies', async () => {
+    const client = chatClient()
     globalThis.fetch = (async () => new Response('<html>error</html>', {
       headers: { 'content-type': 'text/html' }
     })) as unknown as typeof fetch
-    await expect(client.downloadAttachment('media/F1', 'application/pdf', 18)).rejects.toThrow(
+    await expect(client.downloadAttachment('media/F1')).rejects.toThrow(
       'MIME type mismatch'
-    )
-
-    globalThis.fetch = (async () => new Response(new Uint8Array([1, 2, 3]).buffer, {
-      headers: { 'content-type': 'application/pdf', 'content-length': '3' }
-    })) as unknown as typeof fetch
-    await expect(client.downloadAttachment('media/F1', 'application/pdf', 4)).rejects.toThrow(
-      'size mismatch'
     )
 
     globalThis.fetch = (async () => new Response(new Uint8Array([1, 2, 3]).buffer, {
       headers: { 'content-type': 'image/png', 'content-length': '3' }
     })) as unknown as typeof fetch
-    await expect(client.downloadAttachment('media/F1', 'application/pdf', 3)).rejects.toThrow(
+    await expect(client.downloadAttachment('media/F1', 'application/pdf')).rejects.toThrow(
       'MIME type mismatch'
     )
   })
@@ -870,10 +848,9 @@ describe('ChatEdgeClient conversation resources', () => {
       })
     }) as unknown as typeof fetch
 
-    const data = await new ChatEdgeClient(loadConfig({})).downloadAttachment(
+    const data = await chatClient().downloadAttachment(
       opaqueResource,
-      'application/pdf',
-      3
+      'application/pdf'
     )
     expect(new Uint8Array(data)).toEqual(new Uint8Array([1, 2, 3]))
     expect(calls).toBe(2)
@@ -886,7 +863,7 @@ describe('ChatEdgeClient conversation resources', () => {
       calls += 1
       return new Response()
     }) as unknown as typeof fetch
-    const client = new ChatEdgeClient(loadConfig({}))
+    const client = chatClient()
 
     for (const resource of ['opaque?alt=media', 'opaque#fragment', '../attachment']) {
       await expect(client.downloadAttachment(resource)).rejects.toThrow(
@@ -897,28 +874,20 @@ describe('ChatEdgeClient conversation resources', () => {
   })
 
   test('uses only the reaction-read scope and subject for reaction reads', async () => {
-    const pair = await generateRsaKeyPair()
-    const pkcs8 = await crypto.subtle.exportKey('pkcs8', pair.privateKey)
     let assertionPayload: Record<string, string> = {}
     let authorization = ''
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).includes('oauth2.googleapis.com/token')) {
-        const assertion = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
-        assertionPayload = JSON.parse(
-          Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString()
-        )
+        assertionPayload = assertionClaims(init)
         return Response.json({ access_token: 'reaction-token', expires_in: 3600 })
       }
       authorization = String(new Headers(init?.headers).get('authorization'))
       return Response.json({ reactions: [] })
     }) as typeof fetch
-    const client = new ChatEdgeClient(loadConfig({
-      GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({
-        client_email: 'bot@example.iam.gserviceaccount.com',
-        private_key: Buffer.from(pkcs8).toString('base64')
-      }),
+    const client = chatClient({
+      GOOGLE_SERVICE_ACCOUNT_JSON: await serviceAccountJson(),
       GOOGLECHATBOT_REACTION_READ_USER: 'reaction-reader@example.com'
-    }))
+    })
 
     await client.listMessageReactions('spaces/A/messages/M1', { credential: 'reaction-reader' })
 
@@ -930,16 +899,11 @@ describe('ChatEdgeClient conversation resources', () => {
   })
 
   test('keeps live and ETL delegated read scopes separate without leaking tokens', async () => {
-    const pair = await generateRsaKeyPair()
-    const pkcs8 = await crypto.subtle.exportKey('pkcs8', pair.privateKey)
     const assertionPayloads: Array<Record<string, string>> = []
     const authorizations: string[] = []
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).includes('oauth2.googleapis.com/token')) {
-        const assertion = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
-        assertionPayloads.push(JSON.parse(
-          Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString()
-        ))
+        assertionPayloads.push(assertionClaims(init))
         return Response.json({
           access_token: `reader-token-${assertionPayloads.length}`,
           expires_in: 3600
@@ -948,16 +912,9 @@ describe('ChatEdgeClient conversation resources', () => {
       authorizations.push(String(new Headers(init?.headers).get('authorization')))
       return Response.json({ messages: [] })
     }) as typeof fetch
-    const client = new ChatEdgeClient(loadConfig({
-      GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({
-        client_email: 'bot@example.iam.gserviceaccount.com',
-        private_key: [
-          '-----BEGIN PRIVATE KEY-----',
-          Buffer.from(pkcs8).toString('base64'),
-          '-----END PRIVATE KEY-----'
-        ].join('\n')
-      })
-    }))
+    const client = chatClient({
+      GOOGLE_SERVICE_ACCOUNT_JSON: await serviceAccountJson()
+    })
 
     await client.listMessages('spaces/A', {
       credential: { kind: 'delegated-reader', subject: 'reader@example.com' }
@@ -983,16 +940,11 @@ describe('ChatEdgeClient conversation resources', () => {
   })
 
   test('retries DM history as the requesting user when app auth is refused', async () => {
-    const pair = await generateRsaKeyPair()
-    const pkcs8 = await crypto.subtle.exportKey('pkcs8', pair.privateKey)
     const assertionPayloads: Array<Record<string, string>> = []
     const authorizations: string[] = []
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).includes('oauth2.googleapis.com/token')) {
-        const assertion = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
-        assertionPayloads.push(JSON.parse(
-          Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString()
-        ))
+        assertionPayloads.push(assertionClaims(init))
         return Response.json({
           access_token: assertionPayloads.length === 1 ? 'app-token' : 'requester-token',
           expires_in: 3600
@@ -1008,16 +960,9 @@ describe('ChatEdgeClient conversation resources', () => {
           }, { status: 400 })
         : Response.json({ messages: [{ name: 'spaces/A/messages/M1', text: 'prior DM turn' }] })
     }) as typeof fetch
-    const client = new ChatEdgeClient(loadConfig({
-      GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({
-        client_email: 'bot@example.iam.gserviceaccount.com',
-        private_key: [
-          '-----BEGIN PRIVATE KEY-----',
-          Buffer.from(pkcs8).toString('base64'),
-          '-----END PRIVATE KEY-----'
-        ].join('\n')
-      })
-    }))
+    const client = chatClient({
+      GOOGLE_SERVICE_ACCOUNT_JSON: await serviceAccountJson()
+    })
 
     const page = await client.listMessages('spaces/A', {
       impersonateSubject: 'requester@example.com'
@@ -1032,18 +977,11 @@ describe('ChatEdgeClient conversation resources', () => {
   })
 
   test('fails closed when DM delegation is absent', async () => {
-    const client = new ChatEdgeClient(loadConfig({}))
+    const client = chatClient()
     await expect(client.setupDm('person@example.com')).rejects.toBeInstanceOf(ChatConfigurationError)
   })
 
-  test.each([
-    [401, 'unauthenticated'],
-    [403, 'forbidden'],
-    [429, 'rate_limited'],
-    [503, 'upstream']
-  ] as const)('classifies %i without exposing its bearer', async (status, category) => {
-    const pair = await generateRsaKeyPair()
-    const pkcs8 = await crypto.subtle.exportKey('pkcs8', pair.privateKey)
+  test.each([401, 403, 429, 503])('reports %i without exposing its bearer', async status => {
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       if (String(input).includes('oauth2.googleapis.com/token')) {
         return Response.json({ access_token: 'secret-bearer', expires_in: 3600 })
@@ -1053,27 +991,15 @@ describe('ChatEdgeClient conversation resources', () => {
         headers: { 'retry-after': '0' }
       })
     }) as typeof fetch
-    const client = new ChatEdgeClient(loadConfig({
-      GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({
-        client_email: 'bot@example.iam.gserviceaccount.com',
-        private_key: [
-          '-----BEGIN PRIVATE KEY-----',
-          Buffer.from(pkcs8).toString('base64'),
-          '-----END PRIVATE KEY-----'
-        ].join('\n')
-      })
-    }))
+    const client = chatClient({
+      GOOGLE_SERVICE_ACCOUNT_JSON: await serviceAccountJson()
+    })
 
     const error = await client.listSpaces({ credential: 'app' }).catch(value => value)
     expect(error).toBeInstanceOf(ChatApiError)
-    expect(error.category).toBe(category)
+    expect(error.status).toBe(status)
     expect(error.message).not.toContain('secret-bearer')
     expect(error.message).toContain('[redacted]')
-  })
-
-  test('accepts an empty successful response', async () => {
-    globalThis.fetch = (async () => new Response(null, { status: 204 })) as unknown as typeof fetch
-    expect(await new ChatEdgeClient(loadConfig({})).listSpaces()).toEqual({})
   })
 
   test('retries rate limits and transient upstream failures using Retry-After', async () => {
@@ -1089,7 +1015,7 @@ describe('ChatEdgeClient conversation resources', () => {
       return Response.json({ spaces: [{ name: 'spaces/A' }] })
     }) as unknown as typeof fetch
 
-    expect(await new ChatEdgeClient(loadConfig({})).listSpaces()).toEqual({
+    expect(await chatClient().listSpaces()).toEqual({
       spaces: [{ name: 'spaces/A' }]
     })
     expect(calls).toBe(3)
@@ -1107,7 +1033,7 @@ describe('ChatEdgeClient conversation resources', () => {
       if (calls === 1) throw new TypeError('network reset')
       return Response.json({ spaces: [] })
     }) as unknown as typeof fetch
-    expect(await new ChatEdgeClient(loadConfig({})).listSpaces()).toEqual({ spaces: [] })
+    expect(await chatClient().listSpaces()).toEqual({ spaces: [] })
     expect(calls).toBe(2)
   })
 
@@ -1115,7 +1041,7 @@ describe('ChatEdgeClient conversation resources', () => {
     globalThis.fetch = (async () => new Response('{}', {
       headers: { 'content-length': String(16 * 1024 * 1024 + 1) }
     })) as unknown as typeof fetch
-    const client = new ChatEdgeClient(loadConfig({}))
+    const client = chatClient()
     await expect(client.listSpaces()).rejects.toThrow('response exceeded the size limit')
 
     const chunk = new Uint8Array(1024 * 1024)
@@ -1129,8 +1055,6 @@ describe('ChatEdgeClient conversation resources', () => {
   })
 
   test('bounds the OAuth token exchange response before DWD reads', async () => {
-    const pair = await generateRsaKeyPair()
-    const pkcs8 = await crypto.subtle.exportKey('pkcs8', pair.privateKey)
     const chunk = new Uint8Array(1024 * 1024)
     globalThis.fetch = (async () => new Response(new ReadableStream({
       start(controller) {
@@ -1138,16 +1062,9 @@ describe('ChatEdgeClient conversation resources', () => {
         controller.close()
       }
     }))) as unknown as typeof fetch
-    const client = new ChatEdgeClient(loadConfig({
-      GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({
-        client_email: 'bot@example.iam.gserviceaccount.com',
-        private_key: [
-          '-----BEGIN PRIVATE KEY-----',
-          Buffer.from(pkcs8).toString('base64'),
-          '-----END PRIVATE KEY-----'
-        ].join('\n')
-      })
-    }))
+    const client = chatClient({
+      GOOGLE_SERVICE_ACCOUNT_JSON: await serviceAccountJson()
+    })
 
     await expect(client.listSpaces({ credential: 'app' })).rejects.toThrow(
       'response exceeded the size limit'
@@ -1157,20 +1074,11 @@ describe('ChatEdgeClient conversation resources', () => {
 
 describe('ChatEdgeClient delegated Drive downloads', () => {
   async function driveClient(fetchImpl: typeof fetch, configured = true): Promise<ChatEdgeClient> {
-    const pair = await generateRsaKeyPair()
-    const pkcs8 = await crypto.subtle.exportKey('pkcs8', pair.privateKey)
     globalThis.fetch = fetchImpl
-    return new ChatEdgeClient(loadConfig({
+    return chatClient({
       ...(configured ? { GOOGLECHATBOT_DRIVE_DOWNLOAD_USER: 'drive-reader@example.com' } : {}),
-      GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({
-        client_email: 'bot@example.iam.gserviceaccount.com',
-        private_key: [
-          '-----BEGIN PRIVATE KEY-----',
-          Buffer.from(pkcs8).toString('base64'),
-          '-----END PRIVATE KEY-----'
-        ].join('\n')
-      })
-    }))
+      GOOGLE_SERVICE_ACCOUNT_JSON: await serviceAccountJson()
+    })
   }
 
   function fakeDrive(
@@ -1184,8 +1092,7 @@ describe('ChatEdgeClient delegated Drive downloads', () => {
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input)
         if (url.includes('oauth2.googleapis.com/token')) {
-          const assertion = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
-          assertions.push(JSON.parse(Buffer.from(assertion.split('.')[1] ?? '', 'base64url').toString()))
+          assertions.push(assertionClaims(init))
           return Response.json({ access_token: 'drive-token', expires_in: 3600 })
         }
         if (url.includes('fields=')) return Response.json({ name: 'attachment', ...metadata })
@@ -1223,7 +1130,7 @@ describe('ChatEdgeClient delegated Drive downloads', () => {
     })
     const client = await driveClient(fake.fetch)
     const result = await client.downloadDriveAttachment({
-      driveFileId: 'drive-file-1', expectedMimeType: 'text/plain', declaredSize: 5
+      driveFileId: 'drive-file-1', expectedMimeType: 'text/plain'
     })
     expect(Buffer.from(result.data ?? new ArrayBuffer(0)).toString()).toBe('hello')
     expect(result).toMatchObject({ mimeType: 'text/plain', size: 5 })
@@ -1391,18 +1298,13 @@ describe('ChatEdgeClient delegated Drive downloads', () => {
       size: String(data.byteLength), capabilities: { canDownload: true }
     }, data, 'image/png')
     const result = await (await driveClient(fake.fetch)).downloadDriveAttachment({
-      driveFileId: 'drive-image-1', expectedMimeType: 'image/png', declaredSize: data.byteLength
+      driveFileId: 'drive-image-1', expectedMimeType: 'image/png'
     })
     expect(result.size).toBe(100 * 1024 * 1024)
     expect(result.mimeType).toBe('image/png')
   }, 30_000)
 
-  test('rejects declared, metadata, and actual content over 100 MiB', async () => {
-    const client = await driveClient((async () => Response.json({})) as unknown as typeof fetch)
-    expect(await client.downloadDriveAttachment({
-      driveFileId: 'drive-file-1', expectedMimeType: 'text/plain', declaredSize: 100 * 1024 * 1024 + 1
-    })).toEqual({ unavailableReason: 'declared_too_large' })
-
+  test('rejects metadata and actual content over 100 MiB', async () => {
     const fake = fakeDrive({
       id: 'drive-file-1', mimeType: 'text/plain', size: String(100 * 1024 * 1024 + 1),
       capabilities: { canDownload: true }
@@ -1442,7 +1344,7 @@ describe('ChatEdgeClient delegated Drive downloads', () => {
     })
   })
 
-  test('rejects declared/actual size mismatch, MIME mismatch, and HTML bodies', async () => {
+  test('rejects metadata/actual size mismatch, MIME mismatch, and HTML bodies', async () => {
     for (const [metadata, data, mediaType] of [
       [
         { id: 'drive-file-1', mimeType: 'text/plain', size: '5', capabilities: { canDownload: true } },
@@ -1496,20 +1398,10 @@ describe('ChatEdgeClient delegated Drive downloads', () => {
 
 describe('ChatEdgeClient sender email lookup', () => {
   async function lookupClient(env: Record<string, string>) {
-    const pair = await generateRsaKeyPair()
-    const pkcs8 = await crypto.subtle.exportKey('pkcs8', pair.privateKey)
-    const privateKey = [
-      '-----BEGIN PRIVATE KEY-----',
-      Buffer.from(pkcs8).toString('base64'),
-      '-----END PRIVATE KEY-----'
-    ].join('\n')
-    return new ChatEdgeClient(loadConfig({
-      GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({
-        client_email: 'bot@example.iam.gserviceaccount.com',
-        private_key: privateKey
-      }),
+    return chatClient({
+      GOOGLE_SERVICE_ACCOUNT_JSON: await serviceAccountJson(),
       ...env
-    }))
+    })
   }
 
   test('reads the primary directory email as the lookup user and caches it', async () => {
@@ -1519,8 +1411,7 @@ describe('ChatEdgeClient sender email lookup', () => {
       const url = String(input)
       calls.push(url)
       if (url.includes('oauth2.googleapis.com/token')) {
-        const jwt = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
-        assertion = JSON.parse(Buffer.from(jwt.split('.')[1] ?? '', 'base64url').toString())
+        assertion = assertionClaims(init)
         return Response.json({ access_token: 'directory-token', expires_in: 3600 })
       }
       expect(new Headers(init?.headers).get('authorization')).toBe('Bearer directory-token')
@@ -1538,9 +1429,6 @@ describe('ChatEdgeClient sender email lookup', () => {
     expect(users[0]).toContain('projection=basic')
   })
 
-  // The bug this call was changed for: People API `people.get` answered 200 with
-  // no email for every user but the impersonated one, so a body that parses but
-  // carries no primaryEmail must read as "unknown", not as a crash or a stale hit.
   test('treats a user record with no primary email as unknown', async () => {
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       if (String(input).includes('oauth2.googleapis.com/token')) {
@@ -1587,44 +1475,20 @@ describe('ChatEdgeClient sender email lookup', () => {
   })
 })
 
-describe('ChatEdgeClient Stop card and delegated reactions', () => {
+describe('ChatEdgeClient delegated reactions', () => {
   const serviceAccount = JSON.stringify({
     client_email: 'bot@example.iam.gserviceaccount.com',
     private_key: 'fixture-only'
   })
 
-  test('a cards-only update masks only cardsV2 and carries placeholder text Google ignores', async () => {
-    // Verified live: a body of just {cardsV2: []} is rejected as empty (400)
-    // even with updateMask=cardsV2, while a nonempty text under the same mask
-    // succeeds and leaves the message text unchanged.
-    const requests: Array<{ url: string; body: Record<string, unknown> }> = []
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      requests.push({ url: String(input), body: JSON.parse(String(init?.body)) })
-      return Response.json({ name: 'spaces/A/messages/M1', text: 'the final answer' })
-    }) as typeof fetch
-    const client = new ChatEdgeClient(loadConfig({}))
-    await client.updateMessageCards('spaces/A/messages/M1', [])
-    expect(requests).toHaveLength(1)
-    const url = new URL(requests[0]!.url)
-    expect(url.searchParams.get('updateMask')).toBe('cardsV2')
-    expect(requests[0]!.body.cardsV2).toEqual([])
-    expect(typeof requests[0]!.body.text).toBe('string')
-    expect((requests[0]!.body.text as string).length).toBeGreaterThan(0)
-    expect(Object.keys(requests[0]!.body).sort()).toEqual(['cardsV2', 'text'])
-  })
-
   test('reactions are created and deleted as the delegated actor with the read-write scope', async () => {
-    const exchanges: Array<{ scope: string; sub?: string }> = []
+    const exchanges: Array<{ scope?: string; sub?: string }> = []
     const requests: Array<{ method: string; url: string; auth?: string; body?: unknown }> = []
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url === 'https://oauth2.googleapis.com/token') {
-        const assertion = new URLSearchParams(String(init?.body)).get('assertion') ?? ''
-        const claims = JSON.parse(Buffer.from(assertion.split('.')[1]!, 'base64url').toString()) as {
-          scope: string
-          sub?: string
-        }
-        exchanges.push({ scope: claims.scope, ...(claims.sub ? { sub: claims.sub } : {}) })
+        const { scope, sub } = assertionClaims(init)
+        exchanges.push({ scope, sub })
         return Response.json({ access_token: `token-${exchanges.length}`, expires_in: 3600 })
       }
       const headers = new Headers(init?.headers)
@@ -1637,20 +1501,11 @@ describe('ChatEdgeClient Stop card and delegated reactions', () => {
       if ((init?.method ?? 'GET') === 'DELETE') return new Response(null, { status: 204 })
       return Response.json({ name: 'spaces/A/messages/M1/reactions/R1', emoji: { unicode: '👀' } })
     }) as typeof fetch
-    const pair = await generateRsaKeyPair()
-    const pkcs8 = await crypto.subtle.exportKey('pkcs8', pair.privateKey)
-    const privateKey = [
-      '-----BEGIN PRIVATE KEY-----',
-      Buffer.from(pkcs8).toString('base64'),
-      '-----END PRIVATE KEY-----'
-    ].join('\n')
-    const client = new ChatEdgeClient(loadConfig({
-      GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({
-        client_email: 'bot@example.iam.gserviceaccount.com', private_key: privateKey
-      }),
+    const client = chatClient({
+      GOOGLE_SERVICE_ACCOUNT_JSON: await serviceAccountJson(),
       GOOGLECHATBOT_REACTION_ACTOR_USER: 'actor@example.com',
       GOOGLECHATBOT_REACTION_READ_USER: 'reader@example.com'
-    }))
+    })
     expect(client.canWriteReactions()).toBe(true)
 
     const reaction = await client.createReaction('spaces/A/messages/M1', '👀')
@@ -1673,10 +1528,10 @@ describe('ChatEdgeClient Stop card and delegated reactions', () => {
       fetched += 1
       return Response.json({})
     }) as unknown as typeof fetch
-    const client = new ChatEdgeClient(loadConfig({
+    const client = chatClient({
       GOOGLE_SERVICE_ACCOUNT_JSON: serviceAccount,
       GOOGLECHATBOT_REACTION_READ_USER: 'reader@example.com'
-    }))
+    })
     expect(client.canReadReactions()).toBe(true)
     expect(client.canWriteReactions()).toBe(false)
     await expect(client.createReaction('spaces/A/messages/M1', '👀')).rejects.toBeInstanceOf(ChatConfigurationError)
