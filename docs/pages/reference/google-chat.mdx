@@ -5,18 +5,6 @@ description: Configure Centaur's signed Google Chat ingress, scoped agent permis
 
 # Google Chat
 
-:::warning[Verification remains incomplete]
-The repository's `docs/google-chat-parity-verification.md` records dated
-Workspace, Kind, and automated evidence. The August 17 release has live proof
-for signed named-space ingress, same-message rendering, representative scoped
-operations, files, and ETL. Other scenarios and a full rerun on one immutable
-release remain pending. Those records do not validate later source changes.
-The October 30 `docs/google-chat-functional-parity-evidence.md` separately records
-Chrome proof for the recent Stop, contextual reply, original-message reaction,
-DM administration and bot-restart behavior, with exact source/image identifiers
-and provider limits. The native cancellation wording release is tracked there.
-:::
-
 Centaur's Google Chat integration accepts signed Chat events, hands durable work
 to the shared session API, and delivers the final answer into the originating
 thread. Agent tools call the Rust API with a short-lived, principal-scoped JWT.
@@ -76,7 +64,7 @@ googlechatbot:
   ingressMode: chat_api_project
   projectNumber: "123456789012"
   signedRequestMaxAgeSeconds: 300
-  # Only workspace_addon + verified userIdToken can supply a user email.
+  # Checked against the email from a userIdToken or the directory lookup.
   allowedDomain: ""
   ingress:
     enabled: true
@@ -91,16 +79,18 @@ The bot verifies the selected mode's issuer, signature, audience, key set,
 signer identity where applicable, numeric `iat` and `exp`, and token age before
 processing the body. `allowedDomain` is an additional human-identity filter,
 not request authentication. Google Chat `User` resources contain no email, so
-only a separately verified Workspace Add-on `userIdToken` can satisfy a
-non-empty domain allowlist. Configuring `allowedDomain` for either Chat API mode
-therefore rejects every event by design.
+the email comes from a separately verified Workspace Add-on `userIdToken` or, in
+any ingress mode, from the directory lookup below. A non-empty `allowedDomain`
+rejects every event whose sender email cannot be resolved. The lookup covers
+messages only, so a card click or app command without a `userIdToken` is rejected.
 
 Google's request token does not bind the JSON body. Centaur therefore labels a
 space principal with a requester email only when it came from a verified
 Add-on `userIdToken` or the directory lookup below, passed the allowlist,
-matched the event user ID, and the 1:1 DM was confirmed with `spaces.get`. Legacy Chat API events create
-sessions without human email identity. Shared spaces and group chats do not
-inherit a requester's personal credentials.
+matched the event user ID, and the 1:1 DM was confirmed with `spaces.get`.
+Events whose sender email cannot be resolved create sessions without human email
+identity. Shared spaces and group chats do not inherit a requester's personal
+credentials.
 
 Each turn also binds the sender's own `gchat-user-<email>-<sha256[:12]>` principal as
 the requester, in DMs and group spaces alike, from the same verified and
@@ -112,25 +102,23 @@ without the space principal ever holding it. See
 Google does not attach `userIdToken` to the events of a standalone HTTP Chat
 app, whatever the Marketplace scopes say, and answering with
 `requesting_google_scopes` only makes Chat re-send the same event. The sender's
-email therefore comes from the Workspace directory: for a MESSAGE whose bearer
-verified as the add-on's service account, the bot resolves the sender's
-`users/<id>` with the Admin SDK (`directory/v1/users/<id>`) as
-`GOOGLECHATBOT_DIRECTORY_LOOKUP_USER` through domain-wide delegation with
+email therefore comes from the Workspace directory: for a MESSAGE with a
+verified Google bearer, in any ingress mode, and for each polled message, the
+bot resolves the sender's `users/<id>` with the Admin SDK
+(`directory/v1/users/<id>`) as `GOOGLECHATBOT_DIRECTORY_LOOKUP_USER` through
+domain-wide delegation with
 `https://www.googleapis.com/auth/admin.directory.user.readonly`. The id is
 Google's own claim inside a Google-signed request, which is why it is trusted;
-unsigned requests and other ingress modes never resolve. Answers are cached for
-a day. Unset the user and every event stays anonymous. Outcomes are counted in
+unsigned requests never resolve. Answers are cached for a day. Unset the user
+and every event stays anonymous. Outcomes are counted in
 `googlechatbot_sender_lookup_total`.
 
 That subject must hold the admin privilege to read users, and the service
 account's DWD client must be authorized for that scope. If either is missing,
-every lookup answers `outcome="unknown"` and every turn goes out anonymous —
-which routes no desktop and surfaces as a 403 from `cua.fort.dev`, not as an
-auth error. This call previously used People API `people.get` with
-`sources=READ_SOURCE_TYPE_PROFILE`, which reads only the *impersonated user's
-own* profile: it answered 200 with no `emailAddresses` for everyone else, so
-`GOOGLECHATBOT_DIRECTORY_LOOKUP_USER` was the only person who could ever be
-identified.
+every lookup is counted as `outcome="error"` and logs
+`googlechatbot_sender_lookup_failed`, and every turn goes out anonymous, which
+routes no desktop and surfaces as a 403 from the desktop gateway, not as an auth
+error.
 
 `requireSignedRequests: false` exists only for local fixture development. Do not
 use it as a production rollback switch.
@@ -212,23 +200,25 @@ the scopes above to one convenience account.
 - A mentioned follow-up from the person who started the running turn is
   appended to that run (steering); anyone else in a shared space is told the
   turn is still running.
-- `googlechatbot.proactivity` enables replies without a mention in exact
-  spaces only. A mention, or the app's own post in a thread, opts that thread
-  in until a stop. After a stop, only a new mention opts it back in. Because
-  Google does not push unmentioned messages to a Chat app, the bot polls
-  `spaces.messages.list` for the listed spaces under the admin-approved
-  `chat.app.messages.readonly` scope, then classifies each unmentioned message
-  with the OpenAI Decisions API before answering. Declines, classifier errors
-  and timeouts, threads no proactivity applies to, and messages seen while a
-  run is active stay silent. Enabling it requires the space list and
-  `OPENAI_API_KEY` (or `GOOGLECHATBOT_PROACTIVITY_OPENAI_API_KEY`).
+- `googlechatbot.proactivity` enables replies without a mention in exact spaces
+  only. A mention, or the app's own post in a thread, opts that thread in
+  until a stop; the app's posts do not opt in a thread it entered only
+  through an operator rule. After a stop, only a new mention opts it back in.
+  Because Google does not push unmentioned messages to a Chat app, the bot
+  polls `spaces.messages.list` for the listed spaces under the admin-approved
+  `chat.app.messages.readonly` scope, then classifies each unmentioned
+  message with the OpenAI Decisions API before answering. Declines,
+  classifier errors and timeouts, threads no proactivity applies to, and
+  messages seen while a run is active stay silent. Enabling it requires the
+  space list and `OPENAI_API_KEY` (or
+  `GOOGLECHATBOT_PROACTIVITY_OPENAI_API_KEY`).
 - Operator rules remove the need for a mention. `defaultRules` applies in
   every listed space, and `spaceRules.<SPACE_ID>` (the id without `spaces/`)
   replaces it in that space; an empty list turns rule matching off there. Each
   list holds at most 20 rules, each with a unique `name`, `when` criteria, and
   optional `context`. The bot replies to any unmentioned message in a listed
-  space that the classifier judges to meet a rule, in that message's thread;
-  once the bot has posted there, the thread counts as joined. Rules are checked
+  space that the classifier judges to meet a rule, in that message's thread.
+  That thread stays rule-only until someone mentions the bot. Rules are checked
   in order and the first match wins. When that match starts a turn, the agent
   is told which rule matched along with its `context`, once per rule per
   thread. A stop silences rule matches in its thread until the next mention.
@@ -262,17 +252,16 @@ the scopes above to one convenience account.
 - A complete serialized Google `Message` is capped at 32,000 UTF-8 bytes.
   Longer answers are split losslessly into ordered, retry-safe messages.
 - Ordinary answers use Chat text formatting. Standalone images use Cards v2
-  unless the requester asks for plain text; a Console link may add a small
-  card. Cards contain at most 100 widgets and no empty sections. The first
-  final part PATCHes `text` and `cardsV2` onto the thinking acknowledgement.
-  Replacement and overflow parts use stable client IDs. Card creates include
-  `fallbackText`; the in-place PATCH omits that create-only field.
+  unless the requester asks for plain text; response metadata or a persona
+  notice may add a small card. Cards contain at most 100 widgets and no empty
+  sections. The first final part PATCHes `text` and `cardsV2` onto the
+  thinking acknowledgement. Replacement and overflow parts use stable client
+  IDs. Card creates include `fallbackText`; the in-place PATCH omits that
+  create-only field.
 - Every write threads: `message.thread.name` plus
   `messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD`. Google shipped
   in-line threading to DMs and group DMs on 2025-11-05, and `spaces.get` on a
-  1:1 bot DM reports `spaceThreadingState: THREADED_MESSAGES`. Verified live on
-  2026-08-19: a threaded create in a real DM succeeded and returned
-  `threadReply: true`.
+  1:1 bot DM reports `spaceThreadingState: THREADED_MESSAGES`.
 - Drive downloads validate metadata, size, and downloadable capability. Missing
   optional access produces a metadata-only part rather than leaking a signed
   URL. Google-native Docs/Sheets/Slides/Drawings/Apps Script use documented
@@ -353,7 +342,6 @@ pnpm --filter googlechatbot run smoke
 ./.github/scripts/run-tool-tests.sh
 helm lint contrib/chart
 scripts/verify-google-chat-network-policy.sh
-scripts/verify-google-chat-parity-ledger.sh
 ```
 
 Then run the live matrix in a dedicated non-production Workspace and Kind

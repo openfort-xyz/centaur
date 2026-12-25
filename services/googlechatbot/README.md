@@ -4,10 +4,6 @@ Google Chat ingress and private Google API client for Centaur. It verifies Chat
 events, durably hands agent turns to api-rs, and replaces one thinking message
 with the canonical final answer.
 
-The [functional parity evidence](../../docs/google-chat-functional-parity-evidence.md)
-records the October 30 source, image checks, Chrome live results and remaining
-provider or rollout limits.
-
 Google Chat has no `@chat-adapter/*` transport, so this service owns the Chat
 wire formats and REST calls. It still uses the shared Chat SDK Postgres state
 adapter for durable dedupe, thread state, leases, and render obligations.
@@ -35,10 +31,10 @@ carrying a Stop button, applies bounded status edits while SSE is open (each
 edit re-sends the button, because `updateMask=text,cardsV2` would otherwise
 strip it), then PATCHes the final answer onto that acknowledgement, which
 removes the button. Ordinary answers use Chat text formatting; standalone
-images use `cardsV2`, and a Console link may add a small card. Only overflow
-or a definitively missing acknowledgement uses a stable create. A Postgres-backed
-recovery sweep leases unfinished obligations after disconnects or restarts and
-delivers one canonical final answer.
+images use `cardsV2`, and response metadata or a persona notice may add a small
+card. Only overflow or a definitively missing acknowledgement uses a stable
+create. A Postgres-backed recovery sweep leases unfinished obligations after
+disconnects or restarts and delivers one canonical final answer.
 
 ## Stop, steering, and serialization
 
@@ -119,8 +115,7 @@ other spaces keep their reactions.
 
 The initial `--persona <id>` selection is pinned by api-rs for the session;
 later persona flags do not replace it. An unavailable requested persona produces
-a fallback notice. The Console chat UI was removed upstream, so Helm no longer supplies
-Console session links. Response metadata still renders independently.
+a fallback notice. Response metadata still renders independently.
 
 ## Configuration
 
@@ -139,13 +134,14 @@ See `.env.example` and the `googlechatbot` Helm values. Important settings:
 | `GOOGLECHATBOT_ADDON_SERVICE_ACCOUNT_EMAIL` / `GOOGLECHATBOT_ADDON_OAUTH_CLIENT_ID` | Exact Add-on signer and optional verified human-token audience. |
 | `GOOGLECHATBOT_SIGNED_REQUEST_MAX_AGE_SECONDS` | Maximum age of an otherwise valid signed token; defaults to 300 seconds. |
 | `GOOGLECHATBOT_ALLOWED_DOMAIN` | Additional comma/space-separated sender-domain filter. Empty is not an authentication control. |
+| `GOOGLECHATBOT_DIRECTORY_LOOKUP_USER` | DWD subject for the Workspace directory lookup that turns a sender's `users/<id>` into their email; empty leaves senders without a `userIdToken` anonymous. |
 | `GOOGLECHATBOT_UPLOAD_USER` | Dedicated DWD upload subject; empty fails closed. |
 | `GOOGLECHATBOT_REACTION_READ_USER` | Dedicated DWD reaction-read subject; empty fails closed. |
 | `GOOGLECHATBOT_REACTION_ACTOR_USER` | DWD subject that writes the turn-start reaction (`chat.messages.reactions`); empty disables reactions. Never shares the read-only subject. |
 | `GOOGLECHATBOT_ACK_REACTION` | Unicode emoji for the turn-start reaction; default 👀. |
 | `GOOGLECHATBOT_PROACTIVITY_ENABLED` | Contextual replies in exact spaces; default `false`. |
 | `GOOGLECHATBOT_PROACTIVITY_SPACES` | Comma-separated `spaces/<id>` names; required when enabled. There is no all-spaces mode. |
-| `GOOGLECHATBOT_PROACTIVITY_CLASSIFIER` / `GOOGLECHATBOT_PROACTIVITY_MODEL` | `openai` on `gpt-6-luna` by default. |
+| `GOOGLECHATBOT_PROACTIVITY_MODEL` | OpenAI Decisions API model; default `gpt-6-luna`. |
 | `GOOGLECHATBOT_PROACTIVITY_OPENAI_API_KEY` | Classifier key; falls back to `OPENAI_API_KEY`. Required when enabled. |
 | `GOOGLECHATBOT_PROACTIVITY_TIMEOUT_MS` / `GOOGLECHATBOT_PROACTIVITY_POLL_INTERVAL_MS` | Decision deadline (default 2 s) and poll interval (default 5 s). |
 | `GOOGLECHATBOT_PROACTIVITY_RULE_COOLDOWN_MS` | Window in which a repeat of an app alert a rule already investigated starts no turn; default 6 h. |
@@ -163,8 +159,9 @@ See `.env.example` and the `googlechatbot` Helm values. Important settings:
 
 Signed requests are on by default. `GOOGLECHATBOT_REQUIRE_SIGNED_REQUESTS=false`
 is a local-development escape hatch, not a production rollback mechanism.
-`GOOGLECHATBOT_ALLOWED_DOMAIN` can be satisfied only by a verified Workspace
-Add-on `userIdToken`; official Chat API `User` resources expose no email.
+`GOOGLECHATBOT_ALLOWED_DOMAIN` needs a sender email from a verified Workspace
+Add-on `userIdToken` or the directory lookup; official Chat API `User`
+resources expose no email.
 
 ## OAuth scopes and delegated subjects
 
@@ -181,6 +178,7 @@ Operations that reject app auth use independent DWD subjects:
 | `GOOGLECHATBOT_REACTION_READ_USER` | `chat.messages.reactions.readonly` |
 | `GOOGLECHATBOT_REACTION_ACTOR_USER` | `chat.messages.reactions` (create and delete the turn-start reaction) |
 | `GOOGLECHATBOT_DRIVE_DOWNLOAD_USER` | `drive.readonly` |
+| `GOOGLECHATBOT_DIRECTORY_LOOKUP_USER` | `admin.directory.user.readonly` (needs the admin privilege to read users) |
 
 Uploads are authored by the impersonated upload user, not the Chat app. Keep
 the subjects separate so each delegated capability is independently revocable.
@@ -219,7 +217,7 @@ limits. Google-native exports use documented MIME/extension pairs and report
 Drive's separate 10 MB `files.export` ceiling distinctly; Google Vids remain
 metadata-only because they require the long-running `files.download` method.
 Other Drive access failures become metadata-only parts. The proxy download
-ceiling is 100 MiB; the agent CLI defaults to 10 MiB and refuses overwrite.
+ceiling is 100 MiB.
 
 ## Health and metrics
 
@@ -245,16 +243,6 @@ answers late never stretches ownership past the row's real expiry; an expired
 owner cannot renew or release a successor's lease and stops mutating once it
 loses ownership. Sweeps launch up to eight obligations in the background so one
 hung stream cannot block the backlog.
-
-### Rolling out the lock-based leases
-
-Earlier releases leased a whole thread through a cache entry; this release
-leases each obligation through the locks table, and the two schemes do not
-see each other. The chart deploys googlechatbot with `updateStrategy:
-Recreate` so an old and a new replica never drive the same obligation during
-the first rollout; legacy obligations are ordinary work records and are
-recovered by the new process. `RollingUpdate` is safe again once every running
-replica uses this scheme.
 
 ## Named bots
 
@@ -321,8 +309,3 @@ Google/session endpoints. It does not replace the required live Workspace or
 Kind verification scripts. See
 [`docs/pages/reference/google-chat.mdx`](../../docs/pages/reference/google-chat.mdx)
 and [`docs/google-chat-parity-verification.md`](../../docs/google-chat-parity-verification.md).
-
-The ledger records dated Workspace and Kind evidence. It still leaves auth-mode,
-action/form, deletion, large-file, Console browser, quota, RLS, retention, and
-same-release checks incomplete. Earlier successful runs do not validate later
-changes; do not claim complete parity from this local suite.

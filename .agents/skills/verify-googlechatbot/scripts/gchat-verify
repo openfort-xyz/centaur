@@ -233,7 +233,6 @@ cmd_down() {
     pg_ctl -D "$RUN_DIR/pg" -m fast -w stop >/dev/null
     echo "stopped postgres on $PG_PORT"
   fi
-  mkdir -p "$EVIDENCE_DIR"
   cp "$RUN_DIR/bot.log" "$EVIDENCE_DIR/final.bot.log"
   cp "$RUN_DIR/postgres.log" "$EVIDENCE_DIR/final.postgres.log"
   trash "$RUN_DIR"
