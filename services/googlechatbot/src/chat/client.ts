@@ -241,13 +241,30 @@ export class ChatEdgeClient {
     const cached = this.senderEmails.get(id)
     if (cached && this.now() < cached.expiry) return cached.email
 
+    // One deadline for the token exchange, retries, and Retry-After waits together.
+    const timeoutMs = Math.min(this.apiTimeoutMs, SENDER_LOOKUP_TIMEOUT_MS)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`Admin SDK user lookup timed out after ${timeoutMs}ms`)),
+        timeoutMs
+      )
+    })
+    try {
+      return await Promise.race([this.readDirectoryEmail(id), deadline])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  private async readDirectoryEmail(id: string): Promise<string | null> {
     const token = await this.getDirectoryReadToken()
     if (!token) return null
     const url = `${ADMIN_DIRECTORY_API_BASE}/users/${id}?projection=basic`
     const response = await fetchWithRetry(url, {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` }
-    }, Math.min(this.apiTimeoutMs, SENDER_LOOKUP_TIMEOUT_MS), 'rate-limit-only')
+    }, SENDER_LOOKUP_TIMEOUT_MS, 'rate-limit-only')
     const text = await boundedResponseText(
       response,
       MAX_JSON_RESPONSE_BYTES,

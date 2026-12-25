@@ -1462,6 +1462,24 @@ describe('ChatEdgeClient sender email lookup', () => {
     expect(fetched).toBe(2)
   })
 
+  test.each(['a hanging token exchange', 'a long Retry-After'])('gives up in time on %s', async cause => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (cause === 'a hanging token exchange') return new Promise<Response>(() => undefined)
+      return String(input).includes('oauth2.googleapis.com/token')
+        ? Response.json({ access_token: 'directory-token', expires_in: 3600 })
+        : new Response('slow down', { status: 429, headers: { 'retry-after': '30' } })
+    }) as unknown as typeof fetch
+    const client = await lookupClient({
+      GOOGLECHATBOT_DIRECTORY_LOOKUP_USER: 'reader@example.com',
+      GOOGLECHATBOT_CHAT_API_TIMEOUT_MS: '100'
+    })
+    const outcome = await Promise.race([
+      client.lookupSenderEmail('users/1').catch((error: Error) => error.message),
+      Bun.sleep(1_000).then(() => 'still waiting')
+    ])
+    expect(outcome).toBe('Admin SDK user lookup timed out after 100ms')
+  })
+
   test('surfaces other Admin SDK failures to the caller', async () => {
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       if (String(input).includes('oauth2.googleapis.com/token')) {
