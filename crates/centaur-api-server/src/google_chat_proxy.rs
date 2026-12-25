@@ -200,11 +200,14 @@ pub(crate) async fn schedule_space_names(
         return Ok(BTreeMap::new());
     }
     let allowed: BTreeSet<_> = spaces.iter().cloned().collect();
-    let page = chat_spaces_page(&allowed, &PageQuery::default()).await?;
-    Ok(page
-        .spaces
-        .iter()
-        .filter_map(|space| {
+    let mut names = BTreeMap::new();
+    let mut query = PageQuery {
+        page_size: Some(1000),
+        ..PageQuery::default()
+    };
+    loop {
+        let page = chat_spaces_page(&allowed, &query).await?;
+        names.extend(page.spaces.iter().filter_map(|space| {
             Some((
                 space.get("name")?.as_str()?.to_owned(),
                 space
@@ -213,8 +216,12 @@ pub(crate) async fn schedule_space_names(
                     .filter(|name| !name.is_empty())?
                     .to_owned(),
             ))
-        })
-        .collect())
+        }));
+        if page.next_page_token.is_none() || names.len() == allowed.len() {
+            return Ok(names);
+        }
+        query.page_token = page.next_page_token;
+    }
 }
 
 async fn get_space(headers: HeaderMap, Path(space_id): Path<String>) -> Result<Response, ApiError> {
@@ -1577,6 +1584,39 @@ mod tests {
         )
         .await;
         assert_eq!(timeout.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn schedule_space_names_come_from_every_page() {
+        let _lock = ENV_LOCK.lock().await;
+        let upstream = Router::new().fallback(any(|uri: Uri| async move {
+            let second_page = uri
+                .query()
+                .is_some_and(|query| query.contains("page_token=next"));
+            if second_page {
+                Json(json!({"spaces": [{"name": "spaces/B", "displayName": "Beta"}]}))
+            } else {
+                Json(json!({
+                    "spaces": [{"name": "spaces/A", "displayName": "Alpha"}],
+                    "nextPageToken": "next",
+                }))
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let _env = EnvGuard::set(&[
+            ("GOOGLECHATBOT_INTERNAL_URL", &format!("http://{address}")),
+            ("GOOGLECHATBOT_INTERNAL_API_KEY", "internal-test-key"),
+        ]);
+        let spaces = ["spaces/A".to_owned(), "spaces/B".to_owned()];
+        assert_eq!(
+            schedule_space_names(&spaces).await.unwrap(),
+            BTreeMap::from([
+                ("spaces/A".to_owned(), "Alpha".to_owned()),
+                ("spaces/B".to_owned(), "Beta".to_owned()),
+            ])
+        );
     }
 
     #[tokio::test]
