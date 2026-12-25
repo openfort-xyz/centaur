@@ -197,13 +197,12 @@ describe('createOpenAiMessageOverridesStrategy', () => {
       }) as unknown as typeof fetch,
       model: 'gpt-6-luna'
     })
-    for (const text of ['please solve the terraform example', 'can you summarize this thread?']) {
+    for (const text of ['please solve the terraform example', 'can you summarize this thread?', 'errors rose 5.5% on v1.5.4']) {
       expect(await strategy(text)).toEqual({ cleanedText: text })
     }
-    for (const text of ['use Opus-4.7 for this', 'try gpt5', 'use hermes for this']) {
-      await strategy(text)
-    }
-    expect(requested).toEqual(['use Opus-4.7 for this', 'try gpt5', 'use hermes for this'])
+    const selections = ['use Opus-4.7 for this', 'try gpt5', 'use hermes for this', 'switch to 5.5 pro', 'use 5.4 mini']
+    for (const text of selections) await strategy(text)
+    expect(requested).toEqual(selections)
   })
 
   test('allows the Decisions API to select hermes from natural language', async () => {

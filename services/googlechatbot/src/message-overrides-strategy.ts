@@ -30,9 +30,10 @@ const INSTRUCTIONS = [
 // Only messages that mention a model name or selection term can ask for an
 // override, so other messages skip the classifier and its latency. The letter
 // lookarounds keep version suffixes ("gpt5", "opus-4.7") and plurals matching
-// while ignoring longer words such as "solve" or "terraform".
+// while ignoring longer words such as "solve" or "terraform". The bare versions
+// are the ones MODEL_CHOICES accepts without a family name ("5.5 pro").
 const SELECTOR_TERM_PATTERN =
-  /(?<![a-z])(?:claude|claudecode|codex|amp|nanocode|hermes|pi|omp|opus|sonnet|haiku|fable|gpt|astra|sol|luna|terra|model|harness|provider|reasoning|effort|mode|bedrock|openrouter|think|thinking)(?:s|es)?(?![a-z])/i
+  /(?<![a-z])(?:claude|claudecode|codex|amp|nanocode|hermes|pi|omp|opus|sonnet|haiku|fable|gpt|astra|sol|luna|terra|model|harness|provider|reasoning|effort|mode|bedrock|openrouter|think|thinking)(?:s|es)?(?![a-z])|(?<![\d.])5\.[45](?!\.?\d|%)/i
 
 type Choice = { description?: string; value: string }
 
