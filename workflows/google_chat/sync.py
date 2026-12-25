@@ -1134,9 +1134,11 @@ async def _sync_space(
     checkpoint_watermark: dt.datetime | None = None
     if checkpoint and checkpoint.get("watermark_time"):
         checkpoint_watermark = checkpoint["watermark_time"].astimezone(dt.timezone.utc)
-    stored_token = str((checkpoint or {}).get("continuation_token") or "")
-    stored_filter = str((checkpoint or {}).get("continuation_filter") or "")
-    continuation_started_at = (checkpoint or {}).get("continuation_started_at")
+    # A manual `since` starts its own scan, whatever an earlier run left unfinished.
+    continuation = {} if explicit_since else checkpoint or {}
+    stored_token = str(continuation.get("continuation_token") or "")
+    stored_filter = str(continuation.get("continuation_filter") or "")
+    continuation_started_at = continuation.get("continuation_started_at")
     # Scheduled runs rescan history so old edits converge; createTime cannot
     # select messages edited after their creation. Explicit `since` remains a
     # bounded manual-backfill option. Expired messages are never read, or the

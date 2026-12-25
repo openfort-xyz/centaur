@@ -82,7 +82,7 @@ the watermark past unread history.
 
 Scheduled runs deliberately rescan all history so old messages edited later
 converge; Chat has no `updateTime` list filter. Explicit manual `since` runs
-use a bounded create-time filter. When retention is on, no run reads messages
+use a bounded create-time filter and replace a stored continuation. When retention is on, no run reads messages
 older than `GOOGLE_CHAT_RETENTION_DAYS`, so a sync does not restore what
 retention deleted. Every message
 scan requests the official `showDeleted=true` option. Tombstones contain no

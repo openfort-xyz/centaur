@@ -653,6 +653,17 @@ def test_bounded_sync_persists_and_resumes_page_continuation():
     assert second_client.calls[0]["filter"] is None
     assert second_pool.continuation_token == ""
 
+    since_client = FakeChatClient(pages)
+    _run_sync(
+        ResumePool(),
+        since_client,
+        {"messages_seen": 0, "messages_upserted": 0},
+        max_pages=1,
+        explicit_since=created,
+    )
+    assert since_client.calls[0]["page_token"] is None
+    assert since_client.calls[0]["filter"] == 'createTime > "2026-06-01T09:59:00Z"'
+
 
 def test_dm_membership_failure_does_not_block_owner_scoped_sync():
     class BrokenMembers(FakeChatClient):
