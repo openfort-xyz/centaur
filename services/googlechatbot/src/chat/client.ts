@@ -530,11 +530,12 @@ export class ChatEdgeClient {
     readerSubject?: string
   ): Promise<GoogleChatMessage> {
     const owner = await this.ownedMessageCredential(spaceName, messageName, readerSubject)
+    // The mask strips cards that are not re-sent, so name them only when they
+    // are, or when the cards are the whole message being replaced.
+    const replacesCards = owner.kind === 'app' && Boolean(update.cardsV2 || owner.cardOnly)
     return this.request(
       'PATCH',
-      `${messageName}?updateMask=${encodeURIComponent(
-        owner.kind === 'app' ? 'text,cardsV2' : 'text'
-      )}`,
+      `${messageName}?updateMask=${encodeURIComponent(replacesCards ? 'text,cardsV2' : 'text')}`,
       update,
       { token: owner.token }
     )
@@ -553,7 +554,7 @@ export class ChatEdgeClient {
     spaceName: string,
     messageName: string,
     readerSubject?: string
-  ): Promise<{ kind: 'app' | 'delegated'; token: string }> {
+  ): Promise<{ kind: 'app'; token: string; cardOnly: boolean } | { kind: 'delegated'; token: string }> {
     const botToken = await this.getAccessToken()
     if (!botToken) throw new ChatOwnershipError('Google Chat app credentials are not configured')
     const message = await this.request<ChatListMessage>('GET', messageName, undefined, {
@@ -565,7 +566,7 @@ export class ChatEdgeClient {
     })
     const botUserName = await this.getBotUserName(spaceName, readerSubject).catch(() => undefined)
     if (botUserName && message?.sender?.name === botUserName) {
-      return { kind: 'app', token: botToken }
+      return { kind: 'app', token: botToken, cardOnly: isCardOnly(message) }
     }
 
     if (botUserName && !message && readerSubject) {
@@ -576,7 +577,7 @@ export class ChatEdgeClient {
           })
         : null
       if (readerView?.sender?.name === botUserName) {
-        return { kind: 'app', token: botToken }
+        return { kind: 'app', token: botToken, cardOnly: isCardOnly(readerView) }
       }
     }
 
@@ -1194,6 +1195,10 @@ function generatedMessageId(): string {
 
 function centaurGeneratedMessage(clientAssignedMessageId: string | undefined): boolean {
   return Boolean(clientAssignedMessageId?.match(/^client-centaur-[A-Za-z0-9._-]+$/))
+}
+
+function isCardOnly(message: ChatListMessage): boolean {
+  return !message.text?.trim() && Boolean(message.cardsV2?.length)
 }
 
 function canonicalBotName(membership: ChatMembership | null): string | undefined {

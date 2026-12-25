@@ -118,6 +118,27 @@ describe('ChatEdgeClient owned message mutation', () => {
     expect(mutations).toEqual(['Bearer bot-token'])
   })
 
+  test.each([
+    ['keeps the card beside a text', { text: 'answer', cardsV2: [{ cardId: 'c' }] }, 'text'],
+    ['replaces a card-only message', { cardsV2: [{ cardId: 'c' }] }, 'text,cardsV2']
+  ] as const)('a text edit %s', async (_case, stored, mask) => {
+    const masks: Array<string | null> = []
+    const client = await configuredClient((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      if (url.hostname === 'oauth2.googleapis.com') {
+        return Response.json({ access_token: 'bot-token', expires_in: 3600 })
+      }
+      if (url.pathname.endsWith('/members/app')) {
+        return Response.json({ member: { name: 'users/123', type: 'BOT' } })
+      }
+      if (init?.method === 'PATCH') masks.push(url.searchParams.get('updateMask'))
+      return Response.json({ sender: { name: 'users/123', type: 'BOT' }, ...stored })
+    }) as typeof fetch)
+
+    await client.updateOwnedMessage('spaces/A', 'spaces/A/messages/M1', { text: 'changed' })
+    expect(masks).toEqual([mask])
+  })
+
   test('uses a trusted delegated reader when app auth does not resolve members/app', async () => {
     const mutations: string[] = []
     const client = await configuredClient((async (input: RequestInfo | URL, init?: RequestInit) => {
