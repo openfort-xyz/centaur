@@ -448,8 +448,6 @@ describe('resolveIdentityEmission', () => {
     expect(verifiedClaim('   ')).toEqual({ emit: false, reason: 'no_email' })
     expect(verifiedClaim('ada')).toEqual({ emit: false, reason: 'no_email' })
     expect(verifiedClaim('@openfort.xyz')).toEqual({ emit: false, reason: 'no_email' })
-    // Multiple '@' is not an address we grant credentials from, even though the
-    // 403 path's looser split() would read a domain out of it.
     expect(verifiedClaim('ada@evil.example@openfort.xyz')).toEqual({
       emit: false,
       reason: 'no_email'

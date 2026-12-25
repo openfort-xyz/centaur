@@ -4,10 +4,7 @@
 import type { KeyResolver } from './token'
 
 export function base64url(input: Uint8Array | string): string {
-  const bytes = typeof input === 'string' ? new TextEncoder().encode(input) : input
-  let binary = ''
-  for (const b of bytes) binary += String.fromCharCode(b)
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+  return Buffer.from(typeof input === 'string' ? new TextEncoder().encode(input) : input).toString('base64url')
 }
 
 export async function generateRsaKeyPair(): Promise<CryptoKeyPair> {
