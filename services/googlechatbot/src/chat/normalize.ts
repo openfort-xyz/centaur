@@ -127,7 +127,8 @@ export async function normalizeChatEnvelope(
 
   // Only download files for a message that starts a run. Google's request token
   // does not cover the body, so a forged envelope with a big `attachment` array
-  // would otherwise fan out to that many authenticated media fetches.
+  // would otherwise fan out to that many authenticated media fetches. The files
+  // of an unmentioned message wait until proactivity accepts it.
   const threadField = envelope.thread || message.thread
   const threadName = threadField?.name
   const acceptedFollowUp = Boolean(
@@ -137,9 +138,7 @@ export async function normalizeChatEnvelope(
       && THREAD_NAME_PATTERN.test(threadName)
   )
   if (isMention || acceptedFollowUp) {
-    for (const attachment of (message.attachment ?? []).slice(0, MAX_ATTACHMENTS_PER_MESSAGE)) {
-      parts.push(await toAttachmentPart(attachment, client, spaceName))
-    }
+    parts.push(...await attachmentParts(message, client, spaceName))
   }
 
   const threadKey = buildThreadKey(spaceName, threadName ?? message.name, opts.botSlug)
@@ -162,6 +161,19 @@ export async function normalizeChatEnvelope(
         : {})
     }
   }
+}
+
+/** The files of a message that starts a run, bounded per message. */
+export async function attachmentParts(
+  message: NonNullable<GoogleChatEnvelope['message']>,
+  client: ChatAttachmentDownloader | undefined,
+  spaceName: string
+): Promise<NormalizedBinaryPart[]> {
+  const parts: NormalizedBinaryPart[] = []
+  for (const attachment of (message.attachment ?? []).slice(0, MAX_ATTACHMENTS_PER_MESSAGE)) {
+    parts.push(await toAttachmentPart(attachment, client, spaceName))
+  }
+  return parts
 }
 
 /**

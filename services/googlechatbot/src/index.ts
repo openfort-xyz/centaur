@@ -6,6 +6,7 @@ import { stopCardAction, type AppConfig } from './config'
 import { ChatApiError, ChatEdgeClient, ChatOwnershipError } from './chat/client'
 import { EventDeduper, chatDedupKey } from './chat/dedup'
 import {
+  attachmentParts,
   buildThreadKey,
   collectThreadHistory,
   isThreadReply,
@@ -1103,7 +1104,7 @@ export async function processWorkObligation(
     }
     if (!work.event && work.envelope) {
       work.event = await normalizeChatEnvelope(work.envelope, client, {
-        acceptFollowUpAttachments: config.GOOGLECHATBOT_FOLLOW_UP_THREADS,
+        acceptFollowUpAttachments: config.GOOGLECHATBOT_FOLLOW_UP_THREADS && !work.appSender,
         botSlug: config.GOOGLECHATBOT_BOT_SLUG,
         ...(work.appSender ? { acceptAppSender: true } : {})
       }) ?? undefined
@@ -1136,6 +1137,10 @@ export async function processWorkObligation(
       }
       work.proactive = true
       if (accepted.rule) work.proactiveRule = accepted.rule.name
+      // Normalization skipped the files of this unmentioned message.
+      if (work.envelope?.message) {
+        event.parts.push(...await attachmentParts(work.envelope.message, client, event.space_name))
+      }
       await persistWork(state, work)
     } else if (work.proactive && !work.ackMessageName && !proactivePermitted(
       runtime, (await state.get<GoogleChatThreadState>(threadStateKey(event.thread_key))) ?? {}, event, work
