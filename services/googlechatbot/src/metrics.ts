@@ -1,7 +1,5 @@
 // Lightweight, dependency-free counters exposed at /metrics in Prometheus text
-// format. Mirrors the observability slackbotv2 gets from its metrics module, so
-// Google Chat runs are no longer a blind spot (webhook outcomes, run results,
-// and stream resumes).
+// format.
 
 type Labels = Record<string, string>
 
@@ -59,13 +57,12 @@ const GAUGES: CounterSpec[] = [
 
 const values = new Map<string, number>()
 
-export function setGauge(name: string, value: number, labels: Labels = {}): void {
-  values.set(key(name, labels), value)
+export function setGauge(name: string, value: number): void {
+  values.set(name, value)
 }
 
-export function addGauge(name: string, by: number, labels: Labels = {}): void {
-  const k = key(name, labels)
-  values.set(k, Math.max(0, (values.get(k) ?? 0) + by))
+export function addGauge(name: string, by: number): void {
+  values.set(name, Math.max(0, (values.get(name) ?? 0) + by))
 }
 
 function renderMetric(lines: string[], metric: CounterSpec, type: 'counter' | 'gauge'): void {
@@ -93,12 +90,11 @@ function escapeLabel(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, ' ')
 }
 
-export function incr(name: string, labels: Labels = {}, by = 1): void {
+export function incr(name: string, labels: Labels = {}): void {
   const k = key(name, labels)
-  values.set(k, (values.get(k) ?? 0) + by)
+  values.set(k, (values.get(k) ?? 0) + 1)
 }
 
-/** Render the current counters in Prometheus exposition format. */
 export function renderMetrics(): string {
   const lines: string[] = []
   for (const counter of COUNTERS) renderMetric(lines, counter, 'counter')
