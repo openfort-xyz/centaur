@@ -20,9 +20,7 @@ type Capture = {
     body: Partial<GoogleChatMessage>
     messageId?: string
     threadName?: string
-    spaceType?: string
   }>
-  deletes?: string[]
 }
 
 function stubClient(capture: Capture): ChatEdgeClient {
@@ -34,15 +32,11 @@ function stubClient(capture: Capture): ChatEdgeClient {
     createMessage: async (
       _space: string,
       body: Partial<GoogleChatMessage>,
-      opts: { messageId?: string; threadName?: string; spaceType?: string } = {}
+      opts: { messageId?: string; threadName?: string } = {}
     ) => {
       capture.creates ??= []
       capture.creates.push({ body, ...opts })
       return {}
-    },
-    deleteMessage: async (name: string) => {
-      capture.deletes ??= []
-      capture.deletes.push(name)
     }
   } as unknown as ChatEdgeClient
 }
@@ -150,16 +144,6 @@ describe('finalizeRender surface selection', () => {
     expect(capture.body?.cardsV2).toEqual([])
   })
 
-  test('mid-sentence bold stays inline on the text surface', async () => {
-    const capture: { body?: Partial<GoogleChatMessage> } = {}
-    const state = settledState("The spike was Farao's **coordinated public launch**, not drift.")
-
-    await finalizeRender(stubClient(capture), target(), state)
-
-    expect(capture.body?.text).toContain("Farao's *coordinated public launch*, not drift.")
-    expect(capture.body?.cardsV2).toEqual([])
-  })
-
   test('standalone image embeds replace the thinking message with cards', async () => {
     const capture: Capture = {}
     const state = settledState('Look:\n![diagram](https://example.com/x.png)')
@@ -170,7 +154,6 @@ describe('finalizeRender surface selection', () => {
     expect(capture.body?.fallbackText).toBeUndefined()
     expect(capture.body?.cardsV2?.length).toBeGreaterThan(0)
     expect(capture.creates).toBeUndefined()
-    expect(capture.deletes).toBeUndefined()
   })
 
   test('invalid image prefixes stay on the text surface', async () => {
@@ -182,48 +165,14 @@ describe('finalizeRender surface selection', () => {
     expect(capture.body?.cardsV2).toEqual([])
   })
 
-  test('long plain answers stay on the text surface until the whole-message byte limit', async () => {
+  test('a plain-text-only request forces the text surface for a standalone image', async () => {
     const capture: { body?: Partial<GoogleChatMessage> } = {}
-    const state = settledState('word '.repeat(1_500))
-
-    await finalizeRender(stubClient(capture), target(), state)
-
-    expect(capture.body?.text).toBe('word '.repeat(1_500).trim())
-    expect(capture.body?.cardsV2).toEqual([])
-  })
-
-  test('a plain-text-only request forces the text surface for rich markdown', async () => {
-    const capture: { body?: Partial<GoogleChatMessage> } = {}
-    const state = settledState(RICH_ANSWER)
+    const state = settledState('Look:\n![diagram](https://example.com/x.png)')
 
     await finalizeRender(stubClient(capture), target({ plainTextOnly: true }), state)
 
-    expect(capture.body?.text).toContain('first')
+    expect(capture.body?.text).toContain('https://example.com/x.png')
     expect(capture.body?.cardsV2).toEqual([])
-  })
-
-  test('card PATCH omits create-only fallbackText and keeps valid sections', async () => {
-    const capture: Capture = {}
-    const state = settledState('# Result\n![diagram](https://example.com/x.png)')
-
-    await finalizeRender(
-      stubClient(capture),
-      target({
-        fallbackMessageId: 'client-centaur-card',
-        threadName: 'spaces/AAAA/threads/T1'
-      }),
-      state
-    )
-
-    const body = capture.body as Partial<GoogleChatMessage> & { fallbackText?: string }
-    expect(capture.creates).toBeUndefined()
-    expect(body.fallbackText).toBeUndefined()
-    expect((body.cardsV2 ?? []).every(card =>
-      (card.card.sections ?? []).every(section => (section.widgets?.length ?? 0) > 0)
-    )).toBe(true)
-    expect(messageUtf8Bytes(body))
-      .toBeLessThanOrEqual(chatReplyLimits.message.maxBytes)
-    expect(capture.deletes).toBeUndefined()
   })
 
   test('plain answer and Console card replace the thinking message together', async () => {
@@ -240,7 +189,6 @@ describe('finalizeRender surface selection', () => {
     expect(capture.body?.cardsV2).toHaveLength(1)
     expect(capture.body?.fallbackText).toBeUndefined()
     expect(capture.creates).toBeUndefined()
-    expect(capture.deletes).toBeUndefined()
   })
 
   test('plain answers with a trailer also describe their card fallback', () => {

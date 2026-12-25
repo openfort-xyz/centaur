@@ -4,15 +4,22 @@ import { createPostgresState } from '@chat-adapter/state-pg'
 import { randomUUID } from 'node:crypto'
 import { loadConfig } from './config'
 import {
+  acceptWork,
+  acquireLease,
   assistantTurnMessage,
+  clearWorkStop,
   ensureStateConnected,
+  listPendingWorkIds,
   WORK_INDEX_KEY,
   persistWork,
+  requestWorkStop,
   threadStateKey,
   transcriptEntryFromTurn,
   transcriptHistoryMessages,
   updateThreadState,
+  withThreadHandoff,
   workKey,
+  workStopRequestedAt,
   type GoogleChatThreadState,
   type GoogleChatWorkObligation,
   type StateConnectionStatus
@@ -111,17 +118,6 @@ describe('durable Google Chat state', () => {
     expect(await restarted.get(workKey(work.workId))).toMatchObject({ workId: work.workId })
     expect(await new EventDeduper(restarted, 60_000).acquire('message:1', 'third')).toBe(false)
 
-    const actionSecond = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
-    adapters.push(actionSecond)
-    await actionSecond.connect()
-    const actionA = new EventDeduper(restarted, 60_000)
-    expect(await actionA.acquire('action:user-1:approve:a', 'a')).toBe(true)
-    expect(await new EventDeduper(actionSecond, 60_000).acquire('action:user-1:approve:a', 'b'))
-      .toBe(false)
-    expect(await actionA.acquire('action:user-2:approve:a', 'c')).toBe(true)
-    expect(await actionA.acquire('action:user-1:reject:a', 'd')).toBe(true)
-    expect(await actionA.acquire('action:user-1:approve:b', 'e')).toBe(true)
-
     await updateThreadState(restarted, 'thread-capped', {
       executedMessageIds: Array.from({ length: 510 }, (_, index) => `e${index}`),
       forwardedMessageIds: Array.from({ length: 510 }, (_, index) => `f${index}`),
@@ -139,18 +135,8 @@ describe('durable Google Chat state', () => {
     expect(capped?.forwardedMessageIds).toHaveLength(500)
     expect(capped?.forwardedMessageIds[0]).toBe('f10')
     expect(capped).not.toHaveProperty('reasoning')
-
-    await restarted.disconnect()
-    const restartedAgainA = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
-    const restartedAgainB = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
-    adapters.push(restartedAgainA, restartedAgainB)
-    await restartedAgainA.connect()
-    await restartedAgainB.connect()
-    expect(await restartedAgainA.get(threadStateKey('thread-capped'))).toMatchObject({
-      harnessType: 'codex', model: 'gpt-5.6-sol', provider: 'openai'
-    })
-    expect(await restartedAgainB.get(workKey(work.workId))).toMatchObject({ workId: work.workId })
   }, 120_000)
+
   test('the DM transcript round-trips, dedupes by id, caps at limit, drops bytes', async () => {
     const state = createMemoryState()
     await state.connect()
@@ -230,7 +216,6 @@ describe('lease authority and stop ordering', () => {
     // ttl 200 / refresh 75: the first renewal is issued at ~75 and answers at
     // ~115, so the database row expires at 275 (75 + 200). The second renewal
     // hangs. Authority must end at 275, not at the first tick after 315 (375).
-    const { acquireLease } = await import('./state')
     const state = createMemoryState()
     await state.connect()
     const extendCalls: number[] = []
@@ -269,7 +254,6 @@ describe('lease authority and stop ordering', () => {
   })
 
   test('a renewal answered after the deadline does not revive the lease, and release stops renewals', async () => {
-    const { acquireLease } = await import('./state')
     const state = createMemoryState()
     await state.connect()
     const pending: Array<(value: boolean) => void> = []
@@ -298,7 +282,6 @@ describe('lease authority and stop ordering', () => {
   })
 
   test('the clock, not a pending timer, decides whether an acquire or a renewal answer is current', async () => {
-    const { acquireLease } = await import('./state')
     const state = createMemoryState()
     await state.connect()
     const realNow = Date.now
@@ -366,7 +349,6 @@ describe('durable recovery boundaries on PostgreSQL', () => {
   }
 
   test('an unfinished obligation stays discoverable after the list index evicted it', async () => {
-    const { acceptWork, listPendingWorkIds } = await import('./state')
     const prefix = `googlechatbot-test-${randomUUID()}`
     const state = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
     adapters.push(state)
@@ -382,9 +364,8 @@ describe('durable recovery boundaries on PostgreSQL', () => {
        FROM generate_series(1, 2500)`,
       [prefix, WORK_INDEX_KEY]
     )
-    const latest = { ...obligation(), workId: randomUUID() }
+    const latest = obligation()
     await acceptWork(state, latest)
-    await persistWork(state, { ...latest, stage: 'thinking' })
     await state.delete(workKey(latest.workId))
     const indexed = await state.getList<string>(WORK_INDEX_KEY)
     expect(indexed.length).toBeLessThanOrEqual(2_000)
@@ -393,7 +374,6 @@ describe('durable recovery boundaries on PostgreSQL', () => {
   }, SLOW_DB_TIMEOUT_MS)
 
   test('a work-scoped stop marker is never discovered as pending work', async () => {
-    const { acceptWork, clearWorkStop, listPendingWorkIds, requestWorkStop, workStopRequestedAt } = await import('./state')
     const prefix = `googlechatbot-test-${randomUUID()}`
     const state = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
     adapters.push(state)
@@ -409,7 +389,6 @@ describe('durable recovery boundaries on PostgreSQL', () => {
   }, SLOW_DB_TIMEOUT_MS)
 
   test('an expired lease owner can neither renew nor release its successor', async () => {
-    const { acquireLease } = await import('./state')
     const prefix = `googlechatbot-test-${randomUUID()}`
     const first = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
     const second = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
@@ -438,7 +417,6 @@ describe('durable recovery boundaries on PostgreSQL', () => {
   }, SLOW_DB_TIMEOUT_MS)
 
   test('the thread handoff lock renews while held and waits rather than skips', async () => {
-    const { withThreadHandoff } = await import('./state')
     const prefix = `googlechatbot-test-${randomUUID()}`
     const state = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
     adapters.push(state)

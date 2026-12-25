@@ -3,6 +3,7 @@ import { createMemoryState } from '@chat-adapter/state-memory'
 import { loadConfig } from '../src/config'
 import { createGooglechatbot } from '../src/index'
 import { generateRsaKeyPair, signJwt } from '../src/chat/test-jwt'
+import { waitFor } from '../src/test-session-mock'
 import {
   WORK_INDEX_KEY,
   acceptWork,
@@ -110,14 +111,6 @@ function count(calls: FetchCall[], expected: FixtureCase['expect']): number {
     return calls.filter(call => /\/api\/(session|workflows)\//.test(call.url)).length
   }
   return calls.filter(call => call.method === 'POST' && /\/api\/session\/[^/]+$/.test(call.url)).length
-}
-
-async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 2_000): Promise<void> {
-  const started = Date.now()
-  while (!(await predicate())) {
-    if (Date.now() - started > timeoutMs) throw new Error('smoke condition timed out')
-    await Bun.sleep(5)
-  }
 }
 
 async function waitForAcceptedWork(runtime: ReturnType<typeof createGooglechatbot>): Promise<void> {

@@ -6,6 +6,9 @@
  * genuinely in flight.
  */
 
+import { STOP_CARD_FUNCTION } from './constants'
+import type { Googlechatbot } from './index'
+
 export type MockCall = { url: string; method: string; body: unknown }
 
 type OpenStream = {
@@ -35,10 +38,6 @@ export type SessionMock = {
   beforeSessionCreate?: () => Promise<void>
   /** Report the harness each session create asked for instead of `codex`. */
   echoHarness?: boolean
-  /** Optional gate awaited before execute responds. */
-  beforeExecute?: () => Promise<void>
-  /** Whether an interrupt should also cancel and close the stream (default true). */
-  interruptClosesStream: boolean
   /** When set, any card button whose action does not call back to exactly
    * this endpoint is rejected (400), as Google would never deliver its click
    * to a Workspace Add-on. */
@@ -63,7 +62,6 @@ export function installSessionMock(): SessionMock {
     active: new Set(),
     reactions: new Map(),
     listed: [],
-    interruptClosesStream: true,
     finish: (executionId, answer) => {
       const stream = mock.streams.get(executionId)
       if (!stream || stream.closed) return
@@ -91,7 +89,7 @@ export function installSessionMock(): SessionMock {
   let executionSequence = 0
 
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-    const url = String(input instanceof URL ? input.toString() : input)
+    const url = String(input)
     const method = init?.method ?? 'GET'
     let body: unknown
     if (typeof init?.body === 'string') {
@@ -180,7 +178,6 @@ export function installSessionMock(): SessionMock {
         })
       }
       if (action === 'execute') {
-        await mock.beforeExecute?.()
         executionSequence += 1
         const executionId = `exec-${executionSequence}`
         mock.executions.push({
@@ -202,7 +199,7 @@ export function installSessionMock(): SessionMock {
           whileOpen,
           ...(executionId ? { executionId } : {})
         })
-        if (executionId && mock.interruptClosesStream && stream && !stream.closed) {
+        if (executionId && stream && !stream.closed) {
           stream.controller.enqueue(encoder.encode(
             'event: session.execution_cancelled\nid: 8\ndata: {"error":"interrupted"}\n\n'
           ))
@@ -224,7 +221,6 @@ export function installSessionMock(): SessionMock {
         })
         return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
       }
-      if (action === 'messages') return json({ ok: true })
       return json({ ok: true })
     }
     if (parsed.pathname.includes('/api/workflows/events')) return json({})
@@ -247,4 +243,90 @@ export async function waitFor(
 
 export function threadKeyFor(spaceId: string, threadId: string): string {
   return `chat:spaces:${spaceId}:spaces:${spaceId}:threads:${threadId}`
+}
+
+/** The app's own Chat user, as mentions name it. */
+export const BOT = 'users/123456789'
+
+function chatEvent(envelope: unknown) {
+  return {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(envelope)
+  }
+}
+
+export function dmEvent(
+  id: string,
+  text: string,
+  eventTime = new Date().toISOString(),
+  space = 'spaces/DM'
+) {
+  return chatEvent({
+    type: 'MESSAGE',
+    eventTime,
+    space: { name: space, spaceType: 'DIRECT_MESSAGE', singleUserBotDm: true },
+    message: {
+      name: `${space}/messages/${id}`,
+      text,
+      thread: { name: `${space}/threads/T1` },
+      threadReply: true,
+      sender: { name: 'users/U1', displayName: 'Alice', type: 'HUMAN' }
+    },
+    user: { name: 'users/U1', displayName: 'Alice', type: 'HUMAN' }
+  })
+}
+
+export function roomMessage(
+  id: string,
+  text: string,
+  opts: { mention?: boolean; user?: string; eventTime?: string; thread?: string } = {}
+) {
+  const user = opts.user ?? 'users/U1'
+  return chatEvent({
+    type: 'MESSAGE',
+    eventTime: opts.eventTime ?? new Date().toISOString(),
+    space: { name: 'spaces/ROOM', spaceType: 'SPACE' },
+    message: {
+      name: `spaces/ROOM/messages/${id}`,
+      text,
+      thread: { name: `spaces/ROOM/threads/${opts.thread ?? 'T1'}` },
+      threadReply: true,
+      sender: { name: user, displayName: user === 'users/U1' ? 'Alice' : 'Bob', type: 'HUMAN' },
+      ...(opts.mention
+        ? { annotations: [{ type: 'USER_MENTION', userMention: { user: { name: BOT, type: 'BOT' }, type: 'MENTION' } }] }
+        : {})
+    },
+    user: { name: user, displayName: 'Alice', type: 'HUMAN' }
+  })
+}
+
+/** A Stop click. Its parameters are forged: the bot must trust only the message
+ * the card sits on. */
+export function cardClick(
+  ackMessageName: string,
+  space = 'spaces/DM',
+  eventTime = new Date().toISOString()
+) {
+  return chatEvent({
+    type: 'CARD_CLICKED',
+    eventTime,
+    space: { name: space, spaceType: space === 'spaces/DM' ? 'DIRECT_MESSAGE' : 'SPACE' },
+    message: { name: ackMessageName, thread: { name: `${space}/threads/T1` } },
+    user: { name: 'users/U1', displayName: 'Alice', type: 'HUMAN' },
+    common: { invokedFunction: STOP_CARD_FUNCTION, parameters: { work_id: 'forged', execution_id: 'forged' } }
+  })
+}
+
+// Every runtime a test creates; drained before the next test so background
+// renders and sweeps cannot land on a later test's mock.
+const runtimes: Googlechatbot[] = []
+
+export function tracked(runtime: Googlechatbot): Googlechatbot {
+  runtimes.push(runtime)
+  return runtime
+}
+
+export async function drainRuntimes(): Promise<void> {
+  await Promise.all(runtimes.splice(0).map(runtime => runtime.shutdown(10_000)))
 }

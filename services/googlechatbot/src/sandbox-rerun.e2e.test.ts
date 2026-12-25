@@ -1,10 +1,20 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { createMemoryState } from '@chat-adapter/state-memory'
-import { createGooglechatbot, type Googlechatbot, type ProactivityRuntime } from './index'
+import { createGooglechatbot, type ProactivityRuntime } from './index'
 import { loadConfig } from './config'
 import { STOP_CARD_FUNCTION } from './constants'
 import { acceptWork, type GoogleChatWorkObligation } from './state'
-import { installSessionMock, threadKeyFor, waitFor, type SessionMock } from './test-session-mock'
+import {
+  cardClick,
+  dmEvent,
+  drainRuntimes,
+  installSessionMock,
+  roomMessage,
+  threadKeyFor,
+  tracked,
+  waitFor,
+  type SessionMock
+} from './test-session-mock'
 
 const ENV = {
   CHAT_EVENTS_PATH: '/api/chat/events',
@@ -15,61 +25,9 @@ const ENV = {
 const SENTINEL = 'RERUN_IN_SANDBOX: needs a browser'
 const FAILED = 'the sandbox run could not complete it'
 const DM_THREAD = threadKeyFor('DM', 'T1')
-const BOT = 'users/123456789'
-const runtimes: Googlechatbot[] = []
 
 type Message = Record<string, unknown>
 type Body = { harness_type?: string; idempotency_key?: string; metadata?: Message; input_lines?: unknown }
-
-function post(body: unknown) {
-  return { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
-}
-
-function dmEvent(id: string, text: string) {
-  return post({
-    type: 'MESSAGE',
-    eventTime: new Date().toISOString(),
-    space: { name: 'spaces/DM', spaceType: 'DIRECT_MESSAGE', singleUserBotDm: true },
-    message: {
-      name: `spaces/DM/messages/${id}`,
-      text,
-      thread: { name: 'spaces/DM/threads/T1' },
-      threadReply: true,
-      sender: { name: 'users/U1', displayName: 'Alice', type: 'HUMAN' }
-    },
-    user: { name: 'users/U1', displayName: 'Alice', type: 'HUMAN' }
-  })
-}
-
-function roomMessage(id: string, text: string, mention: boolean) {
-  return post({
-    type: 'MESSAGE',
-    eventTime: new Date().toISOString(),
-    space: { name: 'spaces/ROOM', spaceType: 'SPACE' },
-    message: {
-      name: `spaces/ROOM/messages/${id}`,
-      text,
-      thread: { name: 'spaces/ROOM/threads/T1' },
-      threadReply: true,
-      sender: { name: 'users/U1', displayName: 'Alice', type: 'HUMAN' },
-      ...(mention
-        ? { annotations: [{ type: 'USER_MENTION', userMention: { user: { name: BOT, type: 'BOT' }, type: 'MENTION' } }] }
-        : {})
-    },
-    user: { name: 'users/U1', displayName: 'Alice', type: 'HUMAN' }
-  })
-}
-
-function stopClick(ackMessageName: string) {
-  return post({
-    type: 'CARD_CLICKED',
-    eventTime: new Date().toISOString(),
-    space: { name: 'spaces/DM', spaceType: 'DIRECT_MESSAGE' },
-    message: { name: ackMessageName, thread: { name: 'spaces/DM/threads/T1' } },
-    user: { name: 'users/U1', displayName: 'Alice', type: 'HUMAN' },
-    common: { invokedFunction: STOP_CARD_FUNCTION }
-  })
-}
 
 describe('a nanocode answer that asks for the sandbox reruns the same message there', () => {
   let mock: SessionMock
@@ -78,15 +36,16 @@ describe('a nanocode answer that asks for the sandbox reruns the same message th
     mock.echoHarness = true
   })
   afterEach(async () => {
-    await Promise.all(runtimes.splice(0).map(runtime => runtime.shutdown(10_000)))
+    await drainRuntimes()
     mock.restore()
   })
 
   const bot = (env: Record<string, string> = {}, proactivity?: ProactivityRuntime) => {
-    const state = createMemoryState()
-    const runtime = createGooglechatbot(loadConfig({ ...ENV, ...env }), { state, ...(proactivity ? { proactivity } : {}) })
-    runtimes.push(runtime)
-    return { app: runtime.app, state }
+    const { app } = tracked(createGooglechatbot(loadConfig({ ...ENV, ...env }), {
+      state: createMemoryState(),
+      ...(proactivity ? { proactivity } : {})
+    }))
+    return { app }
   }
   const bodies = (suffix: string) => mock.calls
     .filter(call => call.method === 'POST' && new URL(call.url).pathname.endsWith(suffix))
@@ -185,12 +144,12 @@ describe('a nanocode answer that asks for the sandbox reruns the same message th
       classifier: async () => ({ respond: true, probability: 0.9 })
     }
     const { app } = bot({}, proactivity)
-    await app.request('/api/chat/events', roomMessage('M1', 'why is the deploy red?', true))
+    await app.request('/api/chat/events', roomMessage('M1', 'why is the deploy red?', { mention: true }))
     await waitFor(() => mock.streams.has('exec-1'))
     mock.finish('exec-1', 'The migration timed out.')
     await waitFor(() => posted('spaces/ROOM').some(([, message]) => String(message.text).includes('timed out')))
 
-    await app.request('/api/chat/events', roomMessage('M2', 'can someone check the dashboard?', false))
+    await app.request('/api/chat/events', roomMessage('M2', 'can someone check the dashboard?'))
     await waitFor(() => mock.streams.has('exec-2'))
     mock.finish('exec-2', SENTINEL)
     await waitFor(() => posted('spaces/ROOM').some(([, message]) => message.text === SENTINEL))
@@ -223,7 +182,7 @@ describe('a nanocode answer that asks for the sandbox reruns the same message th
     mock.finish('exec-3', SENTINEL)
     const ack = () => posted('spaces/DM').find(([, message]) => String(message.text).includes('continuing in the sandbox'))
     await waitFor(() => ack() !== undefined)
-    await second.request('/api/chat/events', stopClick(ack()![0]))
+    await second.request('/api/chat/events', cardClick(ack()![0]))
     await settle()
     mock.beforeSessionCreate = undefined
     release()
@@ -252,11 +211,10 @@ describe('a nanocode answer that asks for the sandbox reruns the same message th
       workId: crypto.randomUUID()
     }
     await acceptWork(state, work)
-    const runtime = createGooglechatbot(
+    tracked(createGooglechatbot(
       loadConfig({ ...ENV, GOOGLECHATBOT_RECOVERY_SWEEP_INTERVAL_MS: '100' }),
       { state }
-    )
-    runtimes.push(runtime)
+    ))
 
     await waitFor(() => mock.streams.has('exec-crashed'))
     mock.finish('exec-crashed', SENTINEL)

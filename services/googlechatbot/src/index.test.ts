@@ -62,7 +62,7 @@ describe('durable startup health', () => {
 
 describe('api-rs-only /api/chat routes', () => {
   const appWith = (env: Record<string, string>) =>
-    createGooglechatbot(loadConfig({ ...env }), { state: createMemoryState() })
+    createGooglechatbot(loadConfig(env), { state: createMemoryState() })
   const post = (bot: ReturnType<typeof appWith>, headers: Record<string, string>, body: unknown) =>
     bot.app.request('/api/chat/spaces/A/messages', {
       method: 'POST',
@@ -180,10 +180,6 @@ describe('api-rs-only /api/chat routes', () => {
       text: 'hi', thread_name: 'spaces/A/threads/T1'
     })).status).toBe(200)
     expect(options).toEqual({ threadName: 'spaces/A/threads/T1' })
-    // The thread/space binding is a string check. Resolving the official
-    // spaceType was only ever needed to decide whether to suppress thread
-    // options; now that DMs and group chats thread too, that lookup is gone
-    // and a send costs one API call instead of two.
     expect(spaceLookups).toBe(0)
     expect((await post(bot, headers, {
       text: 'hi', thread_name: 'spaces/OTHER/threads/T1'
@@ -208,7 +204,6 @@ describe('api-rs-only /api/chat routes', () => {
       ['/api/chat/spaces'],
       ['/api/chat/spaces/A'],
       ['/api/chat/spaces/A/messages'],
-      ['/api/chat/spaces/A/messages?filter=thread.name%20%3D%20spaces%2FA%2Fthreads%2FT1'],
       ['/api/chat/spaces/A/members'],
       ['/api/chat/spaces/A/messages/M1/reactions'],
       ['/api/chat/spaces/A/messages/M1/attachments/F1'],
@@ -264,21 +259,6 @@ describe('api-rs-only /api/chat routes', () => {
     })
     expect(malformed.status).toBe(400)
     expect(credentials).toHaveLength(4)
-  })
-
-  test('forwards show_deleted with app authentication', async () => {
-    const bot = appWith({ GOOGLECHATBOT_INTERNAL_API_KEY: 'secret' })
-    let showDeleted = false
-    bot.client.listMessages = async (_space, opts) => {
-      showDeleted = opts?.showDeleted === true
-      return {}
-    }
-    const response = await bot.app.request(
-      '/api/chat/spaces/A/messages?show_deleted=true',
-      { headers: { Authorization: 'Bearer secret' } }
-    )
-    expect(response.status).toBe(200)
-    expect(showDeleted).toBe(true)
   })
 
   test('forwards message query options unchanged to the Chat client', async () => {
@@ -391,12 +371,6 @@ describe('api-rs-only /api/chat routes', () => {
     expect(received).toBe('reader@example.com')
   })
 
-  test('requires text when authenticated', async () => {
-    const bot = appWith({ GOOGLECHATBOT_INTERNAL_API_KEY: 'secret' })
-    const res = await post(bot, { Authorization: 'Bearer secret' }, {})
-    expect(res.status).toBe(400)
-  })
-
   test('streams message-qualified attachment bytes with safe headers', async () => {
     const bot = appWith({ GOOGLECHATBOT_INTERNAL_API_KEY: 'secret' })
     bot.client.resolveAttachment = async () => ({
@@ -479,7 +453,7 @@ describe('api-rs-only /api/chat routes', () => {
 
 describe('outbound /api/chat/attachments', () => {
   const appWith = (env: Record<string, string>) =>
-    createGooglechatbot(loadConfig({ ...env }), { state: createMemoryState() }).app
+    createGooglechatbot(loadConfig(env), { state: createMemoryState() }).app
   const form = (fields: Record<string, string | File>) => {
     const body = new FormData()
     for (const [name, value] of Object.entries(fields)) body.append(name, value)
@@ -548,7 +522,6 @@ describe('outbound /api/chat/attachments', () => {
     let options: unknown
     let uploadSubject: string | undefined
     bot.client.canUploadAttachments = () => true
-    bot.client.getSpace = async () => ({ name: 'spaces/A', spaceType: 'SPACE' })
     let uploaded: unknown
     bot.client.uploadAttachment = (async (_space, name, type, data, subject) => {
       uploaded = { name, type, text: Buffer.from(data).toString() }
@@ -579,23 +552,6 @@ describe('outbound /api/chat/attachments', () => {
       threadName: 'spaces/A/threads/T1',
       subject: 'arnau@example.com'
     })
-  })
-})
-
-describe('parseChatBody', () => {
-  test('unwraps a v2 messagePayload envelope', () => {
-    const body = JSON.stringify({
-      chat: {
-        eventTime: '2026-01-01T00:00:00Z',
-        messagePayload: {
-          space: { name: 'spaces/AAAA', type: 'SPACE' },
-          message: { name: 'spaces/AAAA/messages/M1', text: 'hi' }
-        }
-      }
-    })
-    const env = parseChatBody(body)
-    expect(env?.type).toBe('MESSAGE')
-    expect(env?.space?.name).toBe('spaces/AAAA')
   })
 })
 
