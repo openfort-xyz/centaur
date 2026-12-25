@@ -33,7 +33,6 @@ export interface ChatAttachmentDownloader {
   downloadDriveAttachment?(input: {
     driveFileId: string
     expectedMimeType: string
-    declaredSize?: number
   }): Promise<{
     data?: ArrayBuffer
     mimeType?: string
@@ -46,14 +45,6 @@ export interface ChatAttachmentDownloader {
 // Cap on how many thread messages we ship to the agent. A typical 4-5 turn
 // thread fits well under this; mega-threads would blow up the LLM context.
 export const DEFAULT_THREAD_HISTORY_LIMIT = 50
-
-// Largest attachment we buffer and inline as base64 into the agent turn. The
-// whole turn ships as ONE blocks-protocol input line, so this mirrors
-// slackbotv2's inline cap scaled down to what a single line can safely carry —
-// slackbotv2 stages bigger files as attachment.chunk lines, which googlechatbot
-// does not do yet. Over the cap we keep the part but drop the bytes, so the
-// agent still sees the placeholder text.
-export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024
 
 // Bound the fan-out of media downloads triggered by a single inbound message.
 const MAX_ATTACHMENTS_PER_MESSAGE = 10
@@ -70,14 +61,12 @@ export function mentionedChatAppUserName(envelope: GoogleChatEnvelope): string |
       && /^users\/[^/\s]{1,320}$/.test(user.name ?? '')
     ) names.add(user.name!)
   }
-  // ponytail: multi-app mentions stay ambiguous; add a configured canonical ID
-  // if routing messages that address several Chat apps becomes a requirement.
+  // Several mentioned apps are ambiguous: this app cannot tell which one it is.
   return names.size === 1 ? names.values().next().value : undefined
 }
 
 export async function normalizeChatEnvelope(
   envelope: GoogleChatEnvelope,
-  botUserName?: string,
   client?: ChatAttachmentDownloader,
   opts: { acceptFollowUpAttachments?: boolean; acceptAppSender?: boolean; botSlug?: string } = {}
 ): Promise<NormalizedChatEvent | null> {
@@ -94,10 +83,6 @@ export async function normalizeChatEnvelope(
     return buildAddedToSpaceEvent(spaceName, spaceType, eventTime, opts.botSlug)
   }
 
-  if (envelope.type === 'REMOVED_FROM_SPACE') {
-    return null
-  }
-
   // Actions are normalized into workflow events by index.ts, never LLM turns.
   if (envelope.type !== 'MESSAGE') return null
 
@@ -105,9 +90,9 @@ export async function normalizeChatEnvelope(
   if (!message || !message.sender || !message.name) return null
 
   // Google includes the addressed Chat app as a BOT mention in the interaction
-  // payload. Prefer that official event identity: `members/app` requires user
+  // payload. Use that official event identity: `members/app` requires user
   // authentication and fails when called with the app service account.
-  botUserName ??= mentionedChatAppUserName(envelope)
+  const botUserName = mentionedChatAppUserName(envelope)
 
   const senderName = message.sender.name
   if (!senderName) return null
@@ -131,20 +116,8 @@ export async function normalizeChatEnvelope(
 
   const displayName = message.sender.displayName ?? senderName
 
-  // Determine if the bot was @mentioned.
-  // In Google Chat, mentions use <users/{botUserId}> syntax in message text.
   // In the bot's 1:1 DM every message is addressed to it, so no @ is needed.
-  const isExactMention = Boolean(
-    botUserName
-      && ((message.annotations ?? []).some(
-        annotation =>
-          annotation.type === 'USER_MENTION'
-          && annotation.userMention?.user?.name === botUserName
-      )
-        || (message.text ?? '').includes(`<${botUserName}>`)
-        || (message.formattedText ?? '').includes(`<${botUserName}>`))
-  )
-  const isMention = isSlashCommand || isExactMention || envelope.space.singleUserBotDm === true
+  const isMention = isSlashCommand || Boolean(botUserName) || envelope.space.singleUserBotDm === true
 
   const parts: NormalizedPart[] = []
   // formattedText is another representation of the same message, not an
@@ -152,12 +125,9 @@ export async function normalizeChatEnvelope(
   const textPart = (text || formattedText || cardFallbackText(message)).trim()
   if (textPart) parts.push({ type: 'text', text: textPart })
 
-  // Only hydrate attachment bytes for a message that will actually start a run
-  // (a mention / DM / slash command). The caller drops non-mention messages
-  // unless follow-up threads are enabled, so downloading their files here would
-  // be wasted work and an amplification vector on the unauthenticated webhook —
-  // one forged envelope with a big `attachment` array would fan out to that many
-  // authenticated media fetches. Bounded per message either way.
+  // Only download files for a message that starts a run. Google's request token
+  // does not cover the body, so a forged envelope with a big `attachment` array
+  // would otherwise fan out to that many authenticated media fetches.
   const threadField = envelope.thread || message.thread
   const threadName = threadField?.name
   const acceptedFollowUp = Boolean(
@@ -172,7 +142,6 @@ export async function normalizeChatEnvelope(
     }
   }
 
-  // Use the event-level thread if available, otherwise message.thread, otherwise message.name
   const threadKey = buildThreadKey(spaceName, threadName ?? message.name, opts.botSlug)
 
   return {
@@ -198,9 +167,9 @@ export async function normalizeChatEnvelope(
 /**
  * Turn a Google Chat Attachment into a NormalizedBinaryPart.
  *
- * UPLOADED_CONTENT is downloaded and inlined as base64 (up to
- * MAX_ATTACHMENT_BYTES). Any failure degrades to metadata with a structured
- * reason: attachment handling must never drop the inbound event.
+ * The bytes are downloaded and inlined as base64. Any failure degrades to
+ * metadata with a structured reason: attachment handling must never drop the
+ * inbound event.
  */
 async function toAttachmentPart(
   attachment: ChatAttachment,
@@ -232,18 +201,14 @@ async function toAttachmentPart(
         driveFileId,
         expectedMimeType: mimeType
       })
-      if (!result.data) {
+      if (!result.data || !result.mimeType) {
         return { ...stub, unavailable_reason: result.unavailableReason ?? 'download_failed' }
-      }
-      const bytes = new Uint8Array(result.data)
-      if (bytes.byteLength > MAX_ATTACHMENT_BYTES || !result.mimeType) {
-        return { ...stub, size: bytes.byteLength, unavailable_reason: 'metadata_mismatch' }
       }
       return binaryPart({
         ...stub,
         name: result.name ?? stub.name,
         mime_type: result.mimeType
-      }, bytes, result.mimeType)
+      }, new Uint8Array(result.data), result.mimeType)
     } catch (error) {
       logAttachmentFailure(error, spaceName, attachment.name)
       return { ...stub, unavailable_reason: 'download_failed' }
@@ -255,12 +220,7 @@ async function toAttachmentPart(
 
   try {
     const buffer = await client.downloadAttachment(resourceName)
-    const bytes = new Uint8Array(buffer)
-    // Envelopes don't always declare a size, so re-check after the download.
-    if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
-      return { ...stub, size: bytes.byteLength, unavailable_reason: 'declared_too_large' }
-    }
-    return binaryPart(stub, bytes, mimeType)
+    return binaryPart(stub, new Uint8Array(buffer), mimeType)
   } catch (error) {
     logAttachmentFailure(error, spaceName, attachment.name)
     return { ...stub, unavailable_reason: 'download_failed' }
@@ -306,8 +266,6 @@ const THREAD_NAME_PATTERN = /^spaces\/[A-Za-z0-9_-]+\/threads\/[A-Za-z0-9_.-]+$/
  *  - The thread is a fresh root (no prior context to fetch).
  *  - The threadName fails validation (defense in depth against injection).
  *  - The API errors out (degrades silently so a Chat outage cannot drop the event).
- *
- * Throws? No — all failures are converted to [] with a structured log line.
  */
 export async function collectThreadHistory(
   client: ChatHistoryFetcher,
@@ -317,7 +275,7 @@ export async function collectThreadHistory(
     currentMessageName: string
     threadReply?: boolean
     botUserName?: string
-    historyLimit?: number
+    historyLimit: number
   }
 ): Promise<ChatHistoryMessage[]> {
   // No thread, or this message *is* the thread root → nothing earlier exists.
@@ -336,7 +294,7 @@ export async function collectThreadHistory(
 
   const filter = `thread.name = ${opts.threadName}`
 
-  const historyLimit = Math.max(1, Math.floor(opts.historyLimit ?? DEFAULT_THREAD_HISTORY_LIMIT))
+  const { historyLimit } = opts
   const collected: ChatListMessage[] = []
   let pageToken: string | undefined
   try {
@@ -395,8 +353,7 @@ function isAckOrEmpty(message: ChatListMessage): boolean {
   // The inline ack we post at the start of every mention — it would otherwise
   // show up as an "assistant said this" turn on every follow-up mention in the
   // same thread.
-  if (text === INITIAL_STATUS) return true
-  return false
+  return text === INITIAL_STATUS
 }
 
 function buildAddedToSpaceEvent(
