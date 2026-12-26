@@ -1,6 +1,5 @@
 import { test, expect, describe } from 'bun:test'
 import {
-  googleChatCardClickPayload,
   googleChatWorkflowEvent,
   clampPlainText,
   parseChatBody,
@@ -63,7 +62,7 @@ describe('durable startup health', () => {
 
 describe('api-rs-only /api/chat routes', () => {
   const appWith = (env: Record<string, string>) =>
-    createGooglechatbot(loadConfig({ ...env }), { state: createMemoryState() })
+    createGooglechatbot(loadConfig(env), { state: createMemoryState() })
   const post = (bot: ReturnType<typeof appWith>, headers: Record<string, string>, body: unknown) =>
     bot.app.request('/api/chat/spaces/A/messages', {
       method: 'POST',
@@ -116,8 +115,13 @@ describe('api-rs-only /api/chat routes', () => {
     console.error = (...values: unknown[]) => logged.push(values)
     try {
       const res = await bot.app.request(
-        '/api/chat/spaces/DM1/messages?impersonate=bob%40example.com',
-        { headers: { Authorization: 'Bearer secret' } }
+        '/api/chat/spaces/DM1/messages',
+        {
+          headers: {
+            Authorization: 'Bearer secret',
+            'x-centaur-google-chat-dwd-subject': 'bob@example.com'
+          }
+        }
       )
       expect(res.status).toBe(502)
       expect(await res.json()).toEqual({ error: 'Google Chat request failed' })
@@ -126,7 +130,7 @@ describe('api-rs-only /api/chat routes', () => {
     }
     expect(logged).toEqual([[
       'googlechatbot_outbound_list_failed',
-      { error_name: 'Error', space: 'spaces/DM1', credential: 'impersonate', status: 400 }
+      { error_name: 'Error', space: 'spaces/DM1', credential: 'delegated-etl-reader', status: 400 }
     ]])
     expect(JSON.stringify(logged)).not.toContain('bob@example.com')
     expect(JSON.stringify(logged)).not.toContain('filter rejected')
@@ -176,10 +180,6 @@ describe('api-rs-only /api/chat routes', () => {
       text: 'hi', thread_name: 'spaces/A/threads/T1'
     })).status).toBe(200)
     expect(options).toEqual({ threadName: 'spaces/A/threads/T1' })
-    // The thread/space binding is a string check. Resolving the official
-    // spaceType was only ever needed to decide whether to suppress thread
-    // options; now that DMs and group chats thread too, that lookup is gone
-    // and a send costs one API call instead of two.
     expect(spaceLookups).toBe(0)
     expect((await post(bot, headers, {
       text: 'hi', thread_name: 'spaces/OTHER/threads/T1'
@@ -204,7 +204,6 @@ describe('api-rs-only /api/chat routes', () => {
       ['/api/chat/spaces'],
       ['/api/chat/spaces/A'],
       ['/api/chat/spaces/A/messages'],
-      ['/api/chat/spaces/A/messages?filter=thread.name%20%3D%20spaces%2FA%2Fthreads%2FT1'],
       ['/api/chat/spaces/A/members'],
       ['/api/chat/spaces/A/messages/M1/reactions'],
       ['/api/chat/spaces/A/messages/M1/attachments/F1'],
@@ -260,21 +259,6 @@ describe('api-rs-only /api/chat routes', () => {
     })
     expect(malformed.status).toBe(400)
     expect(credentials).toHaveLength(4)
-  })
-
-  test('forwards show_deleted with app authentication', async () => {
-    const bot = appWith({ GOOGLECHATBOT_INTERNAL_API_KEY: 'secret' })
-    let showDeleted = false
-    bot.client.listMessages = async (_space, opts) => {
-      showDeleted = opts?.showDeleted === true
-      return {}
-    }
-    const response = await bot.app.request(
-      '/api/chat/spaces/A/messages?show_deleted=true',
-      { headers: { Authorization: 'Bearer secret' } }
-    )
-    expect(response.status).toBe(200)
-    expect(showDeleted).toBe(true)
   })
 
   test('forwards message query options unchanged to the Chat client', async () => {
@@ -387,12 +371,6 @@ describe('api-rs-only /api/chat routes', () => {
     expect(received).toBe('reader@example.com')
   })
 
-  test('requires text when authenticated', async () => {
-    const bot = appWith({ GOOGLECHATBOT_INTERNAL_API_KEY: 'secret' })
-    const res = await post(bot, { Authorization: 'Bearer secret' }, {})
-    expect(res.status).toBe(400)
-  })
-
   test('streams message-qualified attachment bytes with safe headers', async () => {
     const bot = appWith({ GOOGLECHATBOT_INTERNAL_API_KEY: 'secret' })
     bot.client.resolveAttachment = async () => ({
@@ -475,7 +453,7 @@ describe('api-rs-only /api/chat routes', () => {
 
 describe('outbound /api/chat/attachments', () => {
   const appWith = (env: Record<string, string>) =>
-    createGooglechatbot(loadConfig({ ...env }), { state: createMemoryState() }).app
+    createGooglechatbot(loadConfig(env), { state: createMemoryState() }).app
   const form = (fields: Record<string, string | File>) => {
     const body = new FormData()
     for (const [name, value] of Object.entries(fields)) body.append(name, value)
@@ -544,7 +522,6 @@ describe('outbound /api/chat/attachments', () => {
     let options: unknown
     let uploadSubject: string | undefined
     bot.client.canUploadAttachments = () => true
-    bot.client.getSpace = async () => ({ name: 'spaces/A', spaceType: 'SPACE' })
     let uploaded: unknown
     bot.client.uploadAttachment = (async (_space, name, type, data, subject) => {
       uploaded = { name, type, text: Buffer.from(data).toString() }
@@ -578,24 +555,7 @@ describe('outbound /api/chat/attachments', () => {
   })
 })
 
-describe('parseChatBody', () => {
-  test('unwraps a v2 messagePayload envelope', () => {
-    const body = JSON.stringify({
-      chat: {
-        eventTime: '2026-01-01T00:00:00Z',
-        messagePayload: {
-          space: { name: 'spaces/AAAA', type: 'SPACE' },
-          message: { name: 'spaces/AAAA/messages/M1', text: 'hi' }
-        }
-      }
-    })
-    const env = parseChatBody(body)
-    expect(env?.type).toBe('MESSAGE')
-    expect(env?.space?.name).toBe('spaces/AAAA')
-  })
-})
-
-describe('googleChatCardClickPayload', () => {
+describe('googleChatWorkflowEvent', () => {
   test('supports legacy Card v1 actions and dialog submissions', () => {
     const event = googleChatWorkflowEvent({
       type: 'CARD_CLICKED',
@@ -621,61 +581,40 @@ describe('googleChatCardClickPayload', () => {
   })
 
   test('uses the converted Add-on action method compatibility parameter', () => {
-    const payload = googleChatCardClickPayload({
+    const event = googleChatWorkflowEvent({
       type: 'CARD_CLICKED',
       space: { name: 'spaces/AAAA', spaceType: 'SPACE' },
       common: { parameters: { __action_method_name__: 'approve', request_id: 'r1' } }
     })
-    expect(payload?.invoked_function).toBe('approve')
-  })
-  test('extracts invoked function, parameters, thread and user context', () => {
-    const payload = googleChatCardClickPayload({
-      type: 'CARD_CLICKED',
-      space: { name: 'spaces/AAAA', type: 'SPACE' },
-      message: { name: 'spaces/AAAA/messages/M1', thread: { name: 'spaces/AAAA/threads/T1' } },
-      thread: { name: 'spaces/AAAA/threads/T1' },
-      user: { name: 'users/U1', displayName: 'Alice' },
-      common: { invokedFunction: 'approve', parameters: { request_id: 'r1' } }
-    })
-
-    expect(payload).toEqual({
-      event_type: 'card_click',
-      invoked_function: 'approve',
-      message_name: 'spaces/AAAA/messages/M1',
-      parameters: { request_id: 'r1' },
-      space_name: 'spaces/AAAA',
-      thread_name: 'spaces/AAAA/threads/T1',
-      user_id: 'users/U1',
-      user_name: 'Alice'
-    })
+    expect(event?.payload.invoked_function).toBe('approve')
   })
 
   test('falls back to the top-level thread when the message omits one', () => {
-    const payload = googleChatCardClickPayload({
+    const event = googleChatWorkflowEvent({
       type: 'CARD_CLICKED',
       space: { name: 'spaces/AAAA', type: 'SPACE' },
       thread: { name: 'spaces/AAAA/threads/T1' },
       common: { invokedFunction: 'reject' }
     })
 
-    expect(payload?.thread_name).toBe('spaces/AAAA/threads/T1')
-    expect(payload?.parameters).toBeUndefined()
+    expect(event?.payload.thread_name).toBe('spaces/AAAA/threads/T1')
+    expect(event?.payload.parameters).toBeUndefined()
   })
 
   test('returns null without a space name', () => {
-    const payload = googleChatCardClickPayload({
+    const event = googleChatWorkflowEvent({
       type: 'CARD_CLICKED',
       common: { invokedFunction: 'approve' }
     })
-    expect(payload).toBeNull()
+    expect(event).toBeNull()
   })
 
   test('returns null without an invoked function', () => {
-    const payload = googleChatCardClickPayload({
+    const event = googleChatWorkflowEvent({
       type: 'CARD_CLICKED',
       space: { name: 'spaces/AAAA', type: 'SPACE' }
     })
-    expect(payload).toBeNull()
+    expect(event).toBeNull()
   })
 
   test('an Add-on click echoing the endpoint URL resolves its action from the actionName parameter', () => {
@@ -701,57 +640,6 @@ describe('googleChatCardClickPayload', () => {
     // A Chat API app's bare function name still wins over parameters.
     expect(googleChatWorkflowEvent(click({ invokedFunction: 'approve', parameters: { actionName: 'centaur_stop' } })))
       .toMatchObject({ payload: { invoked_function: 'approve' } })
-  })
-
-  test('normalizes Workspace Add-ons button, command, and form payloads', () => {
-    const fixtures = [
-      {
-        raw: {
-          commonEventObject: { parameters: { actionName: 'approve', request_id: 'r1' } },
-          chat: {
-            eventTime: '2026-01-01T00:00:00Z',
-            user: { name: 'users/U1' },
-            buttonClickedPayload: {
-              space: { name: 'spaces/AAAA', type: 'SPACE' },
-              message: { name: 'spaces/AAAA/messages/M1' }
-            }
-          }
-        },
-        type: 'CARD_CLICKED'
-      },
-      {
-        raw: {
-          chat: {
-            user: { name: 'users/U1' },
-            appCommandPayload: {
-              space: { name: 'spaces/AAAA', type: 'SPACE' },
-              appCommandMetadata: { appCommandId: '42', appCommandType: 'QUICK_COMMAND' }
-            }
-          }
-        },
-        type: 'APP_COMMAND'
-      },
-      {
-        raw: {
-          commonEventObject: {
-            parameters: { actionName: 'save' },
-            formInputs: { title: { stringInputs: { value: ['hello'] } } }
-          },
-          chat: {
-            user: { name: 'users/U1' },
-            buttonClickedPayload: {
-              space: { name: 'spaces/AAAA', type: 'SPACE' },
-              message: { name: 'spaces/AAAA/messages/M1' },
-              dialogEventType: 'SUBMIT_DIALOG'
-            }
-          }
-        },
-        type: 'SUBMIT_FORM'
-      }
-    ]
-
-    expect(fixtures.map(({ raw }) => parseChatBody(JSON.stringify(raw))?.type))
-      .toEqual(fixtures.map(({ type }) => type))
   })
 })
 

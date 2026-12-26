@@ -123,7 +123,8 @@ The bot waits for Postgres before binding its port. Accepted work moves through
 `accepted`, `thinking`, `rendering`, and `final`. Live SSE reconnects use the last
 event ID. Restart recovery replays the execution from zero to reconstruct the
 answer unless a canonical final is already stored. Age and failure limits stop
-indefinite retries and record abandonment in metrics.
+indefinite retries, record abandonment in metrics, and replace the thinking
+message with a notice that the run could not finish.
 
 | Boundary | Limit |
 | --- | --- |

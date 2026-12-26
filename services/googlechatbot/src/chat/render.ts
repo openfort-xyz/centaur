@@ -397,6 +397,27 @@ function buildTextWidgets(text: string): GoogleChatCardWidget[] {
   }))
 }
 
+/** End of the longest run of code points from `start` that `fits`; `start` when none does. */
+export function longestFittingEnd(
+  codePoints: string[],
+  start: number,
+  fits: (text: string) => boolean
+): number {
+  let low = start + 1
+  let high = codePoints.length
+  let end = start
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2)
+    if (fits(codePoints.slice(start, middle).join(''))) {
+      end = middle
+      low = middle + 1
+    } else {
+      high = middle - 1
+    }
+  }
+  return end
+}
+
 /** Split without cutting a Unicode code point; concatenating the result is lossless. */
 export function splitUtf8Text(input: string, maxBytes: number): string[] {
   if (maxBytes <= 0) throw new Error('maxBytes must be positive')
@@ -405,19 +426,9 @@ export function splitUtf8Text(input: string, maxBytes: number): string[] {
   const chunks: string[] = []
   let start = 0
   while (start < codePoints.length) {
-    let low = start + 1
-    let high = codePoints.length
-    let end = start
-    while (low <= high) {
-      const middle = Math.floor((low + high) / 2)
-      const candidate = codePoints.slice(start, middle).join('')
-      if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) {
-        end = middle
-        low = middle + 1
-      } else {
-        high = middle - 1
-      }
-    }
+    const end = longestFittingEnd(
+      codePoints, start, text => Buffer.byteLength(text, 'utf8') <= maxBytes
+    )
     if (end === start) throw new Error('maxBytes is too small for one Unicode code point')
     chunks.push(codePoints.slice(start, end).join(''))
     start = end

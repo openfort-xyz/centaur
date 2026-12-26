@@ -1,58 +1,28 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { createMemoryState } from '@chat-adapter/state-memory'
-import { createGooglechatbot, type Googlechatbot, type ProactivityRuntime } from './index'
+import { createGooglechatbot, type ProactivityRuntime } from './index'
 import { loadConfig } from './config'
 import { renderMetrics, resetMetrics } from './metrics'
 import type { ProactiveClassifierInput, ProactiveDecision } from './proactive-classifier'
 import { cursorKey } from './proactive-poll'
 import { acceptWork, persistStopControl, threadStateKey, updateThreadState, workKey, type GoogleChatThreadState, type GoogleChatWorkObligation } from './state'
-import { installSessionMock, threadKeyFor, waitFor, type SessionMock } from './test-session-mock'
+import {
+  BOT,
+  drainRuntimes,
+  installSessionMock,
+  roomMessage,
+  threadKeyFor,
+  tracked,
+  waitFor,
+  type SessionMock
+} from './test-session-mock'
 
 const ENV = {
   CHAT_EVENTS_PATH: '/api/chat/events',
   GOOGLECHATBOT_REQUIRE_SIGNED_REQUESTS: 'false',
   GOOGLECHATBOT_RECOVERY_SWEEP_INTERVAL_MS: '3600000'
 }
-const BOT = 'users/123456789'
-// Every runtime a test creates; drained before the next test so background
-// renders and sweeps cannot land on a later test's mock.
-const runtimes: Googlechatbot[] = []
-function tracked(runtime: Googlechatbot): Googlechatbot {
-  runtimes.push(runtime)
-  return runtime
-}
-async function drainRuntimes(): Promise<void> {
-  await Promise.all(runtimes.splice(0).map(runtime => runtime.shutdown(10_000)))
-}
 const THREAD = threadKeyFor('ROOM', 'T1')
-
-function roomMessage(
-  id: string,
-  text: string,
-  opts: { mention?: boolean; user?: string; eventTime?: string; thread?: string } = {}
-) {
-  const user = opts.user ?? 'users/U1'
-  return {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      type: 'MESSAGE',
-      eventTime: opts.eventTime ?? new Date().toISOString(),
-      space: { name: 'spaces/ROOM', spaceType: 'SPACE' },
-      message: {
-        name: `spaces/ROOM/messages/${id}`,
-        text,
-        thread: { name: `spaces/ROOM/threads/${opts.thread ?? 'T1'}` },
-        threadReply: true,
-        sender: { name: user, displayName: user === 'users/U1' ? 'Alice' : 'Bob', type: 'HUMAN' },
-        ...(opts.mention
-          ? { annotations: [{ type: 'USER_MENTION', userMention: { user: { name: BOT, type: 'BOT' }, type: 'MENTION' } }] }
-          : {})
-      },
-      user: { name: user, displayName: 'Alice', type: 'HUMAN' }
-    })
-  }
-}
 
 type Decision = ProactiveDecision | Error | 'hang'
 
@@ -547,7 +517,6 @@ describe('contextual replies in an opted-in space', () => {
       acceptedAt: new Date(oldSentAt).toISOString(),
       dedupeKey: 'old-pending',
       identityVerified: false,
-      lastEventId: 0,
       failures: 0,
       stage: 'thinking',
       eventType: 'MESSAGE',
@@ -602,7 +571,7 @@ describe('contextual replies in an opted-in space', () => {
       } satisfies GoogleChatThreadState)
       const cached: GoogleChatWorkObligation = {
         workId: crypto.randomUUID(), acceptedAt: new Date(now).toISOString(), dedupeKey: 'cached',
-        identityVerified: false, lastEventId: 0, failures: 0, stage: 'accepted', eventType: 'MESSAGE', proactive: true,
+        identityVerified: false, failures: 0, stage: 'accepted', eventType: 'MESSAGE', proactive: true,
         event: {
           thread_key: THREAD, message_id: 'spaces/ROOM/messages/CACHED', space_name: 'spaces/ROOM', space_type: 'SPACE',
           user_id: 'users/U1', user_name: 'Alice', is_mention: false, parts: [{ type: 'text', text: 'an unmentioned follow-up' }],
@@ -904,6 +873,18 @@ describe('operator rules answer unmentioned messages', () => {
       expect(mock.executions.at(-1)!.idempotencyKey).toBe(`spaces/ROOM/messages/${id}`)
       mock.finish(`exec-${executions}`, 'Investigated.')
     }
+
+    test('an alert whose run could not start does not silence its next firing', async () => {
+      const { runtime } = proactivity(alertRuleClassifier)
+      await pollingBot({ ...runtime, rules: ALERT_RULES })
+      mock.beforeSessionCreate = async () => { throw new Error('api-rs is down') }
+      mock.listed.push(alert('B1', 'FIRING: disk almost full'))
+      await waitFor(() => [...mock.messages.values()].some(m => String(m.text).includes('could not start this run')))
+      await waitFor(() => renderMetrics().includes('googlechatbot_pending_render_obligations 0'))
+
+      mock.beforeSessionCreate = undefined
+      await investigate('B2', 'FIRING: disk almost full', 1)
+    }, 20_000)
 
     test('a repeat inside the window starts no turn and links the first investigation once', async () => {
       const { runtime } = proactivity(alertRuleClassifier)

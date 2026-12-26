@@ -3,7 +3,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { Hono, type Context } from 'hono'
 import type { StateAdapter } from 'chat'
 import { stopCardAction, type AppConfig } from './config'
-import { ChatApiError, ChatEdgeClient, ChatOwnershipError } from './chat/client'
+import { boundedResponseBytes, ChatApiError, ChatEdgeClient, ChatOwnershipError } from './chat/client'
 import { EventDeduper, chatDedupKey } from './chat/dedup'
 import {
   attachmentParts,
@@ -23,12 +23,13 @@ import type {
   GoogleChatWorkflowEvent,
   NormalizedChatEvent
 } from './chat/types'
-import { messageUtf8Bytes } from './chat/render'
+import { longestFittingEnd, messageUtf8Bytes } from './chat/render'
 import { logError, logInfo, logWarn } from './logging'
 import {
   SANDBOX_RERUN_HARNESS,
   isHarnessEnabled,
   resolveEnabledOverrides,
+  sandboxRerunOverrides,
   sandboxRerunReason
 } from './harness-routing'
 import { resolveSenderEmail } from './sender-lookup'
@@ -74,7 +75,7 @@ import {
   type ProactiveDecision,
   type ProactiveThreadMessage
 } from './proactive-classifier'
-import { claimRuleCooldown, repeatNotice } from './proactive-cooldown'
+import { claimRuleCooldown, releaseRuleCooldown, repeatNotice } from './proactive-cooldown'
 import { startProactivePoller } from './proactive-poll'
 import {
   loadProactivityRules,
@@ -94,13 +95,12 @@ import {
   defaultServiceTierForHarness,
   reasoningForModel
 } from './response-context'
-import { chatReplyLimits } from './constants'
+import { chatReplyLimits, STOP_CARD_FUNCTION } from './constants'
 import { canFoldIntoActiveRun } from './fold-guard'
 import {
   BUSY_STATUS,
   INITIAL_STATUS,
   STEERING_STATUS,
-  STOP_CARD_FUNCTION,
   consumeRenderStream,
   createRenderState,
   finalizeRender,
@@ -115,6 +115,7 @@ import {
   emitWorkflowEvent,
   executeSession,
   interruptSessionExecution,
+  isRetryableSessionApiError,
   openSessionEventStream,
   turnMessagesFromEvent
 } from './session-api'
@@ -124,19 +125,15 @@ import { isChatStopCommand } from './stop-command'
 export function clampPlainText(text: string): string {
   if (messageUtf8Bytes({ text }) <= chatReplyLimits.message.maxBytes) return text
   const chars = Array.from(text)
-  let low = 0
-  let high = chars.length
-  while (low < high) {
-    const middle = Math.ceil((low + high) / 2)
-    if (messageUtf8Bytes({ text: `${chars.slice(0, middle).join('')}…` })
-      <= chatReplyLimits.message.maxBytes) low = middle
-    else high = middle - 1
-  }
-  return `${chars.slice(0, low).join('')}…`
+  const end = longestFittingEnd(chars, 0, part =>
+    messageUtf8Bytes({ text: `${part}…` }) <= chatReplyLimits.message.maxBytes)
+  return `${chars.slice(0, end).join('')}…`
 }
 
 /** Bounded re-opens of a dropped SSE stream before we give up and deliver. */
 const MAX_RESUME_ATTEMPTS = 3
+/** Doubles after each refused re-open, so a restarting api-rs has time to answer. */
+const STREAM_REOPEN_DELAY_MS = 1_000
 
 /**
  * Everything the identity gate needs about a request: whether GOOGLE signed it,
@@ -183,6 +180,7 @@ const RECOVERY_CONCURRENCY = 8
 const PROACTIVE_HISTORY_MESSAGES = 20
 const BOT_DISPLAY_NAME = 'Centaur'
 const STOPPED_BEFORE_START_TEXT = '⏹️ Stopped before the run started.'
+const ABANDONED_TEXT = '⚠️ Centaur could not finish this run. Send the message again to retry.'
 const SANDBOX_RERUN_STATUS = '_Centaur · continuing in the sandbox…_'
 const SANDBOX_RERUN_FAILED_TEXT = '⚠️ This request needs the sandbox, and the sandbox run could not complete it.'
 
@@ -211,7 +209,6 @@ export type Googlechatbot = {
   client: ChatEdgeClient
   state: StateAdapter
   stateConnected: Promise<void>
-  stateStatus: StateConnectionStatus
   /** Stop recurring work (recovery sweeps, polling), fail readiness, and wait
    * up to `timeoutMs` for in-flight turns. Returns how many are still running. */
   shutdown: (timeoutMs: number) => Promise<number>
@@ -228,17 +225,24 @@ export function createGooglechatbot(
   if (!options.state && !hasDatabase) {
     throw new Error('GOOGLECHATBOT_DATABASE_URL or DATABASE_URL is required')
   }
-  const state =
+  let reconnecting = false
+  const state: StateAdapter =
     options.state
-    ?? createDefaultState(config, undefined, error => {
+    ?? createDefaultState(config, error => {
+      logWarn('googlechatbot_state_pool_error', error)
       stateStatus.connected = false
-      stateStatus.lastError = error.message
       setGauge('googlechatbot_state_connected', 0)
+      // The pool replaces a dropped connection by itself; readiness returns as
+      // soon as a query succeeds again.
+      if (reconnecting) return
+      reconnecting = true
+      void ensureStateConnected(state, config, stateStatus).finally(() => {
+        reconnecting = false
+      })
     })
   const client = new ChatEdgeClient(config, { quotaState: state })
   const stateConnected = ensureStateConnected(state, config, stateStatus)
   const deduper = new EventDeduper(state, config.CHAT_EVENT_DEDUP_TTL_MS)
-  // Resolver for Google Chat's request-signing public keys (cached JWK set).
   const resolveChatKey = googleRequestKeyResolver()
   // Asks Google (once per space, then cached) whether a space really is a 1:1
   // DM. The request body cannot answer that: Chat's signed token binds no body.
@@ -263,14 +267,12 @@ export function createGooglechatbot(
       logError('googlechatbot_event_processing_failed', error)
     })
   }
-  const launchWork = (work: GoogleChatWorkObligation, source: 'live' | 'recovery'): Promise<void> => {
-    const inFlight = runtime.inFlightWork.get(work.workId)
-    if (inFlight) return inFlight
+  const launchWork = (work: GoogleChatWorkObligation, source: 'live' | 'recovery'): void => {
+    if (runtime.inFlightWork.has(work.workId)) return
     const promise = processWorkObligation(config, client, runtime, state, spaceVerifier, work, source)
       .finally(() => runtime.inFlightWork.delete(work.workId))
     runtime.inFlightWork.set(work.workId, promise)
     runInBackground(promise)
-    return promise
   }
 
   const app = new Hono()
@@ -330,8 +332,8 @@ export function createGooglechatbot(
       logWarn('googlechatbot_event_rejected', { reason: 'body_limit', status: body.status })
       return c.json({}, body.status)
     }
-    // Receipt is logged before parsing so oversized/unparseable deliveries are
-    // still visible; the shape log below only covers envelopes we accepted.
+    // Receipt is logged before parsing so unparseable deliveries are still
+    // visible; the shape log below only covers envelopes we accepted.
     logInfo('googlechatbot_webhook_received', {
       body_bytes: Buffer.byteLength(body, 'utf8'),
       route: c.req.path
@@ -403,7 +405,6 @@ export function createGooglechatbot(
         failures: 0,
         identityVerified: tokenCheck.verified,
         ...(userEmail ? { identityUserEmail: userEmail } : {}),
-        lastEventId: 0,
         stage: 'accepted',
         workId: randomUUID()
       }
@@ -414,7 +415,7 @@ export function createGooglechatbot(
       addGauge('googlechatbot_pending_render_obligations', 1)
       incr('googlechatbot_events_total', { outcome: 'accepted' })
       incr('googlechatbot_dedupe_total', { outcome: 'accepted' })
-      void launchWork(work, 'live')
+      launchWork(work, 'live')
       return c.json({})
     } catch (error) {
       await deduper.release(key, dedupeToken).catch(() => undefined)
@@ -503,18 +504,11 @@ export function createGooglechatbot(
     if (subject instanceof InputError) return c.json({ error: subject.message }, subject.status)
     const spaceName = spaceResource(c.req.param('spaceId'))
     if (!spaceName) return c.json({ error: 'invalid Google Chat space resource ID' }, 400)
-    const pageSize = Number(c.req.query('page_size') ?? '20') || 20
-    if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 1000) {
-      return c.json({ error: 'page_size must be between 1 and 1000' }, 400)
-    }
-    // `impersonate` (a requester email) lets reads fall back to DWD user auth so
-    // DM history is readable — app auth cannot read DMs. `filter` scopes to a
-    // single thread (thread.name = spaces/.../threads/...), matching Google's
-    // unquoted messages.list filter grammar and thread-history collection.
-    const impersonate = c.req.query('impersonate')
-    if (subject && impersonate) {
-      return c.json({ error: 'delegated subject and impersonate cannot be combined' }, 400)
-    }
+    const page = pageOptions(c)
+    if (page instanceof InputError) return c.json({ error: page.message }, page.status)
+    // `filter` scopes to a single thread (thread.name = spaces/.../threads/...),
+    // matching Google's unquoted messages.list filter grammar and thread-history
+    // collection.
     const filter = c.req.query('filter')
     const orderBy = c.req.query('order_by')
     const showDeleted = c.req.query('show_deleted')
@@ -524,13 +518,12 @@ export function createGooglechatbot(
     try {
       return c.json(
         await client.listMessages(spaceName, {
-          pageSize,
-          ...(c.req.query('page_token') ? { pageToken: c.req.query('page_token') } : {}),
+          pageSize: 20,
+          ...page,
           ...(filter ? { filter } : {}),
           ...(orderBy ? { orderBy } : {}),
           ...(showDeleted ? { showDeleted: true } : {}),
-          ...(subject ? { credential: { kind: 'delegated-etl-reader' as const, subject } } : {}),
-          ...(impersonate ? { impersonateSubject: impersonate } : {})
+          ...(subject ? { credential: { kind: 'delegated-etl-reader' as const, subject } } : {})
         })
       )
     } catch (error) {
@@ -562,10 +555,9 @@ export function createGooglechatbot(
     if (denied) return denied
     const subject = delegatedSubject(c)
     if (subject instanceof InputError) return c.json({ error: subject.message }, subject.status)
-    const spaceName = spaceResource(c.req.param('spaceId'))
     const messageName = messageResource(c.req.param('spaceId'), c.req.param('messageId'))
     const page = pageOptions(c)
-    if (!spaceName || !messageName) return c.json({ error: 'invalid Google Chat resource ID' }, 400)
+    if (!messageName) return c.json({ error: 'invalid Google Chat resource ID' }, 400)
     if (page instanceof InputError) return c.json({ error: page.message }, page.status)
     if (!subject && !client.canReadReactions()) {
       return c.json({ error: 'Google Chat reaction reads are not configured' }, 503)
@@ -585,10 +577,9 @@ export function createGooglechatbot(
     if (denied) return denied
     const subject = delegatedSubject(c)
     if (subject instanceof InputError) return c.json({ error: subject.message }, subject.status)
-    const spaceName = spaceResource(c.req.param('spaceId'))
     const messageName = messageResource(c.req.param('spaceId'), c.req.param('messageId'))
     const attachmentId = c.req.param('attachmentId')
-    if (!spaceName || !messageName || !validResourceId(attachmentId)) {
+    if (!messageName || !validResourceId(attachmentId)) {
       return c.json({ error: 'invalid Google Chat resource ID' }, 400)
     }
     try {
@@ -757,8 +748,6 @@ export function createGooglechatbot(
     if (!client.canSetupDm()) {
       return c.json({ error: 'Google Chat DM setup is not configured' }, 503)
     }
-    const body = await readJsonBody<Record<string, unknown>>(c, MAX_INTERNAL_JSON_BYTES)
-    if (body instanceof InputError) return c.json({ error: body.message }, body.status)
     try {
       return c.json(await client.setupDm(target))
     } catch (error) {
@@ -779,7 +768,7 @@ export function createGooglechatbot(
         state,
         enqueue: work => {
           addGauge('googlechatbot_pending_render_obligations', 1)
-          void launchWork(work, 'live')
+          launchWork(work, 'live')
         }
       }))
     }
@@ -802,7 +791,7 @@ export function createGooglechatbot(
     return runtime.background.size
   }
 
-  return { app, client, state, stateConnected, stateStatus, shutdown }
+  return { app, client, state, stateConnected, shutdown }
 }
 
 function proactivityFromConfig(config: AppConfig): ProactivityRuntime | undefined {
@@ -876,11 +865,6 @@ function messageResource(spaceId: string, messageId: string): string | null {
 /**
  * Bind a caller-supplied thread to the route's own space, so a scoped grant on
  * one space can't be used to write into a thread of another.
- *
- * This used to also `spaces.get` the destination to resolve its spaceType,
- * because thread options were suppressed outside named spaces. Google threads
- * DMs and group chats now (see ChatEdgeClient.createMessage), so that lookup
- * bought nothing but an API call in front of every send.
  */
 function internalThreadOptions(
   spaceName: string,
@@ -962,25 +946,10 @@ async function readBodyText(c: Context, limit: number): Promise<string | InputEr
 }
 
 async function readBodyBytes(c: Context, limit: number): Promise<Buffer | InputError> {
-  const declared = Number(c.req.header('content-length'))
-  if (Number.isFinite(declared) && declared > limit) {
-    return new InputError(413, 'request body exceeds the configured limit')
-  }
-  const reader = c.req.raw.body?.getReader()
-  if (!reader) return Buffer.alloc(0)
-  const chunks: Uint8Array[] = []
-  let size = 0
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    size += value.byteLength
-    if (size > limit) {
-      await reader.cancel()
-      return new InputError(413, 'request body exceeds the configured limit')
-    }
-    chunks.push(value)
-  }
-  return Buffer.concat(chunks)
+  const { data } = await boundedResponseBytes(c.req.raw, limit)
+  return data
+    ? Buffer.from(data)
+    : new InputError(413, 'request body exceeds the configured limit')
 }
 
 function pageOptions(c: Context): { pageSize?: number; pageToken?: string } | InputError {
@@ -1014,9 +983,7 @@ function internalFailure(c: Context, event: string, error: unknown): Response {
     ...(space ? { space } : {}),
     credential: c.req.header(DWD_SUBJECT_HEADER)
       ? 'delegated-etl-reader'
-      : c.req.query('impersonate')
-        ? 'impersonate'
-        : 'app',
+      : 'app',
     ...(error instanceof ChatApiError ? { status: error.status } : {})
   })
   return c.json({ error: 'Google Chat request failed' }, 502)
@@ -1032,9 +999,6 @@ async function classifyWork(
   state: StateAdapter,
   work: GoogleChatWorkObligation
 ): Promise<WorkKind> {
-  if (!work.action && work.envelope) {
-    work.action = googleChatWorkflowEvent(work.envelope, work.identityUserEmail) ?? undefined
-  }
   if (work.action) {
     return work.action.payload.invoked_function === STOP_CARD_FUNCTION ? 'stop-card' : 'action'
   }
@@ -1050,7 +1014,7 @@ async function classifyWork(
   }
   // An unmentioned "stop" in a thread that is answering without mentions ends
   // that participation; it is never worth a classifier call.
-  if (runtime.proactivity && proactiveSpaceAllowed(runtime.proactivity, probe.space_name)) {
+  if (runtime.proactivity?.spaces.includes(probe.space_name)) {
     const threadState = await state.get<GoogleChatThreadState>(threadStateKey(probe.thread_key))
     if (threadState?.proactiveEligible === true) return 'stop-text'
   }
@@ -1064,9 +1028,12 @@ export async function processWorkObligation(
   state: StateAdapter,
   spaceVerifier: SpaceDmVerifier,
   initial: GoogleChatWorkObligation,
-  source: 'live' | 'recovery' = 'live'
+  source: 'live' | 'recovery'
 ): Promise<void> {
-  const loaded = (await state.get<GoogleChatWorkObligation>(workKey(initial.workId))) ?? initial
+  // The record is deleted when its work finishes, so a caller's copy without one
+  // (a sweep's, read before the turn ended) must not run again.
+  const loaded = await state.get<GoogleChatWorkObligation>(workKey(initial.workId))
+  if (!loaded) return
   const kind = await classifyWork(config, runtime, state, loaded)
   // One lease per obligation: it keeps live and recovery processing of this
   // work exclusive and nothing more. Thread-level ordering lives in the
@@ -1078,14 +1045,15 @@ export async function processWorkObligation(
     return
   }
   try {
-    const work = (await state.get<GoogleChatWorkObligation>(workKey(initial.workId))) ?? loaded
+    const work = await state.get<GoogleChatWorkObligation>(workKey(initial.workId))
+    if (!work) return
     const age = Date.now() - Date.parse(work.acceptedAt)
     if (
       !Number.isFinite(age)
       || age > config.GOOGLECHATBOT_RECOVERY_MAX_OBLIGATION_AGE_MS
       || work.failures >= config.GOOGLECHATBOT_RECOVERY_FAILURE_BUDGET
     ) {
-      await finishWork(client, state, work)
+      await abandonWork(client, state, work)
       incr('googlechatbot_recovery_total', { outcome: 'abandoned', source })
       return
     }
@@ -1093,11 +1061,6 @@ export async function processWorkObligation(
     if (kind === 'action' || kind === 'stop-card') {
       if (kind === 'stop-card') await handleStopCard(config, client, state, work)
       else await handleChatAction(config, work.action!)
-      await state.set(
-        `googlechatbot:dedupe:${work.dedupeKey}`,
-        'completed',
-        config.CHAT_EVENT_DEDUP_TTL_MS
-      )
       await finishWork(client, state, work)
       incr('googlechatbot_recovery_total', { outcome: 'completed', source })
       return
@@ -1206,7 +1169,7 @@ export async function processWorkObligation(
       client,
       runtime,
       event,
-      work.ackMessageName ?? '',
+      work.ackMessageName,
       {
         verified: work.identityVerified,
         confirmSpace: spaceName => spaceVerifier.confirm(spaceName)
@@ -1225,9 +1188,11 @@ export async function processWorkObligation(
       logWarn('googlechatbot_work_lease_lost', { source, work_id: initial.workId })
       return
     }
-    const work = (await state.get<GoogleChatWorkObligation>(workKey(initial.workId))) ?? initial
-    work.failures += 1
-    await persistWork(state, work).catch(() => undefined)
+    const work = await state.get<GoogleChatWorkObligation>(workKey(initial.workId))
+    if (work) {
+      work.failures += 1
+      await persistWork(state, work).catch(() => undefined)
+    }
     incr('googlechatbot_recovery_total', { outcome: 'failed', source })
     logError('googlechatbot_work_failed', error, { source, work_id: initial.workId })
   } finally {
@@ -1254,32 +1219,59 @@ async function sharedThreadHistory(
     threadReply: event.chat.thread_reply,
     botUserName,
     historyLimit: config.GOOGLECHATBOT_THREAD_HISTORY_LIMIT
-  }).catch(error => {
-    logWarn('googlechatbot_thread_history_failed', error)
-    return []
   })
 }
 
 /** Every path through an obligation ends here, so this is where the delegated
- * reaction (if any) comes off the original message, whatever the outcome. */
+ * reaction (if any) comes off the original message, whatever the outcome, and
+ * where an alert that never got its run gives back its cooldown window. */
 async function finishWork(
   client: ChatEdgeClient,
   state: StateAdapter,
   work: GoogleChatWorkObligation
 ): Promise<void> {
   if (work.ackReactionName) {
-    const reactionName = work.ackReactionName
     try {
-      await client.deleteReaction(reactionName)
+      await client.deleteReaction(work.ackReactionName)
       incr('googlechatbot_reactions_total', { operation: 'delete', outcome: 'ok' })
     } catch (error) {
       incr('googlechatbot_reactions_total', { operation: 'delete', outcome: 'failed' })
       logWarn('googlechatbot_ack_reaction_delete_failed', error, { work_id: work.workId })
     }
   }
+  const messageName = work.event?.chat.message_name
+  if (work.appSender && work.event && messageName && work.proactiveRule && !work.executionId) {
+    await releaseRuleCooldown(state, {
+      messageName,
+      rule: work.proactiveRule,
+      spaceName: work.event.space_name,
+      text: normalizedEventText(work.event)
+    })
+  }
   await state.delete(workKey(work.workId))
   await clearWorkStop(state, work.workId).catch(() => undefined)
   addGauge('googlechatbot_pending_render_obligations', -1)
+}
+
+/** Give up on work past its age or failure budget. Its thread is told and
+ * freed, or "thinking" and the active-run flag would stay for good. */
+async function abandonWork(
+  client: ChatEdgeClient,
+  state: StateAdapter,
+  work: GoogleChatWorkObligation
+): Promise<void> {
+  if (work.event && work.ackMessageName && work.stage !== 'final') {
+    await clearStopControl(state, work.ackMessageName)
+    try {
+      await client.updateMessage(work.ackMessageName, { text: ABANDONED_TEXT, cardsV2: [] })
+    } catch (error) {
+      logWarn('googlechatbot_abandoned_ack_update_failed', error, { work_id: work.workId })
+    }
+    if (work.executionId) {
+      await finishThreadRun(client, state, work.event.thread_key, work.executionId)
+    }
+  }
+  await finishWork(client, state, work)
 }
 
 /** React to the message that starts a turn as the delegated actor. Never
@@ -1319,9 +1311,9 @@ export async function recoverWorkObligations(
   config: AppConfig,
   runtime: BotRuntime,
   state: StateAdapter,
-  launch: (work: GoogleChatWorkObligation, source: 'recovery') => Promise<void>
+  launch: (work: GoogleChatWorkObligation, source: 'recovery') => void
 ): Promise<void> {
-  const ids = await listPendingWorkIds(state, stateKeyPrefix(state, config))
+  const ids = await listPendingWorkIds(state, config.GOOGLECHATBOT_STATE_KEY_PREFIX)
   const pending: GoogleChatWorkObligation[] = []
   for (const id of ids) {
     const work = await state.get<GoogleChatWorkObligation>(workKey(id))
@@ -1337,22 +1329,15 @@ export async function recoverWorkObligations(
     while (runtime.inFlightWork.size >= RECOVERY_CONCURRENCY) {
       await Promise.race(runtime.inFlightWork.values()).catch(() => undefined)
     }
-    void launch(work, 'recovery')
+    launch(work, 'recovery')
   }
-}
-
-/** The adapter's own prefix when it exposes one (an injected test adapter can
- * differ from the deployment value), else the configured prefix. */
-function stateKeyPrefix(state: StateAdapter, config: AppConfig): string {
-  const prefix = (state as { keyPrefix?: unknown }).keyPrefix
-  return typeof prefix === 'string' && prefix ? prefix : config.GOOGLECHATBOT_STATE_KEY_PREFIX
 }
 
 function startRecoverySweeps(
   config: AppConfig,
   runtime: BotRuntime,
   state: StateAdapter,
-  launch: (work: GoogleChatWorkObligation, source: 'recovery') => Promise<void>
+  launch: (work: GoogleChatWorkObligation, source: 'recovery') => void
 ): () => void {
   let running = false
   const sweep = async () => {
@@ -1405,7 +1390,6 @@ async function recoverFinalRender(
       await consumeRenderStream(client, stream, target, renderState)
     }
     leaseLost.throwIfAborted()
-    work.lastEventId = lastEventId
     if (!renderState.terminal) renderState.error ??= renderState.streamError
     if (await divertToSandbox(client, stateAdapter, work, target, renderState)) return true
     work.canonicalFinal = {
@@ -1424,9 +1408,7 @@ async function recoverFinalRender(
     outcome,
     answer: renderState.answer
   })
-  await finishThreadRun(client, stateAdapter, work.event.thread_key, work.executionId, {
-    lastEventId: work.lastEventId
-  })
+  await finishThreadRun(client, stateAdapter, work.event.thread_key, work.executionId)
   return false
 }
 
@@ -1452,38 +1434,39 @@ async function divertToSandbox(
     return false
   }
   if (work.sandboxRerun !== 'eligible') return false
-  const { executionId, lastEventId } = work
+  const { executionId } = work
   work.sandboxRerun = 'requested'
   delete work.executionId
-  work.lastEventId = 0
   work.stage = 'thinking'
   await persistWork(durableState, work)
   // The thread is idle between the two runs, so a stop sent now is honoured
   // by the second handoff and the Stop button stays bound to this work.
-  await finishThreadRun(client, durableState, work.event.thread_key, executionId, { lastEventId })
+  await finishThreadRun(client, durableState, work.event.thread_key, executionId)
   incr('googlechatbot_runs_total', { outcome: 'sandbox_rerun' })
   logInfo('googlechatbot_sandbox_rerun', {
     thread_key: work.event.thread_key,
     reason: reason.slice(0, 200)
   })
-  if (target.ackMessageName) {
-    try {
-      const cardsV2 = await target.liveCards()
-      await client.updateMessage(target.ackMessageName, { text: SANDBOX_RERUN_STATUS, cardsV2 })
-    } catch (error) {
-      logWarn('googlechatbot_status_pulse_failed', error)
-    }
+  try {
+    const cardsV2 = await target.liveCards()
+    await client.updateMessage(target.ackMessageName, { text: SANDBOX_RERUN_STATUS, cardsV2 })
+  } catch (error) {
+    logWarn('googlechatbot_status_pulse_failed', error)
   }
   return true
 }
 
 function durableRenderTarget(config: AppConfig, state: StateAdapter, work: GoogleChatWorkObligation) {
-  if (!work.event) throw new Error('Google Chat work is missing its normalized event')
-  const ackMessageName = work.ackMessageName ?? ''
+  const { ackMessageName, event } = work
+  if (!event || !ackMessageName) {
+    throw new Error('Google Chat work is missing its normalized event or acknowledgement')
+  }
   return {
-    spaceName: work.event.space_name,
+    spaceName: event.space_name,
     ackMessageName,
-    threadName: work.event.chat.thread_name,
+    threadName: event.chat.thread_name,
+    consoleSessionWidget: work.consoleSessionWidget,
+    plainTextOnly: work.plainTextOnly,
     fallbackMessageId: `client-centaur-${work.workId.replace(/-/g, '')}`,
     liveCards: () => liveStopCards(config, state, ackMessageName)
   }
@@ -1496,7 +1479,6 @@ async function liveStopCards(
   state: StateAdapter,
   ackMessageName: string
 ): Promise<ReturnType<typeof stopControlCards>> {
-  if (!ackMessageName) return []
   const control = await state.get<StopControl>(stopControlKey(ackMessageName)).catch(() => null)
   return control ? stopControlCards(stopCardAction(config)) : []
 }
@@ -1513,7 +1495,7 @@ export function googleChatWorkflowEvent(
       .map(parameter => [parameter.key as string, parameter.value])
   )
   const parameters = { ...legacyParameters, ...envelope.common?.parameters }
-  const parameterFunction = ['__action_method_name__', 'actionName', 'method', 'invokedFunction', 'function']
+  const parameterFunction = ['__action_method_name__', 'actionName', 'method']
     .map(key => parameters[key])
     .find(value => typeof value === 'string')
   // A Workspace Add-on click echoes the app's endpoint URL as the invoked
@@ -1546,12 +1528,6 @@ function nonUrlFunctionName(value: string | undefined): string | undefined {
   return value
 }
 
-/** Compatibility helper retained for callers that only consume card clicks. */
-export function googleChatCardClickPayload(envelope: GoogleChatEnvelope): GoogleChatActionPayload | null {
-  const event = googleChatWorkflowEvent(envelope)
-  return event?.payload.event_type === 'card_click' ? event.payload : null
-}
-
 function actionType(envelope: GoogleChatEnvelope): GoogleChatActionType | null {
   if (envelope.type === 'CARD_CLICKED' && envelope.dialogEventType === 'SUBMIT_DIALOG') {
     return 'submit_form'
@@ -1577,17 +1553,12 @@ async function handleChatAction(config: AppConfig, event: GoogleChatWorkflowEven
   }
 }
 
-/** The handoff decision for one accepted message, made under the thread's
- * handoff lock: start an execution (and then render it outside the lock), or
- * end here because the message steered, was refused, was stopped, or was an
- * unmentioned reply that found a run already active. */
+/** What `renderTurn` needs of an execution that `handoffTurn` started. */
 type StartedTurn = {
   execution: { execution_id: string }
   session: Awaited<ReturnType<typeof createSession>>
   execute: GoogleChatTurnMessage
-  overrides: Awaited<ReturnType<MessageOverridesStrategy>>
-  spaceDefault: ReturnType<typeof resolveSpaceDefault>
-  resolvedHarnessType: string | undefined
+  requestedHarnessType: string
   resolvedModel: string | undefined
   resolvedProvider: string | undefined
   turnReasoning: string | undefined
@@ -1622,6 +1593,9 @@ async function driveSession(
     if (started) await renderTurn(config, client, event, ackMessageName, durableState, work, leaseLost, started)
   } catch (error) {
     if (error instanceof LeaseLostError) throw error
+    // The run goes on in api-rs and only its stream is out of reach: recovery
+    // re-opens it and delivers the answer.
+    if (work.executionId && !work.canonicalFinal && isRetryableSessionApiError(error)) throw error
     incr('googlechatbot_runs_total', { outcome: 'failed' })
     incr('centaur_session_delivery_total', { delivery_status: 'failed' })
     logError('googlechatbot_session_drive_failed', error)
@@ -1632,7 +1606,7 @@ async function driveSession(
     work.canonicalFinal = { answer: '', error: error instanceof Error ? error.message : String(error) }
     await persistWork(durableState, work)
     await clearStopControl(durableState, ackMessageName)
-    const delivered = await deliverDriveError(client, event, ackMessageName, error)
+    const delivered = await deliverDriveError(client, ackMessageName, error)
     if (!delivered) throw error
     work.stage = 'final'
     await persistWork(durableState, work)
@@ -1640,6 +1614,10 @@ async function driveSession(
   }
 }
 
+/** The handoff decision for one accepted message, made under the thread's
+ * handoff lock: start an execution (and then render it outside the lock), or
+ * end here because the message steered, was refused, was stopped, or was an
+ * unmentioned reply that found a run already active. */
 async function handoffTurn(
   config: AppConfig,
   client: ChatEdgeClient,
@@ -1695,23 +1673,23 @@ async function handoffTurn(
   // GOOGLECHATBOT_MESSAGE_OVERRIDES_STRATEGY=llm swaps the literal-flag parser
   // for an LLM that also understands natural-language requests.
   const parsedOverrides = await runtime.messageOverrides(execute.text)
-  // A sandbox rerun is this same message with `--claude` on it.
-  const overrides = sandboxRerun
-    ? { ...parsedOverrides, harnessType: SANDBOX_RERUN_HARNESS }
-    : parsedOverrides
+  const overrides = sandboxRerun ? sandboxRerunOverrides(parsedOverrides) : parsedOverrides
   execute.text = overrides.cleanedText
   // Explicit harness/model/provider selections are sticky per thread. Reasoning
   // remains a per-turn override and is deliberately not persisted.
-  const spaceDefault = resolveSpaceDefault(runtime.spaceDefaults, threadKey)
+  const configuredDefault = resolveSpaceDefault(runtime.spaceDefaults, threadKey)
+  const spaceDefault = sandboxRerun && configuredDefault
+    ? sandboxRerunOverrides(configuredDefault)
+    : configuredDefault
   let resolvedHarnessType =
-    overrides.harnessType ?? valueOrUndefined(threadState.harnessType) ?? spaceDefault?.harnessType
+    overrides.harnessType ?? threadState.harnessType ?? spaceDefault?.harnessType
   let resolvedModel =
     overrides.model
-    ?? (overrides.harnessType ? undefined : valueOrUndefined(threadState.model))
+    ?? (overrides.harnessType ? undefined : threadState.model)
     ?? spaceDefault?.model
   let resolvedProvider =
     overrides.provider
-    ?? (overrides.harnessType ? undefined : valueOrUndefined(threadState.provider))
+    ?? (overrides.harnessType ? undefined : threadState.provider)
     ?? spaceDefault?.provider
   const selectedOverrides = {
     harnessType: resolvedHarnessType,
@@ -1726,10 +1704,9 @@ async function handoffTurn(
   resolvedModel = enabledOverrides.model
   resolvedProvider = enabledOverrides.provider
   const pinnedPersonaId = Object.hasOwn(threadState, 'personaId')
-    ? valueOrUndefined(threadState.personaId)
+    ? threadState.personaId ?? undefined
     : overrides.personaId ?? spaceDefault?.personaId
-  const requestedHarnessType =
-    resolvedHarnessType ?? config.GOOGLECHATBOT_DEFAULT_HARNESS ?? 'codex'
+  const requestedHarnessType = resolvedHarnessType ?? config.GOOGLECHATBOT_DEFAULT_HARNESS
   const harnessDefaultModel = defaultModelForHarness(
     requestedHarnessType,
     harnessDefaultModels(config)
@@ -1833,21 +1810,24 @@ async function handoffTurn(
     // turn that holds the starter's grants after all.
     const steered = event.space_type === 'DIRECT_MESSAGE' ? appended : [execute]
     handoffLost.throwIfAborted()
-    await appendSessionMessages(config, threadKey, steered)
-    const held = await holdSteeringAck(client, ackMessageName)
-    await updateThreadState(durableState, threadKey, {
-      activeExecution: true,
-      forwardedMessageIds: steered.map(message => message.id),
-      ...(held ? { steeringAckMessageNames: [ackMessageName] } : {}),
-      ...dmTranscriptUpdate(event, execute),
-      ...eligibility
-    }, config.GOOGLECHATBOT_THREAD_HISTORY_LIMIT)
-    incr('googlechatbot_runs_total', { outcome: 'folded' })
-    logWarn('googlechatbot_folded_into_active_run', {
-      thread_key: threadKey,
-      message_id: execute.id
-    })
-    return noRun()
+    const { needsOwnRun } = await appendSessionMessages(config, threadKey, steered)
+    if (!needsOwnRun) {
+      const held = await holdSteeringAck(client, ackMessageName)
+      await updateThreadState(durableState, threadKey, {
+        activeExecution: true,
+        forwardedMessageIds: steered.map(message => message.id),
+        ...(held ? { steeringAckMessageNames: [ackMessageName] } : {}),
+        ...dmTranscriptUpdate(event, execute),
+        ...eligibility
+      }, config.GOOGLECHATBOT_THREAD_HISTORY_LIMIT)
+      incr('googlechatbot_runs_total', { outcome: 'folded' })
+      logWarn('googlechatbot_folded_into_active_run', {
+        thread_key: threadKey,
+        message_id: execute.id
+      })
+      return noRun()
+    }
+    // The run ended before the message reached it, so the message starts its own.
   }
 
   // Deliberately NOT appended before the execute: api-rs forwards appended
@@ -1898,8 +1878,7 @@ async function handoffTurn(
   } catch (error) {
     // The handoff lock serializes this bot's executes, but api-rs is the
     // authority: an execution it still reports active rejects the second
-    // execute on its one-active-execution index (409 once api-rs types the
-    // conflict; an opaque 500 on older servers). Re-check and fold into the
+    // execute on its one-active-execution index, as a 500 today. Re-check and fold into the
     // live run instead of erroring into the thread.
     if (work.proactive && classifyExecuteConflict(error) !== 'unrelated') {
       await skipProactiveTurn(client, ackMessageName, threadKey, execute.id)
@@ -1907,7 +1886,7 @@ async function handoffTurn(
     }
     const folded = await foldIntoActiveRun(config, client, threadKey, execute, ackMessageName, error, {
       conversationName: conversationName(event),
-      harnessType: resolvedHarnessType ?? config.GOOGLECHATBOT_DEFAULT_HARNESS,
+      harnessType: requestedHarnessType,
       // The other run started between the check and this execute, so read
       // its requester fresh rather than from the state loaded above.
       canFold: async () =>
@@ -1955,7 +1934,7 @@ async function handoffTurn(
     ...(disabledHarnessReset
       ? { harnessType: requestedHarnessType, model: null, provider: null }
       : {}),
-    ...(session.personaId !== undefined ? { personaId: session.personaId } : {})
+    personaId: session.personaId
   }, config.GOOGLECHATBOT_THREAD_HISTORY_LIMIT)
   work.executionId = execution.execution_id
   work.stage = 'rendering'
@@ -1977,9 +1956,7 @@ async function handoffTurn(
     execution,
     session,
     execute,
-    overrides,
-    spaceDefault,
-    resolvedHarnessType,
+    requestedHarnessType,
     resolvedModel,
     resolvedProvider,
     turnReasoning
@@ -1997,14 +1974,13 @@ async function renderTurn(
   started: StartedTurn
 ): Promise<boolean> {
   const threadKey = event.thread_key
-  const { execution, session, execute, resolvedHarnessType, resolvedModel, resolvedProvider, turnReasoning } = started
+  const { execution, session, execute, requestedHarnessType, resolvedModel, resolvedProvider, turnReasoning } = started
   const personaModel = session.personaModel
   // Match Slack response metadata: first response, every response, or disabled.
   const isFirstAssistantMessage = !event.history_messages?.length
   // The persisted harness can differ from this turn's selection when the
   // thread predates it or a persona pins one.
-  const effectiveHarnessType =
-    session.harnessType ?? resolvedHarnessType ?? config.GOOGLECHATBOT_DEFAULT_HARNESS
+  const effectiveHarnessType = session.harnessType ?? requestedHarnessType
   // Without an explicit --model/--opus/... override the harness runs its
   // configured default (CLAUDE_MODEL/CODEX_MODEL, else the baked harness
   // config); show that instead of dropping the model entirely.
@@ -2025,28 +2001,20 @@ async function renderTurn(
     session.unavailableRequestedPersonaId,
     session.personaId
   )
-  const consoleSessionWidget = isFirstAssistantMessage || includeResponseMetadata || fallbackNotice
-    ? buildResponseContextWidget({
-        harnessType: effectiveHarnessType,
-        metadataEnabled: includeResponseMetadata,
-        model: effectiveModel,
-        notice: fallbackNotice,
-        reasoning: effectiveReasoning,
-        serviceTier:
-          config.GOOGLECHATBOT_RESPONSE_SERVICE_TIER_ENABLED && (personaModel || !resolvedProvider)
-            ? defaultServiceTierForHarness(effectiveHarnessType)
-            : undefined
-      })
-    : undefined
-  const target = {
-    spaceName: event.space_name,
-    ackMessageName,
-    threadName: event.chat.thread_name,
-    consoleSessionWidget,
-    plainTextOnly: isPlainTextOnlyRequest(execute.text),
-    fallbackMessageId: `client-centaur-${work.workId.replace(/-/g, '')}`,
-    liveCards: () => liveStopCards(config, durableState, ackMessageName)
-  }
+  work.consoleSessionWidget = buildResponseContextWidget({
+    harnessType: effectiveHarnessType,
+    metadataEnabled: includeResponseMetadata,
+    model: effectiveModel,
+    notice: fallbackNotice,
+    reasoning: effectiveReasoning,
+    serviceTier:
+      config.GOOGLECHATBOT_RESPONSE_SERVICE_TIER_ENABLED && (personaModel || !resolvedProvider)
+        ? defaultServiceTierForHarness(effectiveHarnessType)
+        : undefined
+  })
+  work.plainTextOnly = isPlainTextOnlyRequest(execute.text)
+  await persistWork(durableState, work)
+  const target = durableRenderTarget(config, durableState, work)
 
   // Resume-on-drop: a dropped SSE connection leaves the answer half-written.
   // Re-open from the last event id (api-rs replays only newer events) and keep
@@ -2056,19 +2024,24 @@ async function renderTurn(
   let lastEventId = 0
   for (let attempt = 0; attempt < MAX_RESUME_ATTEMPTS && !state.terminal; attempt += 1) {
     leaseLost.throwIfAborted()
-    const stream = await openSessionEventStream(
-      config,
-      threadKey,
-      lastEventId,
-      execution.execution_id,
-      id => {
-        if (id > lastEventId) lastEventId = id
-      }
-    )
+    let stream
+    try {
+      stream = await openSessionEventStream(
+        config,
+        threadKey,
+        lastEventId,
+        execution.execution_id,
+        id => {
+          if (id > lastEventId) lastEventId = id
+        }
+      )
+    } catch (error) {
+      if (!isRetryableSessionApiError(error) || attempt + 1 >= MAX_RESUME_ATTEMPTS) throw error
+      logWarn('googlechatbot_render_stream_reopen_failed', error, { thread_key: threadKey })
+      await new Promise(resolve => setTimeout(resolve, STREAM_REOPEN_DELAY_MS * 2 ** attempt))
+      continue
+    }
     await consumeRenderStream(client, stream, target, state)
-    work.lastEventId = lastEventId
-    await persistWork(durableState, work)
-    await updateThreadState(durableState, threadKey, { lastEventId })
     if (!state.terminal && attempt + 1 < MAX_RESUME_ATTEMPTS) {
       incr('googlechatbot_render_resumes_total')
       logWarn('googlechatbot_render_stream_resuming', {
@@ -2094,7 +2067,7 @@ async function renderTurn(
     outcome: deliveryOutcome,
     answer: state.answer
   })
-  await finishThreadRun(client, durableState, threadKey, execution.execution_id, { lastEventId })
+  await finishThreadRun(client, durableState, threadKey, execution.execution_id)
   incr('googlechatbot_runs_total', { outcome: state.error ? 'failed' : 'completed' })
   // Reuse slackbotv2's delivery_status vocabulary so cross-bot dashboards
   // aggregate both: the final answer is written once and visible.
@@ -2143,7 +2116,7 @@ function applicableProactiveLayers(
 ): ProactiveLayer[] {
   const proactivity = runtime.proactivity
   if (!proactivity || event.space_type === 'DIRECT_MESSAGE') return []
-  if (!proactiveSpaceAllowed(proactivity, event.space_name)) return []
+  if (!proactivity.spaces.includes(event.space_name)) return []
   const rules = resolveProactivityRules(proactivity.rules, event.space_name)
   return proactiveLayers(rules, state, work.appSender ? 'app' : 'person')
 }
@@ -2168,7 +2141,6 @@ async function skipProactiveTurn(
 }
 
 async function deliverStoppedBeforeStart(client: ChatEdgeClient, ackMessageName: string): Promise<void> {
-  if (!ackMessageName) return
   try {
     await client.updateMessage(ackMessageName, { text: STOPPED_BEFORE_START_TEXT, cardsV2: [] })
   } catch (error) {
@@ -2186,14 +2158,13 @@ async function recordAssistantFinal(
   config: AppConfig,
   durableState: StateAdapter,
   event: NormalizedChatEvent,
-  target: { spaceName: string; ackMessageName: string; fallbackMessageId?: string },
+  target: { spaceName: string; ackMessageName: string; fallbackMessageId: string },
   delivery: { outcome: 'updated' | 'created'; answer: string }
 ): Promise<void> {
   if (event.space_type !== 'DIRECT_MESSAGE' || !delivery.answer.trim()) return
   const messageName = delivery.outcome === 'updated'
     ? target.ackMessageName
-    : target.fallbackMessageId && `${target.spaceName}/messages/${target.fallbackMessageId}`
-  if (!messageName) return
+    : `${target.spaceName}/messages/${target.fallbackMessageId}`
   const turn = assistantTurnMessage(messageName, delivery.answer)
   await appendSessionMessagesBestEffort(config, event.thread_key, [turn])
   await updateThreadState(durableState, event.thread_key, {
@@ -2227,10 +2198,6 @@ async function appendSessionMessagesBestEffort(
       message_count: messages.length
     })
   }
-}
-
-function valueOrUndefined(value: string | null | undefined): string | undefined {
-  return value ?? undefined
 }
 
 function normalizedEventText(event: NormalizedChatEvent): string {
@@ -2430,10 +2397,6 @@ async function replyInThread(
   }
 }
 
-function proactiveSpaceAllowed(proactivity: ProactivityRuntime, spaceName: string): boolean {
-  return proactivity.spaces.includes(spaceName)
-}
-
 /** A positive proactive decision: the operator rule that matched, if any. */
 type ProactiveAcceptance = { rule?: ProactivityRule }
 
@@ -2469,7 +2432,7 @@ async function shouldReplyProactively(
     })
   }
   const check = async (): Promise<{ skip: string } | { layers: ProactiveLayer[] }> => {
-    if (event.space_type === 'DIRECT_MESSAGE' || !proactiveSpaceAllowed(proactivity, event.space_name)) {
+    if (event.space_type === 'DIRECT_MESSAGE' || !proactivity.spaces.includes(event.space_name)) {
       return { skip: 'space' }
     }
     const threadState = (await state.get<GoogleChatThreadState>(threadStateKey(event.thread_key))) ?? {}
@@ -2520,9 +2483,9 @@ async function shouldReplyProactively(
     incr('googlechatbot_proactive_decisions_total', { outcome })
     logClassifierDecisions(event, layers, decisions, latencies, acceptedAs)
   }
-  const { error, layer, rule } = combineProactiveDecisions(layers, decisions, rules)
+  const { failed, layer, rule } = combineProactiveDecisions(layers, decisions, rules)
   if (!layer) {
-    settle(error === undefined ? 'decline' : 'error', 'declined')
+    settle(failed ? 'error' : 'decline', 'declined')
     return undefined
   }
   try {
@@ -2622,22 +2585,17 @@ async function repeatedAlert(
 }
 
 /** What the layers' answers add up to: the layer that accepted and the rule
- * that matched, or, when none accepted, the error of one that failed. */
+ * that matched, or, when none accepted, whether one failed. */
 function combineProactiveDecisions(
   layers: ProactiveLayer[],
   decisions: Array<PromiseSettledResult<ProactiveDecision>>,
   rules: ProactivityRule[] | undefined
-): { error?: string; layer?: ProactiveLayer; rule?: ProactivityRule } {
+): { failed?: boolean; layer?: ProactiveLayer; rule?: ProactivityRule } {
   const layer = layers.find((_, index) => {
     const result = decisions[index]!
     return result.status === 'fulfilled' && result.value.respond
   })
-  if (!layer) {
-    const failure = decisions.find(result => result.status === 'rejected')
-    if (!failure) return {}
-    const reason: unknown = failure.reason
-    return { error: reason instanceof Error ? reason.message : String(reason) }
-  }
+  if (!layer) return { failed: decisions.some(result => result.status === 'rejected') }
   // A matching rule shapes the reply even when the joined-thread layer
   // also accepted the message.
   const rulesDecision = decisions[layers.indexOf('rules')]
@@ -2660,7 +2618,6 @@ function proactiveThreadMessage(
 
 async function deliverDriveError(
   client: ChatEdgeClient,
-  event: NormalizedChatEvent,
   ackMessageName: string,
   error: unknown
 ): Promise<boolean> {
@@ -2669,15 +2626,8 @@ async function deliverDriveError(
   // upstream error cannot leave the user on "thinking".
   const text = clampPlainText(`⚠️ Centaur could not start this run: ${detail}`)
   try {
-    if (ackMessageName) {
-      await client.updateMessage(ackMessageName, { text, cardsV2: [] })
-      incr('googlechatbot_delivery_total', { outcome: 'error_updated' })
-      return true
-    }
-    await client.createMessage(event.space_name, { text }, {
-      threadName: event.chat.thread_name
-    })
-    incr('googlechatbot_delivery_total', { outcome: 'error_created' })
+    await client.updateMessage(ackMessageName, { text, cardsV2: [] })
+    incr('googlechatbot_delivery_total', { outcome: 'error_updated' })
     return true
   } catch (deliverError) {
     logError('googlechatbot_drive_error_delivery_failed', deliverError)
@@ -2704,8 +2654,6 @@ async function foldIntoActiveRun(
   let active = conflictClass === 'conflict'
   if (!active) {
     try {
-      // Same harness/name as the original createSession: a mismatched
-      // harness_type would turn this idempotent re-check into its own 409.
       const recheck = await createSession(
         config,
         threadKey,
@@ -2723,7 +2671,9 @@ async function foldIntoActiveRun(
     await refuseFoldForOtherRequester(client, ackMessageName, threadKey, execute.id)
     return 'refused'
   }
-  await appendSessionMessages(config, threadKey, [execute])
+  // The other run ended first: report the refused execute rather than claim the
+  // message was added to it.
+  if ((await appendSessionMessages(config, threadKey, [execute])).needsOwnRun) return false
   const steeringAckHeld = await holdSteeringAck(client, ackMessageName)
   incr('googlechatbot_runs_total', { outcome: 'folded' })
   logWarn('googlechatbot_folded_into_active_run', {
@@ -2746,7 +2696,6 @@ async function refuseFoldForOtherRequester(
 ): Promise<void> {
   incr('googlechatbot_runs_total', { outcome: 'refused_other_requester' })
   logWarn('googlechatbot_fold_refused_other_requester', { thread_key: threadKey, message_id: messageId })
-  if (!ackMessageName) return
   try {
     await client.updateMessage(ackMessageName, { text: BUSY_STATUS, cardsV2: [] })
   } catch (error) {
@@ -2761,7 +2710,6 @@ async function refuseFoldForOtherRequester(
  * notice instead; `finishThreadRun` deletes it. Falls back to removing the
  * bubble when the edit fails so no "thinking…" is stranded. */
 async function holdSteeringAck(client: ChatEdgeClient, ackMessageName: string): Promise<boolean> {
-  if (!ackMessageName) return false
   try {
     await client.updateMessage(ackMessageName, { text: STEERING_STATUS, cardsV2: [] })
     return true
@@ -2783,8 +2731,7 @@ async function finishThreadRun(
   client: ChatEdgeClient,
   durableState: StateAdapter,
   threadKey: string,
-  executionId: string | undefined,
-  update: Partial<GoogleChatThreadState> = {}
+  executionId: string | undefined
 ): Promise<void> {
   const held = await withThreadHandoff(durableState, threadKey, async lost => {
     const current =
@@ -2795,7 +2742,6 @@ async function finishThreadRun(
     }
     lost.throwIfAborted()
     await updateThreadState(durableState, threadKey, {
-      ...update,
       activeExecution: false,
       activeExecutionId: null,
       activeRequesterEmail: null,
@@ -2809,7 +2755,6 @@ async function finishThreadRun(
 /** Best-effort removal of the eager "thinking…" ack when this event won't
  * produce its own answer (it was folded into an already-running turn). */
 async function removeAck(client: ChatEdgeClient, ackMessageName: string): Promise<void> {
-  if (!ackMessageName) return
   try {
     await client.deleteMessage(ackMessageName)
   } catch (error) {
@@ -2862,6 +2807,7 @@ export function parseChatBody(rawBody: string): GoogleChatEnvelope | null {
   } catch {
     return null
   }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
 
   // Google Workspace Add-ons (v2) envelopes nest the v1 fields under `chat`,
   // split into typed payload buckets. Unwrap into the v1 shape normalize.ts
@@ -2915,12 +2861,8 @@ export function parseChatBody(rawBody: string): GoogleChatEnvelope | null {
       const payload = rawPayload as Record<string, unknown>
       const metadata = payload.appCommandMetadata as GoogleChatEnvelope['appCommandMetadata']
         | undefined
-      const effectiveType =
-        type === 'CARD_CLICKED' && payload.dialogEventType === 'SUBMIT_DIALOG'
-          ? 'SUBMIT_FORM'
-          : type
       return {
-        type: effectiveType,
+        type,
         eventTime,
         authorizationEventObject,
         user,

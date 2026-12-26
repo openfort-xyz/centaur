@@ -614,9 +614,7 @@ export class ChatEdgeClient {
    * user-auth scope; the self-granted `chat.bot` scope is rejected with 403.
    *
    * App auth cannot read DM spaces at all (Google returns 400 "DMs are not
-   * supported for methods requiring app authentication..."). When that happens
-   * we transparently retry as the impersonated user (DWD), which is the only
-   * headless way to read a DM's history — mirroring how uploads impersonate.
+   * supported for methods requiring app authentication...").
    */
   async listMessages(
     spaceName: string,
@@ -627,8 +625,6 @@ export class ChatEdgeClient {
       orderBy?: string
       showDeleted?: boolean
       credential?: ChatCredential
-      /** Requester email to impersonate (DWD) if app auth is refused on a DM. */
-      impersonateSubject?: string
     } = {}
   ): Promise<{ messages?: ChatListMessage[]; nextPageToken?: string }> {
     const params = new URLSearchParams()
@@ -639,27 +635,7 @@ export class ChatEdgeClient {
     if (opts.showDeleted) params.set('showDeleted', 'true')
     const query = params.toString()
     const path = `${spaceName}/messages${query ? `?${query}` : ''}`
-    try {
-      return await this.request('GET', path, undefined, { credential: opts.credential })
-    } catch (error) {
-      // DMs reject app auth; retry as the requesting human, the only member who
-      // can read the DM. No subject (e.g. out-of-domain requester) → give up.
-      if (!this.isAppAuthDmError(error) || !opts.impersonateSubject) throw error
-      const userToken = await this.getUserReadToken(opts.impersonateSubject)
-      if (!userToken) throw error
-      return await this.request('GET', path, undefined, { token: userToken })
-    }
-  }
-
-  /**
-   * True for the specific Google Chat failure where app auth is refused on a DM
-   * space. The message is stable ("DMs are not supported for methods requiring
-   * app authentication...") and rides a 400; match on it so we only fall back to
-   * the heavier user-impersonation path for this case, not for every read error.
-   */
-  private isAppAuthDmError(error: unknown): boolean {
-    const message = error instanceof Error ? error.message : String(error)
-    return message.includes('DMs are not supported')
+    return this.request('GET', path, undefined, { credential: opts.credential })
   }
 
   /**
@@ -1214,7 +1190,7 @@ function parseByteSize(value: string | undefined): number | undefined {
   return Number.isSafeInteger(parsed) ? parsed : undefined
 }
 
-function contentLength(response: Response): number | undefined {
+function contentLength(response: Pick<Response, 'headers'>): number | undefined {
   return parseByteSize(response.headers.get('content-length') ?? undefined)
 }
 
@@ -1228,8 +1204,10 @@ async function boundedResponseText(
   return new TextDecoder().decode(body.data)
 }
 
-async function boundedResponseBytes(
-  response: Response,
+/** Read a response's, or an inbound request's, body up to `maxBytes`; past
+ * that the body is cancelled and `data` is absent. */
+export async function boundedResponseBytes(
+  response: Pick<Response, 'body' | 'headers'>,
   maxBytes: number
 ): Promise<{ data?: ArrayBuffer; size: number }> {
   const declared = contentLength(response)

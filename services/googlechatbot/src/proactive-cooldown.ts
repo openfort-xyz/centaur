@@ -97,6 +97,17 @@ export async function claimRuleCooldown(
   return { repeats, threadName: first.threadName }
 }
 
+/** Closes the window an alert opened when its turn never ran, so the next
+ * firing is investigated. A window another message opened stays. */
+export async function releaseRuleCooldown(
+  state: StateAdapter,
+  claim: Pick<RuleCooldownClaim, 'messageName' | 'rule' | 'spaceName' | 'text'>
+): Promise<void> {
+  const key = ruleCooldownKey(claim.spaceName, claim.rule, normalizeAlertTitle(claim.text))
+  const record = await state.get<CooldownRecord>(key)
+  if (record?.messageName === claim.messageName) await state.delete(key)
+}
+
 /** The line posted in a repeat's thread instead of a new investigation. */
 export function repeatNotice(hit: RuleCooldownHit, cooldownMs: number): string {
   const times = hit.repeats === 1 ? 'once' : `${hit.repeats} times`

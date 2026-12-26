@@ -960,43 +960,6 @@ describe('ChatEdgeClient conversation resources', () => {
     expect(authorizations).toEqual(['Bearer reader-token-1', 'Bearer reader-token-2'])
   })
 
-  test('retries DM history as the requesting user when app auth is refused', async () => {
-    const assertionPayloads: Array<Record<string, string>> = []
-    const authorizations: string[] = []
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).includes('oauth2.googleapis.com/token')) {
-        assertionPayloads.push(assertionClaims(init))
-        return Response.json({
-          access_token: assertionPayloads.length === 1 ? 'app-token' : 'requester-token',
-          expires_in: 3600
-        })
-      }
-      const authorization = String(new Headers(init?.headers).get('authorization'))
-      authorizations.push(authorization)
-      return authorization === 'Bearer app-token'
-        ? Response.json({
-            error: {
-              message: 'DMs are not supported for methods requiring app authentication'
-            }
-          }, { status: 400 })
-        : Response.json({ messages: [{ name: 'spaces/A/messages/M1', text: 'prior DM turn' }] })
-    }) as typeof fetch
-    const client = chatClient({
-      GOOGLE_SERVICE_ACCOUNT_JSON: await serviceAccountJson()
-    })
-
-    const page = await client.listMessages('spaces/A', {
-      impersonateSubject: 'requester@example.com'
-    })
-
-    expect(page.messages?.[0]?.text).toBe('prior DM turn')
-    expect(assertionPayloads[1]).toMatchObject({
-      sub: 'requester@example.com',
-      scope: 'https://www.googleapis.com/auth/chat.messages.readonly'
-    })
-    expect(authorizations).toEqual(['Bearer app-token', 'Bearer requester-token'])
-  })
-
   test('fails closed when DM delegation is absent', async () => {
     const client = chatClient()
     await expect(client.setupDm('person@example.com')).rejects.toBeInstanceOf(ChatConfigurationError)
