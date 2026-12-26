@@ -143,6 +143,8 @@ export type GoogleChatWorkObligation = {
    * answer looks the same as a live one (see RenderTarget). */
   consoleSessionWidget?: GoogleChatCardWidget
   plainTextOnly?: boolean
+  /** The acknowledgement already holds the first part of the answer. */
+  firstPartShown?: boolean
   dedupeKey: string
   /** Parsed authenticated envelope, retained until background normalization. */
   envelope?: GoogleChatEnvelope

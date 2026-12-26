@@ -92,6 +92,8 @@ export type RenderTarget = {
    * without them would silently strip the button. Re-read per edit so a stop
    * that already landed is not re-added; the final replaces them. */
   liveCards?: () => Promise<GoogleChatMessage['cardsV2']>
+  /** Called once the acknowledgement holds the first part of a longer answer. */
+  onFirstPartShown?: () => Promise<void>
 }
 
 type FinalMessageBody = Partial<GoogleChatMessage> & { fallbackText?: string }
@@ -241,10 +243,13 @@ async function deliverFinal(
       try {
         await client.updateMessage(target.ackMessageName, update)
         outcome = 'updated'
-        continue
       } catch (error) {
         if (!(error instanceof ChatApiError) || error.status !== 404) throw error
         logWarn('googlechatbot_final_ack_not_found_creating_replacement', error)
+      }
+      if (outcome === 'updated') {
+        if (bodies.length > 1) await target.onFirstPartShown?.()
+        continue
       }
     }
     await createFinalPart(client, target, body, index)

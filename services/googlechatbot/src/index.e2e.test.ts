@@ -703,6 +703,36 @@ describe('googlechatbot webhook e2e', () => {
     expect((await state.get<GoogleChatThreadState>(key))?.activeExecution).toBe(false)
   })
 
+  test('abandoning a long answer keeps the part already shown', async () => {
+    const state = createMemoryState()
+    await state.connect()
+    const work = obligation({
+      ackMessageName: 'spaces/AAAA/messages/ACK1',
+      canonicalFinal: { answer: 'x'.repeat(40_000) },
+      executionId: 'exec-long',
+      failures: 4,
+      stage: 'rendering'
+    })
+    await acceptWork(state, work)
+
+    const runtime = createGooglechatbot(loadConfig({
+      ...CHATBOT_ENV, GOOGLECHATBOT_RECOVERY_SWEEP_INTERVAL_MS: '100'
+    }), { state })
+    const shown: Array<string | undefined> = []
+    runtime.client.updateMessage = async (_name, body) => {
+      shown.push(body.text)
+      return {}
+    }
+    runtime.client.createMessage = async () => {
+      throw new ChatApiError('POST', 'spaces/AAAA/messages', 500, 'INTERNAL')
+    }
+    await waitFor(async () => (await state.get(workKey(work.workId))) === null)
+    await runtime.shutdown(1_000)
+
+    expect(shown).toHaveLength(1)
+    expect(shown[0]).toStartWith('xxx')
+  })
+
   test('two recovery instances lease one action and clean stale/failure-budget work', async () => {
     const state = createMemoryState()
     await state.connect()
