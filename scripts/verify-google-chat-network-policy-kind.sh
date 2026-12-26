@@ -15,7 +15,6 @@ kind get clusters | grep -Fxq "$cluster" || {
   echo "Kind cluster not found for context: $context" >&2
   exit 2
 }
-kubectl config get-contexts "$context" >/dev/null
 
 namespace="centaur-gchat-network-${RANDOM}"
 rendered="$(mktemp)"

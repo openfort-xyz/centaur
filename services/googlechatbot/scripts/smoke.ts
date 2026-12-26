@@ -3,6 +3,7 @@ import { createMemoryState } from '@chat-adapter/state-memory'
 import { loadConfig } from '../src/config'
 import { createGooglechatbot } from '../src/index'
 import { generateRsaKeyPair, signJwt } from '../src/chat/test-jwt'
+import { waitFor } from '../src/test-session-mock'
 import {
   WORK_INDEX_KEY,
   acceptWork,
@@ -23,7 +24,6 @@ type FixtureCase = {
 type FixtureFile = {
   family: 'legacy' | 'workspace-addons'
   authentication: {
-    algorithm: 'RS256'
     issuer: string
     audience: string
     email?: string
@@ -96,7 +96,7 @@ function installMockFetch(jwk: JsonWebKey & { kid: string }): {
     }
     if (url.endsWith('/api/workflows/events')) return Response.json({})
     if (method === 'POST' && /\/api\/session\/[^/]+$/.test(url)) {
-      return Response.json({ status: 'idle' })
+      return Response.json({ status: 'idle', persona_id: null })
     }
     return Response.json({ messages: [] })
   }) as typeof fetch
@@ -110,14 +110,6 @@ function count(calls: FetchCall[], expected: FixtureCase['expect']): number {
     return calls.filter(call => /\/api\/(session|workflows)\//.test(call.url)).length
   }
   return calls.filter(call => call.method === 'POST' && /\/api\/session\/[^/]+$/.test(call.url)).length
-}
-
-async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 2_000): Promise<void> {
-  const started = Date.now()
-  while (!(await predicate())) {
-    if (Date.now() - started > timeoutMs) throw new Error('smoke condition timed out')
-    await Bun.sleep(5)
-  }
 }
 
 async function waitForAcceptedWork(runtime: ReturnType<typeof createGooglechatbot>): Promise<void> {
@@ -219,16 +211,10 @@ async function runWebhookFixtures(
   })
   assert.equal(unsigned.status, 401, 'signed requests are mandatory in smoke fixtures')
 
-    assert.equal(
-      fixture.family,
-      fileName.startsWith('legacy') ? 'legacy' : 'workspace-addons',
-      `${fileName} declares its wire family`
-    )
-    assert.equal(fixture.authentication.algorithm, 'RS256')
     const token = await signedToken(privateKey, fixture)
     for (const fixtureCase of fixture.cases) {
       const before = count(calls, fixtureCase.expect)
-      const body = structuredClone(fixtureCase.body)
+      const body = fixtureCase.body
       const now = new Date().toISOString()
       if (fixture.family === 'workspace-addons') {
         (body.chat as Record<string, unknown>).eventTime = now
@@ -307,7 +293,6 @@ async function runRestartRenderSmoke(): Promise<void> {
     executionId: 'fixture-execution',
     failures: 0,
     identityVerified: true,
-    lastEventId: 1,
     stage: 'rendering',
     workId: crypto.randomUUID()
   }

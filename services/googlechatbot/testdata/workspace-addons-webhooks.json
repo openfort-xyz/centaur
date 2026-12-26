@@ -1,7 +1,6 @@
 {
   "family": "workspace-addons",
   "authentication": {
-    "algorithm": "RS256",
     "issuer": "https://accounts.google.com",
     "audience": "https://chat.example.test/api/chat/events",
     "email": "addon@example.iam.gserviceaccount.com",

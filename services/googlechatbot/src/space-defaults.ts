@@ -86,10 +86,9 @@ export function spaceIdFromThreadId(threadId: string): string | undefined {
 
 /** Resolves the space default for a thread, or undefined when none applies. */
 export function resolveSpaceDefault(
-  defaults: SpaceDefaults | undefined,
+  defaults: SpaceDefaults,
   threadId: string
 ): HarnessOverrides | undefined {
-  if (!defaults) return undefined
   const spaceId = spaceIdFromThreadId(threadId)
   if (!spaceId) return undefined
   return defaults[spaceId]

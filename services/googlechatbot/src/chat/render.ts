@@ -12,9 +12,6 @@ export function messageUtf8Bytes(message: unknown): number {
   return Buffer.byteLength(JSON.stringify(message), 'utf8')
 }
 
-/** Google Chat renders Markdown in card text only when textSyntax is MARKDOWN. */
-const MARKDOWN = 'MARKDOWN' as const
-
 export function markdownToChatMessage(markdown: string): {
   /** Full answer for the card-less (plain) path. */
   text: string
@@ -25,18 +22,9 @@ export function markdownToChatMessage(markdown: string): {
   // either a column-aligned monospace fence (compact, plain tables) or a
   // responsive record list (wide/link-heavy tables). Applied to BOTH the card
   // body and the plain-text path so a table never leaks raw `| a | b |` pipes
-  // or dash soup regardless of which delivery path is taken. (Name kept for the
-  // public test import; it now does more than fence.)
+  // or dash soup regardless of which delivery path is taken.
   const fenced = fenceMarkdownTables(trimmed)
 
-  // The card body and the plain `text` field disagree on newlines (verified live
-  // by posting probe cards): a card textParagraph renders a single `\n` as a line
-  // break but COLLAPSES a blank line (`\n\n`) to nothing, mashing consecutive
-  // paragraphs onto one line ("…no new package releases.**Product & SDK**"). The
-  // plain `text` field does the opposite (blank line = paragraph break). So
-  // normalise the CARD source only — collapse blank lines to single breaks —
-  // and flatten inline markup in card prose, which cards would otherwise
-  // fragment onto separate lines (see flattenCardProseInline).
   const cards = splitMarkdownToCards(flattenCardProseInline(normalizeCardBreaks(fenced)))
   const cardsV2 = cards.map((card, index) => ({
     cardId: `card-${index}`,
@@ -47,6 +35,10 @@ export function markdownToChatMessage(markdown: string): {
     text: toChatTextMarkup(fenced),
     cardsV2
   }
+}
+
+function isListItem(line: string): boolean {
+  return /^\s*([-*+]|\d+\.)\s/.test(line)
 }
 
 /**
@@ -65,28 +57,17 @@ export function markdownToChatMessage(markdown: string): {
  * Card-path only; the plain `text` field already treats a blank line as a break.
  */
 export function normalizeCardBreaks(markdown: string): string {
-  const isListItem = (l: string) => /^\s*([-*+]|\d+\.)\s/.test(l)
   const isHorizontalRule = (l: string) => /^\s*([-*_])\1{2,}\s*$/.test(l)
-  // A `<br>` directly before a list item orphans the item (renders literal), and
-  // a card already breaks on a single `\n`, so a raw `<br>` the model emits is
-  // redundant at best and harmful before a list — turn each into a real newline
-  // (fence-aware: never touch `<br>` inside a ``` code block).
-  const lines = expandBreaksOutsideFences(markdown)
+  const lines = mapOutsideFences(markdown, line => line.replace(/<br\s*\/?>/gi, '\n'))
   const out: string[] = []
-  let inFence = false
   let lastContent: string | null = null
   let sawBlank = false
 
-  for (const line of lines) {
-    if (line.trimStart().startsWith('```')) {
-      inFence = !inFence
+  for (const { line, fenced } of markFences(lines)) {
+    if (fenced) {
       out.push(line)
       lastContent = line
       sawBlank = false
-      continue
-    }
-    if (inFence) {
-      out.push(line)
       continue
     }
     if (line.trim() === '') {
@@ -105,48 +86,68 @@ export function normalizeCardBreaks(markdown: string): string {
   return out.join('\n')
 }
 
-/** Split into lines, turning `<br>` into newlines on non-fence lines only. */
-function expandBreaksOutsideFences(markdown: string): string[] {
-  const out: string[] = []
+function isFence(line: string): boolean {
+  return line.trimStart().startsWith('```')
+}
+
+/** Each line with whether it belongs to a ``` block, the fence lines included. */
+function markFences(markdown: string): Array<{ line: string; fenced: boolean }> {
   let inFence = false
-  for (const line of markdown.split('\n')) {
-    if (line.trimStart().startsWith('```')) {
-      inFence = !inFence
-      out.push(line)
-      continue
-    }
-    if (inFence) {
-      out.push(line)
-      continue
-    }
-    out.push(...line.replace(/<br\s*\/?>/gi, '\n').split('\n'))
-  }
-  return out
+  return markdown.split('\n').map(line => {
+    if (!isFence(line)) return { line, fenced: inFence }
+    inFence = !inFence
+    return { line, fenced: true }
+  })
+}
+
+/** Rewrite each line outside ``` fences; fences and the code in them stay as they are. */
+function mapOutsideFences(markdown: string, rewrite: (line: string) => string): string {
+  return markFences(markdown)
+    .map(({ line, fenced }) => fenced ? line : rewrite(line))
+    .join('\n')
+}
+
+// Emphasis needs a non-space character just inside both markers, and `_` never
+// opens or closes inside a word: `2 * 3 * 4` and `max_widget_count` are text.
+const STAR_ITALIC = /(?<!\*)\*(?![\s*])([^*\n]*[^\s*])\*(?!\*)/g
+const STAR_BOLD = /\*\*(?!\s)([^*\n]*[^\s*])\*\*/g
+const UNDERSCORE_ITALIC = underscoreEmphasis('_')
+const UNDERSCORE_BOLD = underscoreEmphasis('__')
+
+function underscoreEmphasis(marker: string): RegExp {
+  const word = '[\\p{L}\\p{N}]'
+  const content = `((?:[^_\\n]|(?<=${word})_+(?=${word}))+)`
+  return new RegExp(`(?<!${word}|_)${marker}(?![\\s_])${content}(?<!\\s)${marker}(?!${word}|_)`, 'gu')
+}
+
+/** Rewrite a line's markup with its `code` spans and URLs set aside, so they stay verbatim. */
+function rewriteMarkup(line: string, rewrite: (masked: string) => string): string {
+  const verbatim: string[] = []
+  const masked = line.replace(
+    /`[^`\n]+`|https?:\/\/[^\s<>|()[\]*`~]*[^\s<>|()[\]*`~_]/g,
+    match => `\uE000${verbatim.push(match) - 1}\uE001`
+  )
+  return rewrite(masked)
+    .replace(/\uE000(\d+)\uE001/g, (match, index) => verbatim[Number(index)] ?? match)
+}
+
+function stripEmphasis(text: string): string {
+  return text
+    .replace(STAR_ITALIC, '$1')
+    .replace(STAR_BOLD, '$1')
+    .replace(STAR_ITALIC, '$1') // the italic left over from ***both***
+    .replace(UNDERSCORE_BOLD, '$1')
+    .replace(UNDERSCORE_ITALIC, '$1')
 }
 
 /** Strip inline markdown that a card section `header` (plain text only) can't render. */
 export function stripInlineMarkdown(text: string): string {
-  let plain = stripMarkdownLinkTargets(text)
-  for (const marker of ['**', '__', '*', '_']) plain = stripPairedMarker(plain, marker)
-  return plain
-    .replace(/~~(.+?)~~/g, '$1') // ~~strike~~ → strike
+  return rewriteMarkup(
+    stripMarkdownLinkTargets(text),
+    masked => stripEmphasis(masked).replace(/~~(.+?)~~/g, '$1') // ~~strike~~ → strike
+  )
     .replace(/`([^`]+)`/g, '$1') // `code` → code
     .trim()
-}
-
-function stripPairedMarker(text: string, marker: string): string {
-  const out: string[] = []
-  let cursor = 0
-  while (cursor < text.length) {
-    const start = text.indexOf(marker, cursor)
-    if (start < 0) break
-    const end = text.indexOf(marker, start + marker.length)
-    if (end < 0) break
-    out.push(text.slice(cursor, start), text.slice(start + marker.length, end))
-    cursor = end + marker.length
-  }
-  out.push(text.slice(cursor))
-  return out.join('')
 }
 
 function stripMarkdownLinkTargets(text: string): string {
@@ -203,7 +204,7 @@ function standaloneImage(line: string): { altText: string; imageUrl: string } | 
 }
 
 export function hasStandaloneImage(markdown: string): boolean {
-  return markdown.split('\n').some(line => standaloneImage(line) !== null)
+  return markFences(markdown).some(({ line, fenced }) => !fenced && standaloneImage(line) !== null)
 }
 
 /**
@@ -213,45 +214,28 @@ export function hasStandaloneImage(markdown: string): boolean {
  * `<url|label>`, and has no heading concept — so without this they leak as
  * literal asterisks, raw URLs, and `#` prefixes (observed live on a weather
  * answer). The plain surface is the primary one: card textParagraphs fragment
- * every inline span onto its own line (see NEEDS_CARD_RE in renderer.ts), so
+ * every inline span onto its own line (see RenderTarget in renderer.ts), so
  * answers are only readable here. Fence-aware: lines inside ``` blocks pass
  * through untouched (Chat renders the fence natively, and a `# comment` inside
  * code must not become a bold line).
  */
 export function toChatTextMarkup(text: string): string {
-  const out: string[] = []
-  let inFence = false
-  for (const line of text.split('\n')) {
-    if (line.trimStart().startsWith('```')) {
-      inFence = !inFence
-      out.push(line)
-      continue
-    }
-    if (inFence) {
-      out.push(line)
-      continue
-    }
+  return mapOutsideFences(text, line => {
     // `# Heading` → a bold line (`*Heading*`), the closest Chat-markup analog.
     // Inner markers are stripped first so `## **X**` nests to `*X*`, not `***X***`.
     const heading = headingText(line)
-    if (heading) {
-      out.push(`*${stripInlineMarkdown(heading)}*`)
-      continue
-    }
-    out.push(
-      line
-        // `[label](url)` → `<url|label>`; skip image embeds (`![alt](url)`).
-        .replace(/(?<!!)\[([^\]]+)\]\(([^)\s]+)\)/g, '<$2|$1>')
-        // GFM `*italic*` → Chat `_italic_` — in Chat markup a single `*` is
-        // BOLD, so leaving it would silently promote italics. Runs before the
-        // `**bold**` conversion; the lookarounds keep it off `**` runs.
-        .replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '_$1_')
-        .replace(/\*\*([^*\n]+)\*\*/g, '*$1*') // **bold** → *bold*
-        .replace(/__([^_\n]+)__/g, '*$1*') // __bold__ → *bold*
-        .replace(/~~([^~\n]+)~~/g, '~$1~') // ~~strike~~ → ~strike~
-    )
-  }
-  return out.join('\n')
+    if (heading) return `*${stripInlineMarkdown(heading)}*`
+    return rewriteMarkup(line, masked => masked
+      // `[label](url)` → `<url|label>`; skip image embeds (`![alt](url)`).
+      .replace(/(?<!!)\[([^\]]+)\]\(([^)\s]+)\)/g, '<$2|$1>')
+      // GFM `*italic*` → Chat `_italic_` — in Chat markup a single `*` is
+      // BOLD, so leaving it would silently promote italics. Runs before the
+      // `**bold**` conversion; the lookarounds keep it off `**` runs.
+      .replace(STAR_ITALIC, '_$1_')
+      .replace(STAR_BOLD, '*$1*') // **bold** → *bold*
+      .replace(UNDERSCORE_BOLD, '*$1*') // __bold__ → *bold*
+      .replace(/~~([^~\n]+)~~/g, '~$1~')) // ~~strike~~ → ~strike~
+  })
 }
 
 /**
@@ -265,47 +249,24 @@ export function toChatTextMarkup(text: string): string {
  *  - whole-line bold (`**Pseudo heading**`, record-list row titles) — the span
  *    already owns the line, so "fragmenting" it changes nothing and the bold
  *    is wanted;
- *  - standalone image embeds — the italic rule below eats paired `_` out of the
- *    URL (`screenshot_2026_08_19.png` → `screenshot202608_19.png`), and the line
- *    still matches standaloneImage afterwards, so a widget is emitted pointing at
- *    a URL that 404s. A broken imageUrl is not an API error, so the card just
- *    renders blank with nothing logged.
+ *  - standalone image embeds — they become image widgets downstream.
  * Fences pass through untouched. Links become `label (url)` — an `<a>`/`[]()`
  * span would fragment too. Card-path only; the plain path renders inline
  * markup fine via toChatTextMarkup.
  */
 export function flattenCardProseInline(markdown: string): string {
-  const isListItem = (l: string) => /^\s*([-*+]|\d+\.)\s/.test(l)
   const isHeading = (l: string) => /^\s*#{1,6}\s/.test(l)
   const isWholeLineBold = (l: string) => /^\s*\*\*[^*]+\*\*:?\s*$/.test(l)
-  const out: string[] = []
-  let inFence = false
-  for (const line of markdown.split('\n')) {
-    if (line.trimStart().startsWith('```')) {
-      inFence = !inFence
-      out.push(line)
-      continue
+  return mapOutsideFences(markdown, line => {
+    if (isListItem(line) || isHeading(line) || isWholeLineBold(line) || standaloneImage(line)) {
+      return line
     }
-    if (
-      inFence
-      || isListItem(line)
-      || isHeading(line)
-      || isWholeLineBold(line)
-      || standaloneImage(line)
-    ) {
-      out.push(line)
-      continue
-    }
-    out.push(
-      line
-        .replace(/(?<!!)\[([^\]]+)\]\(([^)\s]+)\)/g, '$1 ($2)') // [label](url) → label (url)
-        .replace(/(\*\*|__)([^*_\n]+)\1/g, '$2') // **bold** / __bold__ → bold
-        .replace(/(\*|_)([^*_\n]+)\1/g, '$2') // *italic* / _italic_ → italic
-        .replace(/~~([^~\n]+)~~/g, '$1') // ~~strike~~ → strike
-        .replace(/`([^`\n]+)`/g, '$1') // `code` → code
-    )
-  }
-  return out.join('\n')
+    return rewriteMarkup(line, masked => stripEmphasis(
+      masked.replace(/(?<!!)\[([^\]]+)\]\(([^)\s]+)\)/g, '$1 ($2)') // [label](url) → label (url)
+    ).replace(/~~([^~\n]+)~~/g, '$1')) // ~~strike~~ → strike
+      // `code` → code, unless the card would then read the code as emphasis.
+      .replace(/`([^`\n]+)`/g, (span, code) => stripEmphasis(code) === code ? code : span)
+  })
 }
 
 /**
@@ -375,7 +336,30 @@ function splitMarkdownToCards(markdown: string): GoogleChatCardSection[][] {
     currentText = ''
   }
 
-  for (const line of markdown.split('\n')) {
+  // The fence and language of the code block being collected.
+  let openFence: string | undefined
+  // A block that outgrows one widget is closed there and reopened in the next.
+  const appendLine = (line: string) => {
+    const closing = openFence === undefined ? '' : '```\n'
+    if (currentText && Buffer.byteLength(`${currentText}${line}\n${closing}`, 'utf8') > MAX_TEXT_BYTES) {
+      currentText += closing
+      flushText()
+      if (openFence !== undefined) currentText = `${openFence}\n`
+    }
+    currentText += `${line}\n`
+  }
+
+  for (const { line, fenced } of markFences(markdown)) {
+    if (fenced) {
+      // A code line too long for one widget is cut so that each part stays fenced.
+      const room = MAX_TEXT_BYTES - Buffer.byteLength(`${openFence ?? ''}\n\n\`\`\`\n`, 'utf8')
+      for (const part of line ? splitUtf8Text(line, room) : ['']) appendLine(part)
+      if (isFence(line)) {
+        openFence = openFence === undefined ? /^```[\w+#.-]{0,30}/.exec(line.trimStart())?.[0] : undefined
+      }
+      continue
+    }
+
     const heading = headingText(line)
     if (heading) {
       flushText()
@@ -398,8 +382,7 @@ function splitMarkdownToCards(markdown: string): GoogleChatCardSection[][] {
       continue
     }
 
-    currentText += line + '\n'
-    if (Buffer.byteLength(currentText, 'utf8') > MAX_TEXT_BYTES) flushText()
+    appendLine(line)
   }
   flushText()
   flushPendingHeader()
@@ -410,8 +393,29 @@ function splitMarkdownToCards(markdown: string): GoogleChatCardSection[][] {
 
 function buildTextWidgets(text: string): GoogleChatCardWidget[] {
   return splitUtf8Text(text, MAX_TEXT_BYTES).map((part) => ({
-    textParagraph: { text: part, textSyntax: MARKDOWN }
+    textParagraph: { text: part, textSyntax: 'MARKDOWN' }
   }))
+}
+
+/** End of the longest run of code points from `start` that `fits`; `start` when none does. */
+export function longestFittingEnd(
+  codePoints: string[],
+  start: number,
+  fits: (text: string) => boolean
+): number {
+  let low = start + 1
+  let high = codePoints.length
+  let end = start
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2)
+    if (fits(codePoints.slice(start, middle).join(''))) {
+      end = middle
+      low = middle + 1
+    } else {
+      high = middle - 1
+    }
+  }
+  return end
 }
 
 /** Split without cutting a Unicode code point; concatenating the result is lossless. */
@@ -422,19 +426,9 @@ export function splitUtf8Text(input: string, maxBytes: number): string[] {
   const chunks: string[] = []
   let start = 0
   while (start < codePoints.length) {
-    let low = start + 1
-    let high = codePoints.length
-    let end = start
-    while (low <= high) {
-      const middle = Math.floor((low + high) / 2)
-      const candidate = codePoints.slice(start, middle).join('')
-      if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) {
-        end = middle
-        low = middle + 1
-      } else {
-        high = middle - 1
-      }
-    }
+    const end = longestFittingEnd(
+      codePoints, start, text => Buffer.byteLength(text, 'utf8') <= maxBytes
+    )
     if (end === start) throw new Error('maxBytes is too small for one Unicode code point')
     chunks.push(codePoints.slice(start, end).join(''))
     start = end
@@ -476,7 +470,6 @@ export function fenceMarkdownTables(markdown: string): string {
       !inFence &&
       line.includes('|') &&
       next !== undefined &&
-      next.includes('|') &&
       isTableSeparator(next)
 
     if (!isTableStart) {
@@ -486,7 +479,7 @@ export function fenceMarkdownTables(markdown: string): string {
 
     const block: string[] = [line]
     i += 1
-    while (i < lines.length && lines[i]!.includes('|') && lines[i]!.trim() !== '') {
+    while (i < lines.length && lines[i]!.includes('|')) {
       block.push(lines[i]!)
       i += 1
     }
@@ -544,7 +537,8 @@ function tableRowsToList(rows: string[][]): string[] {
 
   for (const row of rows.slice(2)) {
     if (!row.some(cell => cell.trim())) continue
-    const title = row[0]?.trim()
+    // The whole title is bold, so emphasis inside it would only leave stray markers.
+    const title = rewriteMarkup(row[0]?.trim() ?? '', stripEmphasis)
     if (title) out.push(`**${title}**`)
     for (let c = 1; c < Math.max(header.length, row.length); c += 1) {
       const value = row[c]?.trim()
@@ -554,6 +548,7 @@ function tableRowsToList(rows: string[][]): string[] {
     }
     out.push('')
   }
+  if (!out.length) return [header.filter(Boolean).join(' | ')]
   while (out.length && out[out.length - 1] === '') out.pop()
   return out
 }

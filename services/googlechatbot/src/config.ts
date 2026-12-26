@@ -2,13 +2,12 @@ import { z } from 'zod'
 import { STOP_CARD_FUNCTION } from './constants'
 import { isHarnessEnabled, parseEnabledHarnesses } from './harness-routing'
 
-const strictBoolean = z
+const strictBoolean = (defaultValue: 'true' | 'false') => z
   .enum(['true', 'false', '1', '0'])
-  .default('true')
+  .default(defaultValue)
   .transform(value => value === 'true' || value === '1')
 
 const EnvSchema = z.object({
-  NODE_ENV: z.string().default('development'),
   PORT: z.coerce.number().int().positive().default(3002),
 
   // Google service account key (raw JSON, not a file path). Used for the
@@ -85,21 +84,16 @@ const EnvSchema = z.object({
   GOOGLECHATBOT_CHAT_API_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
 
   // Comma/space-separated email-domain allowlist for verified inbound identity.
-  // The bot is OPEN to all domains until set. Legacy Chat events have no signed
-  // user email and therefore fail closed when this allowlist is configured.
+  // The bot is OPEN to all domains until set. Events whose sender email cannot be
+  // resolved are rejected when this is set.
   GOOGLECHATBOT_ALLOWED_DOMAIN: z
     .string()
     .default('')
-    .transform(value =>
-      value
-        .split(/[\s,]+/)
-        .map(part => part.trim())
-        .filter(Boolean)
-    ),
+    .transform(value => value.split(/[\s,]+/).filter(Boolean)),
 
   // Verify the bearer using the selected ingress mode's issuer and audience.
   // Disable only for local fixtures. Production rollback must disable ingress.
-  GOOGLECHATBOT_REQUIRE_SIGNED_REQUESTS: strictBoolean,
+  GOOGLECHATBOT_REQUIRE_SIGNED_REQUESTS: strictBoolean('true'),
 
   // Inbound authentication contracts are not interchangeable. Keep the
   // issuer, audience, key set, and signer identity paired to the configured
@@ -132,10 +126,7 @@ const EnvSchema = z.object({
   // every response, or no responses.
   GOOGLECHATBOT_RESPONSE_METADATA_MODE: z.enum(['first', 'always', 'never']).default('first'),
   // Include the baked Codex service tier when response metadata is rendered.
-  GOOGLECHATBOT_RESPONSE_SERVICE_TIER_ENABLED: z
-    .string()
-    .default('false')
-    .transform(value => value === 'true' || value === '1'),
+  GOOGLECHATBOT_RESPONSE_SERVICE_TIER_ENABLED: strictBoolean('false'),
 
   // Deployment defaults for the harness models (mirrored from sandbox.extraEnv
   // by the chart, same as slackbotv2) so the response footer names the model
@@ -153,10 +144,7 @@ const EnvSchema = z.object({
   // Opt-in: continue a thread on a plain reply (no re-@mention), like Slack's
   // subscribed-thread mode. OFF by default — only enable when the app is
   // configured to receive all messages in the space, or it will not see replies.
-  GOOGLECHATBOT_FOLLOW_UP_THREADS: z
-    .string()
-    .default('false')
-    .transform(value => value === 'true' || value === '1'),
+  GOOGLECHATBOT_FOLLOW_UP_THREADS: strictBoolean('false'),
   GOOGLECHATBOT_THREAD_HISTORY_LIMIT: z.coerce.number().int().positive().max(1000).default(50),
   GOOGLECHATBOT_ATTACHMENT_AGGREGATE_MAX_BYTES: z.coerce
     .number()
@@ -172,8 +160,8 @@ const EnvSchema = z.object({
   GOOGLECHATBOT_MESSAGE_OVERRIDES_STRATEGY: z
     .enum(['flags', 'llm'])
     .default('flags'),
-  // Required for the "llm" strategy; the strategy no-ops (no overrides) when
-  // unset. Wired by the chart from the same secret key slackbotv2 reads.
+  // Required for the "llm" strategy; without it only literal --flags
+  // are parsed. Wired by the chart from the same secret key slackbotv2 reads.
   OPENAI_API_KEY: z.string().optional(),
   GOOGLECHATBOT_MESSAGE_OVERRIDES_OPENAI_BASE_URL: z.string().optional(),
   GOOGLECHATBOT_MESSAGE_OVERRIDES_MODEL: z.string().default('gpt-6-luna'),
@@ -185,11 +173,7 @@ const EnvSchema = z.object({
   // for every space: the space list is required when enabled. Unmentioned
   // messages are collected by a bounded poller over spaces.messages.list, so
   // the Chat app does not need the "receive all messages" configuration.
-  GOOGLECHATBOT_PROACTIVITY_ENABLED: z
-    .string()
-    .default('false')
-    .transform(value => value === 'true' || value === '1'),
-  GOOGLECHATBOT_PROACTIVITY_CLASSIFIER: z.enum(['openai']).default('openai'),
+  GOOGLECHATBOT_PROACTIVITY_ENABLED: strictBoolean('false'),
   GOOGLECHATBOT_PROACTIVITY_MODEL: z.string().default('gpt-6-luna'),
   GOOGLECHATBOT_PROACTIVITY_OPENAI_API_KEY: z.string().optional(),
   GOOGLECHATBOT_PROACTIVITY_OPENAI_BASE_URL: z.string().optional(),
@@ -262,7 +246,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 function parseSpaceList(value: string): string[] {
   const spaces = value
     .split(/[\s,]+/)
-    .map(part => part.trim())
     .filter(Boolean)
     .map(part => (part.startsWith('spaces/') ? part : `spaces/${part}`))
   if (spaces.some(space => !/^spaces\/[A-Za-z0-9._-]{1,256}$/.test(space))) {

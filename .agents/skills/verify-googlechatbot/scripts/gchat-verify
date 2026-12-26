@@ -233,9 +233,11 @@ cmd_down() {
     pg_ctl -D "$RUN_DIR/pg" -m fast -w stop >/dev/null
     echo "stopped postgres on $PG_PORT"
   fi
-  mkdir -p "$EVIDENCE_DIR"
-  cp "$RUN_DIR/bot.log" "$EVIDENCE_DIR/final.bot.log"
-  cp "$RUN_DIR/postgres.log" "$EVIDENCE_DIR/final.postgres.log"
+  # A failed `up` may have stopped before either process wrote its log.
+  local log
+  for log in bot postgres; do
+    [[ ! -f "$RUN_DIR/$log.log" ]] || cp "$RUN_DIR/$log.log" "$EVIDENCE_DIR/final.$log.log"
+  done
   trash "$RUN_DIR"
   if [[ -f "$ROOT/current" && "$(cat "$ROOT/current")" == "$RUN" ]]; then trash "$ROOT/current"; fi
   echo "evidence kept at $EVIDENCE_DIR"

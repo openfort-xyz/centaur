@@ -29,7 +29,7 @@ export type RuleCooldownHit = { threadName: string; repeats: number }
  * The alert's first two lines with what varies between firings of one incident
  * removed: timestamps, counts and measured values (a number after `=`, `(` or
  * `:`, a decimal, or a number with a unit). Identifiers stay, digits included:
- * node-7, pro_<uuid>, `chain 8453`, an IP address. So two incidents that differ
+ * node-7, pro_<uuid>, `chain 8453`, `chain_id=8453`, an IP address. So two incidents that differ
  * only in what fired do not share a window. Empty when no word is left.
  */
 export function normalizeAlertTitle(text: string): string {
@@ -38,7 +38,7 @@ export function normalizeAlertTitle(text: string): string {
     .toLowerCase()
     .replace(/\d{4}-\d{2}-\d{2}[t ][\d:.]+(?:z|[+-]\d{2}:?\d{2})?/g, ' ')
     .replace(/\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b/g, 'ip_$1_$2_$3_$4')
-    .replace(/([=(:]\s*)-?\d[\d.,]*(?:[a-z]{1,2}|%)?/g, '$1 ')
+    .replace(/(?<!(?:^|[^a-z0-9])(?:chain|project)?(?:id|chain|shard|port)\s*)([=(:]\s*)-?\d[\d.,]*(?:[a-z]{1,2}|%)?/g, '$1 ')
     .replace(/(?<![\p{L}\p{N}_])-?\d+(?:\.\d+)+(?:[a-z]{1,2}|%)?(?![\p{L}\p{N}_])/gu, ' ')
     .replace(/(?<![\p{L}\p{N}_-])\d+(?:ms|s|m|h|d|kb|mb|gb|%)(?![\p{L}\p{N}_-])/gu, ' ')
     .split(/[^\p{L}\p{N}_-]+/u)
@@ -50,10 +50,6 @@ export function normalizeAlertTitle(text: string): string {
   return /\p{L}/u.test(key) ? key : ''
 }
 
-export function ruleCooldownKey(spaceName: string, rule: string, title: string): string {
-  return `${KEY_PREFIX}${spaceName}:${rule}:${title}`
-}
-
 export type RuleCooldownClaim = {
   cooldownMs: number
   messageName: string
@@ -61,6 +57,10 @@ export type RuleCooldownClaim = {
   spaceName: string
   text: string
   threadName: string
+}
+
+function ruleCooldownKey(claim: Pick<RuleCooldownClaim, 'rule' | 'spaceName'>, title: string): string {
+  return `${KEY_PREFIX}${claim.spaceName}:${claim.rule}:${title}`
 }
 
 /**
@@ -74,7 +74,7 @@ export async function claimRuleCooldown(
 ): Promise<RuleCooldownHit | undefined> {
   const title = normalizeAlertTitle(claim.text)
   if (!title) return undefined
-  const key = ruleCooldownKey(claim.spaceName, claim.rule, title)
+  const key = ruleCooldownKey(claim, title)
   const mine: CooldownRecord = {
     messageName: claim.messageName,
     startedAt: Date.now(),
@@ -95,6 +95,17 @@ export async function claimRuleCooldown(
   })
   const repeats = new Set(await state.getList<string>(repeatsKey)).size
   return { repeats, threadName: first.threadName }
+}
+
+/** Closes the window an alert opened when its turn never ran, so the next
+ * firing is investigated. A window another message opened stays. */
+export async function releaseRuleCooldown(
+  state: StateAdapter,
+  claim: Pick<RuleCooldownClaim, 'messageName' | 'rule' | 'spaceName' | 'text'>
+): Promise<void> {
+  const key = ruleCooldownKey(claim, normalizeAlertTitle(claim.text))
+  const record = await state.get<CooldownRecord>(key)
+  if (record?.messageName === claim.messageName) await state.delete(key)
 }
 
 /** The line posted in a repeat's thread instead of a new investigation. */

@@ -1,7 +1,6 @@
 {
   "family": "legacy",
   "authentication": {
-    "algorithm": "RS256",
     "issuer": "chat@system.gserviceaccount.com",
     "audience": "fixture-project"
   },

@@ -48,9 +48,8 @@ export type ProactivePollerDeps = {
   rules?: ProactivityRules
   state: StateAdapter
   enqueue: (work: GoogleChatWorkObligation) => void
-  /** Test seams. */
+  /** Test seam. */
   now?: () => number
-  intervalMs?: number
 }
 
 export function cursorKey(spaceName: string): string {
@@ -62,15 +61,15 @@ function pollLeaseKey(spaceName: string): string {
 }
 
 /** Where listing resumes: the newest createTime handled and every message
- * name seen at exactly that time. The next list uses `>=` so messages that
- * share the cursor's timestamp across a page boundary are not skipped; the
- * names keep the ones already handled from being accepted twice after the
+ * name seen at exactly that time. The next list looks back one nanosecond
+ * with `>` so messages that share the cursor's timestamp across a page boundary
+ * are not skipped; the names keep the ones already handled from being accepted twice after the
  * dedupe key expires. */
 export type PollCursor = { createTime: string; names: string[] }
 
 /** Start the recurring poll; returns a function that stops it. */
 export function startProactivePoller(deps: ProactivePollerDeps): () => void {
-  const intervalMs = deps.intervalMs ?? deps.config.GOOGLECHATBOT_PROACTIVITY_POLL_INTERVAL_MS
+  const intervalMs = deps.config.GOOGLECHATBOT_PROACTIVITY_POLL_INTERVAL_MS
   let running = false
   let stopped = false
   const tick = async () => {
@@ -122,12 +121,19 @@ export async function pollSpace(
       cursor = { createTime: new Date(now()).toISOString(), names: [] }
       await state.set(cursorKey(spaceName), cursor)
     }
-    const botUserName = await client.getBotUserName(spaceName).catch(() => undefined)
+    let lookupError: unknown
+    const botUserName = await client.getBotUserName(spaceName).catch(error => {
+      lookupError = error
+      return undefined
+    })
+    if (!botUserName) {
+      logWarn('googlechatbot_proactive_bot_user_unknown', { error: lookupError, space_name: spaceName })
+    }
     let pageToken: string | undefined
     // Advances only past messages that were fully handled, in order: a
     // message the bot could not durably accept stays ahead of the cursor and
     // is listed again next pass instead of being dropped.
-    let handled: PollCursor = { ...cursor, names: [...cursor.names] }
+    let handled: PollCursor = cursor
     let halted = false
     for (let page = 0; page < MAX_PAGES_PER_TICK && !halted; page += 1) {
       const listed = await client.listMessages(spaceName, {
@@ -293,7 +299,6 @@ async function considerMessage(
       identityVerified: !appSender,
       ...(appSender ? { appSender } : {}),
       ...(userEmail ? { identityUserEmail: userEmail } : {}),
-      lastEventId: 0,
       stage: 'accepted',
       workId: randomUUID()
     }

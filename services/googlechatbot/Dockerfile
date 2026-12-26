@@ -33,7 +33,6 @@ WORKDIR /repo/services/googlechatbot
 ENV NODE_ENV=production
 
 EXPOSE 3002
-ENV PORT=3002
 # Run as the non-root `bun` user (uid/gid 1000) shipped by the base image; the bot only needs
 # read access to /repo and listens on 3002 (>1024), so no ownership changes are required.
 USER bun

@@ -5,6 +5,7 @@ use crate::{
     Result,
     areas::principals::PRINCIPAL_COLUMNS,
     config::{SecretValues, Subject, build_config},
+    google_chat_permissions::user_id_for_verified_email,
     models::Config,
 };
 
@@ -94,11 +95,10 @@ pub async fn principal_is_linked_to_another_google_account(
     .await?)
 }
 
-/// The Console user a Google Chat principal's verified labels name, by the
-/// rules of Console's `User.for_google_account`: the user who signs in with
-/// Google account `subject`; else the one user known by `email` (their stored
-/// email or a verified Google sign-in email), unless a subject was given and
-/// that user signs in with a different Google account.
+/// The Console user a Google Chat principal's verified labels name: the user
+/// who signs in with Google account `subject`; else the one user known by
+/// `email` (their stored email or a verified Google sign-in email), unless a
+/// subject was given and that user signs in with a different Google account.
 pub async fn find_user_id_for_google_account(
     pool: &PgPool,
     subject: Option<&str>,
@@ -115,30 +115,8 @@ pub async fn find_user_id_for_google_account(
             return Ok(by_subject);
         }
     }
-    let known: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM users WHERE email = $1 \
-         UNION \
-         SELECT user_id FROM user_identities \
-         WHERE provider = 'google' AND email_verified AND email = $1",
-    )
-    .bind(email)
-    .fetch_all(pool)
-    .await?;
-    let [user] = known[..] else {
-        return Ok(None);
-    };
-    if subject.is_some() {
-        let has_google_account: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM user_identities WHERE provider = 'google' AND user_id = $1)",
-        )
-        .bind(user)
-        .fetch_one(pool)
-        .await?;
-        if has_google_account {
-            return Ok(None);
-        }
-    }
-    Ok(Some(user))
+    let mut conn = pool.acquire().await?;
+    user_id_for_verified_email(&mut conn, email, subject.is_some()).await
 }
 
 /// The principal's own configuration with every secret value redacted: what

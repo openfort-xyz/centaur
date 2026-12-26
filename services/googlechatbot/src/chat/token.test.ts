@@ -1,7 +1,7 @@
 import { test, expect, describe, beforeAll } from 'bun:test'
 import {
   GOOGLE_CHAT_SA_ISSUER,
-  GOOGLE_REQUEST_ISSUERS,
+  GOOGLE_OIDC_ISSUERS,
   googleRequestKeyResolver,
   verifyGoogleSignedJwt
 } from './token'
@@ -26,20 +26,20 @@ function claims(overrides: Record<string, unknown> = {}): Record<string, unknown
 describe('verifyGoogleSignedJwt', () => {
   test('accepts a well-formed, correctly-signed Google Chat token', async () => {
     const token = await signJwt({ privateKey: pair.privateKey, kid: KID, claims: claims() })
-    const out = await verifyGoogleSignedJwt({ token, audiences: [AUD], allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
+    const out = await verifyGoogleSignedJwt({ token, audience: AUD, allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
     expect(out.ok).toBe(true)
   })
 
   test('rejects a token minted for a different audience', async () => {
     const token = await signJwt({ privateKey: pair.privateKey, kid: KID, claims: claims({ aud: 'someone-else' }) })
-    const out = await verifyGoogleSignedJwt({ token, audiences: [AUD], allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
+    const out = await verifyGoogleSignedJwt({ token, audience: AUD, allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
     expect(out.ok).toBe(false)
     if (!out.ok) expect(out.reason).toMatch(/^audience_mismatch\(aud=someone-else\)$/)
   })
 
   test('rejects a token from the wrong issuer', async () => {
     const token = await signJwt({ privateKey: pair.privateKey, kid: KID, claims: claims({ iss: 'attacker@evil.example' }) })
-    const out = await verifyGoogleSignedJwt({ token, audiences: [AUD], allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
+    const out = await verifyGoogleSignedJwt({ token, audience: AUD, allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
     expect(out.ok).toBe(false)
     if (!out.ok) expect(out.reason).toMatch(/^issuer_mismatch\(iss=attacker@evil\.example\)$/)
   })
@@ -50,14 +50,14 @@ describe('verifyGoogleSignedJwt', () => {
       kid: KID,
       claims: claims({ iat: NOW - 300, exp: NOW - 31 })
     })
-    const out = await verifyGoogleSignedJwt({ token, audiences: [AUD], allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
+    const out = await verifyGoogleSignedJwt({ token, audience: AUD, allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
     expect(out).toEqual({ ok: false, reason: 'token_expired' })
   })
 
   test('rejects a token signed by an unrelated key (forged signature)', async () => {
     const attacker = await generateRsaKeyPair()
     const token = await signJwt({ privateKey: attacker.privateKey, kid: KID, claims: claims() })
-    const out = await verifyGoogleSignedJwt({ token, audiences: [AUD], allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
+    const out = await verifyGoogleSignedJwt({ token, audience: AUD, allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
     expect(out).toEqual({ ok: false, reason: 'bad_signature' })
   })
 
@@ -65,33 +65,26 @@ describe('verifyGoogleSignedJwt', () => {
     const token = await signJwt({ privateKey: pair.privateKey, kid: KID, claims: claims() })
     const [h, , s] = token.split('.')
     const forged = `${h}.${base64url(JSON.stringify(claims({ aud: AUD, sub: 'escalated' })))}.${s}`
-    const out = await verifyGoogleSignedJwt({ token: forged, audiences: [AUD], allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
+    const out = await verifyGoogleSignedJwt({ token: forged, audience: AUD, allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
     expect(out).toEqual({ ok: false, reason: 'bad_signature' })
   })
 
   test('rejects the alg=none downgrade', async () => {
     const token = await signJwt({ privateKey: pair.privateKey, kid: KID, alg: 'none', claims: claims() })
-    const out = await verifyGoogleSignedJwt({ token, audiences: [AUD], allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
+    const out = await verifyGoogleSignedJwt({ token, audience: AUD, allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
     expect(out).toEqual({ ok: false, reason: 'unsupported_alg' })
   })
 
   test('rejects a token whose kid is unknown', async () => {
     const token = await signJwt({ privateKey: pair.privateKey, kid: 'rotated-out', claims: claims() })
-    const out = await verifyGoogleSignedJwt({ token, audiences: [AUD], allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
+    const out = await verifyGoogleSignedJwt({ token, audience: AUD, allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
     expect(out.ok).toBe(false)
     if (!out.ok) expect(out.reason).toMatch(/^unknown_key\(kid=rotated-out,iss=/)
   })
 
   test('rejects a structurally malformed token', async () => {
-    const out = await verifyGoogleSignedJwt({ token: 'not-a-jwt', audiences: [AUD], allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
+    const out = await verifyGoogleSignedJwt({ token: 'not-a-jwt', audience: AUD, allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
     expect(out).toEqual({ ok: false, reason: 'malformed_token' })
-  })
-
-  test('accepts either configured audience (project number OR url model)', async () => {
-    const url = 'https://chat-centaur.fort.dev/api/chat/events'
-    const token = await signJwt({ privateKey: pair.privateKey, kid: KID, claims: claims({ aud: url }) })
-    const out = await verifyGoogleSignedJwt({ token, audiences: [AUD, url], allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey })
-    expect(out.ok).toBe(true)
   })
 
   test.each([
@@ -106,7 +99,7 @@ describe('verifyGoogleSignedJwt', () => {
     const token = await signJwt({ privateKey: pair.privateKey, kid: KID, claims: claims(overrides) })
     const out = await verifyGoogleSignedJwt({
       token,
-      audiences: [AUD],
+      audience: AUD,
       allowedIssuers: [GOOGLE_CHAT_SA_ISSUER],
       maxAgeSeconds: 300,
       nowSeconds: NOW,
@@ -123,7 +116,7 @@ describe('verifyGoogleSignedJwt', () => {
       const token = await signJwt({ privateKey: pair.privateKey, kid: KID, claims: claims(overrides) })
       const out = await verifyGoogleSignedJwt({
         token,
-        audiences: [AUD],
+        audience: AUD,
         allowedIssuers: [GOOGLE_CHAT_SA_ISSUER],
         maxAgeSeconds: 300,
         nowSeconds: NOW,
@@ -156,7 +149,7 @@ describe('googleRequestKeyResolver (JWK set caching)', () => {
 
     // A real signed token verifies against the resolver-imported public key.
     const token = await signJwt({ privateKey: pair.privateKey, kid: KID, claims: claims() })
-    const out = await verifyGoogleSignedJwt({ token, audiences: [AUD], allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey: resolver })
+    const out = await verifyGoogleSignedJwt({ token, audience: AUD, allowedIssuers: [GOOGLE_CHAT_SA_ISSUER], nowSeconds: NOW, resolveKey: resolver })
     expect(out.ok).toBe(true)
   })
 })
@@ -201,8 +194,8 @@ describe('googleRequestKeyResolver (both token models)', () => {
     })
     const out = await verifyGoogleSignedJwt({
       token,
-      audiences: [URL_AUD],
-      allowedIssuers: GOOGLE_REQUEST_ISSUERS,
+      audience: URL_AUD,
+      allowedIssuers: GOOGLE_OIDC_ISSUERS,
       nowSeconds: NOW,
       resolveKey
     })
@@ -218,8 +211,8 @@ describe('googleRequestKeyResolver (both token models)', () => {
     })
     const out = await verifyGoogleSignedJwt({
       token,
-      audiences: ['734836800829'],
-      allowedIssuers: GOOGLE_REQUEST_ISSUERS,
+      audience: '734836800829',
+      allowedIssuers: [GOOGLE_CHAT_SA_ISSUER],
       nowSeconds: NOW,
       resolveKey
     })
@@ -236,8 +229,8 @@ describe('googleRequestKeyResolver (both token models)', () => {
     })
     const out = await verifyGoogleSignedJwt({
       token,
-      audiences: [URL_AUD],
-      allowedIssuers: GOOGLE_REQUEST_ISSUERS,
+      audience: URL_AUD,
+      allowedIssuers: GOOGLE_OIDC_ISSUERS,
       nowSeconds: NOW,
       resolveKey
     })

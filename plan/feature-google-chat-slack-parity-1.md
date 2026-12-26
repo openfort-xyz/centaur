@@ -15,7 +15,7 @@ Implementation is present, but the verification contract remains open. Use
 results and [service parity status](../services/googlechatbot/SLACK_PARITY.md)
 for current behavior. Unchecked tasks below do not mean the code is absent.
 
-This plan closes the actionable differences identified in `docs/slack-vs-google-chat-n-to-n-comparison.md`. Parity means equivalent security, authorization, durability, conversation access, file handling, historical context, observability, and operator confidence. It does not mean recreating Slack-only product concepts that have no Google Chat equivalent.
+This plan closes the actionable differences between the Google Chat and Slack integrations. Parity means equivalent security, authorization, durability, conversation access, file handling, historical context, observability, and operator confidence. It does not mean recreating Slack-only product concepts that have no Google Chat equivalent.
 
 Every implementation task has one required verification item with the same numeric suffix. A task remains incomplete until its verification passes and its evidence is recorded in `docs/google-chat-parity-verification.md`.
 
@@ -160,7 +160,7 @@ Every implementation task has one required verification item with the same numer
 
 ## 5. Files
 
-- **FILE-001**: `docs/slack-vs-google-chat-n-to-n-comparison.md` — source gap matrix and final parity status.
+- **FILE-001**: `services/googlechatbot/SLACK_PARITY.md` — current parity status.
 - **FILE-002**: `docs/google-chat-parity-verification.md` — per-task verification evidence ledger.
 - **FILE-003**: `services/googlechatbot/src/config.ts`, `server.ts`, `index.ts`, `session-api.ts`, `metrics.ts` — ingress, state, recovery, timeout, health, and relay behavior.
 - **FILE-004**: `services/googlechatbot/src/chat/token.ts`, `verify.ts`, `types.ts`, `dedup.ts`, `normalize.ts`, `client.ts` — authentication, event normalization, API operations, attachment handling, and identity.
@@ -235,8 +235,7 @@ Every implementation task has one required verification item with the same numer
 
 ## 8. Related Specifications / Further Reading
 
-- [Current Slack vs Google Chat N-to-N comparison](../docs/slack-vs-google-chat-n-to-n-comparison.md)
-- [Existing chronological Google Chat parity log](../services/googlechatbot/SLACK_PARITY.md)
+- [Google Chat parity status](../services/googlechatbot/SLACK_PARITY.md)
 - [Google Chat bot implementation notes](../services/googlechatbot/README.md)
 - [api-rs contribution and validation guide](../services/api-rs/AGENTS.md)
 - [Console contribution and validation guide](../services/console/AGENTS.md)

@@ -7,7 +7,6 @@ fresh mention re-entry, a read-only operator-DM admin command, and restart
 recovery. A cancellation wording defect found live was corrected, deployed and rechecked
 in Chrome with the expected neutral result.
 
-Plan: [feature-google-chat-functional-parity-2.md](../plan/feature-google-chat-functional-parity-2.md).
 Source baseline: `8f40438219fee79e26e834eacbffdc64dc49ce74`.
 Upstream comparison: `5e94d92e0fcefae03a799c3a018e6f6cd03d9f1d`.
 Final implementation source: `e684dfa156241051e2b392eddd59c7ae1a10bb81`.

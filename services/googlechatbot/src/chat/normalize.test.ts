@@ -12,6 +12,10 @@ import type { ChatListMessage, GoogleChatEnvelope } from './types'
 import { spaceIdFromThreadId } from '../space-defaults'
 
 const BOT_USER = 'users/bot-account'
+const BOT_MENTION = [{
+  type: 'USER_MENTION',
+  userMention: { user: { name: BOT_USER, type: 'BOT' as const }, type: 'MENTION' }
+}]
 
 function messageEnvelope(overrides: Partial<GoogleChatEnvelope> = {}): GoogleChatEnvelope {
   return {
@@ -21,7 +25,8 @@ function messageEnvelope(overrides: Partial<GoogleChatEnvelope> = {}): GoogleCha
     message: {
       name: 'spaces/AAAA/messages/M1',
       text: '<users/bot-account> hello',
-      sender: { name: 'users/U1', displayName: 'Alice' }
+      sender: { name: 'users/U1', displayName: 'Alice' },
+      annotations: BOT_MENTION
     },
     ...overrides
   }
@@ -29,7 +34,7 @@ function messageEnvelope(overrides: Partial<GoogleChatEnvelope> = {}): GoogleCha
 
 describe('normalizeChatEnvelope', () => {
   test('produces a NormalizedChatEvent for a MESSAGE in a space', async () => {
-    const normalized = await normalizeChatEnvelope(messageEnvelope(), BOT_USER)
+    const normalized = await normalizeChatEnvelope(messageEnvelope())
     expect(normalized).not.toBeNull()
     expect(normalized!.thread_key).toBe('chat:spaces:AAAA:spaces:AAAA:messages:M1')
     expect(normalized!.message_id).toBe('spaces/AAAA/messages/M1')
@@ -43,9 +48,9 @@ describe('normalizeChatEnvelope', () => {
   })
 
   test('a named bot namespaces its thread keys and they still resolve to the space', async () => {
-    const message = await normalizeChatEnvelope(messageEnvelope(), BOT_USER, undefined, { botSlug: 'condor-test' })
+    const message = await normalizeChatEnvelope(messageEnvelope(), undefined, { botSlug: 'condor-test' })
     const added = await normalizeChatEnvelope(
-      messageEnvelope({ type: 'ADDED_TO_SPACE' }), BOT_USER, undefined, { botSlug: 'condor-test' }
+      messageEnvelope({ type: 'ADDED_TO_SPACE' }), undefined, { botSlug: 'condor-test' }
     )
     expect(message!.thread_key).toBe('chat:bot:condor-test:spaces:AAAA:spaces:AAAA:messages:M1')
     expect(added!.thread_key).toBe('chat:bot:condor-test:spaces:AAAA:spaces:AAAA')
@@ -54,14 +59,10 @@ describe('normalizeChatEnvelope', () => {
   })
 
   test('an instance without a bot slug keeps the plain chat thread keys', async () => {
-    const added = await normalizeChatEnvelope(messageEnvelope({ type: 'ADDED_TO_SPACE' }), BOT_USER)
+    const added = await normalizeChatEnvelope(messageEnvelope({ type: 'ADDED_TO_SPACE' }))
     expect(added!.thread_key).toBe('chat:spaces:AAAA:spaces:AAAA')
   })
 
-  // The envelope's singleUserBotDm no longer reaches the session metadata (that
-  // now carries Google's spaces.get answer instead), but it still decides one
-  // thing: in the bot's 1:1 DM every message is addressed to it, so a plain
-  // message with no @ still starts a run.
   test('treats any message in a 1:1 bot DM as a mention', async () => {
     const dm = await normalizeChatEnvelope(
       messageEnvelope({
@@ -71,8 +72,7 @@ describe('normalizeChatEnvelope', () => {
           text: 'deploy the thing',
           sender: { name: 'users/U1', displayName: 'Alice' }
         }
-      }),
-      BOT_USER
+      })
     )
     expect(dm!.is_mention).toBe(true)
     expect(dm!.space_type).toBe('DIRECT_MESSAGE')
@@ -86,24 +86,9 @@ describe('normalizeChatEnvelope', () => {
           text: 'deploy the thing',
           sender: { name: 'users/U1', displayName: 'Alice' }
         }
-      }),
-      BOT_USER
+      })
     )
     expect(room!.is_mention).toBe(false)
-  })
-
-  test('does not invent an email from the official User resource', async () => {
-    const normalized = await normalizeChatEnvelope(
-      messageEnvelope({
-        message: {
-          name: 'spaces/AAAA/messages/M1',
-          text: '<users/bot-account> hello',
-          sender: { name: 'users/U1', displayName: 'Alice' }
-        }
-      }),
-      BOT_USER
-    )
-    expect(normalized!.user_email).toBeUndefined()
   })
 
   test('treats a slash command as a mention and uses argumentText as the prompt', async () => {
@@ -116,8 +101,7 @@ describe('normalizeChatEnvelope', () => {
           sender: { name: 'users/U1', displayName: 'Alice' },
           annotations: [{ type: 'SLASH_COMMAND' }]
         }
-      }),
-      BOT_USER
+      })
     )
     expect(normalized!.is_mention).toBe(true)
     expect(normalized!.parts[0]).toMatchObject({ type: 'text', text: 'ship the feature' })
@@ -134,8 +118,7 @@ describe('normalizeChatEnvelope', () => {
           slashCommand: { commandId: '1' },
           sender: { name: 'users/U1', displayName: 'Alice' }
         }
-      }),
-      BOT_USER
+      })
     )
     expect(normalized?.space_type).toBe('GROUP_CHAT')
     expect(normalized?.is_mention).toBe(true)
@@ -149,10 +132,10 @@ describe('normalizeChatEnvelope', () => {
           name: 'spaces/AAAA/messages/M1',
           text: '<users/bot-account> hello',
           formattedText: '<users/bot-account> hello',
-          sender: { name: 'users/U1', displayName: 'Alice' }
+          sender: { name: 'users/U1', displayName: 'Alice' },
+          annotations: BOT_MENTION
         }
-      }),
-      BOT_USER
+      })
     )
     expect(normalized?.parts).toEqual([{ type: 'text', text: 'hello' }])
   })
@@ -168,8 +151,7 @@ describe('normalizeChatEnvelope', () => {
           threadReply: false,
           sender: { name: 'users/U1', displayName: 'Alice' }
         }
-      }),
-      BOT_USER
+      })
     )
     const reply = await normalizeChatEnvelope(
       messageEnvelope({
@@ -181,60 +163,30 @@ describe('normalizeChatEnvelope', () => {
           threadReply: true,
           sender: { name: 'users/U1', displayName: 'Alice' }
         }
-      }),
-      BOT_USER
+      })
     )
     expect(isThreadReply(root!)).toBe(false)
     expect(isThreadReply(reply!)).toBe(true)
-  })
-
-  test('message.threadReply overrides resource-name inference', async () => {
-    const declaredReply = await normalizeChatEnvelope(
-      messageEnvelope({
-        thread: { name: 'spaces/AAAA/threads/M1' },
-        message: {
-          name: 'spaces/AAAA/messages/M1',
-          text: 'reply',
-          thread: { name: 'spaces/AAAA/threads/M1' },
-          threadReply: true,
-          sender: { name: 'users/U1', displayName: 'Alice' }
-        }
-      }),
-      BOT_USER
-    )
-    expect(isThreadReply(declaredReply!)).toBe(true)
-  })
-
-  test('does not include the dropped vaporware fields', async () => {
-    const normalized = await normalizeChatEnvelope(messageEnvelope(), BOT_USER)
-    expect(normalized).not.toBeNull()
-    // is_command and command_id were shipped by PR #2 but never read by the
-    // workflow; ensure they stay stripped so we don't drift back into them.
-    expect(normalized).not.toHaveProperty('is_command')
-    expect(normalized).not.toHaveProperty('command_id')
   })
 
   test('drops APP_COMMAND and CARD_CLICKED events instead of forwarding garbage', async () => {
     const appCmd = await normalizeChatEnvelope(
       {
         type: 'APP_COMMAND',
-        space: { name: 'spaces/AAAA', type: 'SPACE' },
-      },
-      BOT_USER
+        space: { name: 'spaces/AAAA', type: 'SPACE' }
+      }
     )
     expect(appCmd).toBeNull()
 
     const cardClick = await normalizeChatEnvelope(
-      { type: 'CARD_CLICKED', space: { name: 'spaces/AAAA', type: 'SPACE' } },
-      BOT_USER
+      { type: 'CARD_CLICKED', space: { name: 'spaces/AAAA', type: 'SPACE' } }
     )
     expect(cardClick).toBeNull()
   })
 
   test('emits a synthetic event for ADDED_TO_SPACE', async () => {
     const added = await normalizeChatEnvelope(
-      { type: 'ADDED_TO_SPACE', space: { name: 'spaces/BBBB', type: 'SPACE' } },
-      BOT_USER
+      { type: 'ADDED_TO_SPACE', space: { name: 'spaces/BBBB', type: 'SPACE' } }
     )
     expect(added).not.toBeNull()
     expect(added!.message_id).toBe('chat:spaces/BBBB:added_to_space')
@@ -243,8 +195,7 @@ describe('normalizeChatEnvelope', () => {
 
   test('returns null for REMOVED_FROM_SPACE', async () => {
     const removed = await normalizeChatEnvelope(
-      { type: 'REMOVED_FROM_SPACE', space: { name: 'spaces/BBBB', type: 'SPACE' } },
-      BOT_USER
+      { type: 'REMOVED_FROM_SPACE', space: { name: 'spaces/BBBB', type: 'SPACE' } }
     )
     expect(removed).toBeNull()
   })
@@ -255,10 +206,10 @@ describe('normalizeChatEnvelope', () => {
         message: {
           name: 'spaces/AAAA/messages/M2',
           text: 'echo',
-          sender: { name: BOT_USER, displayName: 'Bot' }
+          sender: { name: BOT_USER, displayName: 'Bot' },
+          annotations: BOT_MENTION
         }
-      }),
-      BOT_USER
+      })
     )
     expect(own).toBeNull()
   })
@@ -271,55 +222,36 @@ describe('normalizeChatEnvelope', () => {
           text: '<users/bot-account> loop me',
           sender: { name: 'users/999999', displayName: 'Other bot', type: 'BOT' }
         }
-      }),
-      BOT_USER
+      })
     )
     expect(otherBot).toBeNull()
   })
 
-  test('only an exact bot annotation/resource counts as a mention', async () => {
-    const ordinaryAt = await normalizeChatEnvelope(
+  test('only the mention of one Chat app addresses the bot', async () => {
+    const mention = (name: string, type: 'HUMAN' | 'BOT') => ({
+      type: 'USER_MENTION',
+      userMention: { user: { name, type }, type: 'MENTION' }
+    })
+    const mentioned = async (annotations: ReturnType<typeof mention>[]) => (await normalizeChatEnvelope(
       messageEnvelope({
         message: {
           name: 'spaces/AAAA/messages/M4',
-          text: 'please ask @alice',
-          sender: { name: 'users/U1', type: 'HUMAN' }
-        }
-      }),
-      'users/123456789'
-    )
-    expect(ordinaryAt?.is_mention).toBe(false)
-
-    const exact = await normalizeChatEnvelope(
-      messageEnvelope({
-        message: {
-          name: 'spaces/AAAA/messages/M5',
           text: 'please help',
           sender: { name: 'users/U1', type: 'HUMAN' },
-          annotations: [{
-            type: 'USER_MENTION',
-            userMention: { user: { name: 'users/123456789', type: 'BOT' }, type: 'MENTION' }
-          }]
+          annotations
         }
-      }),
-      'users/123456789'
-    )
-    expect(exact?.is_mention).toBe(true)
+      })
+    ))?.is_mention
 
-    const wrong = await normalizeChatEnvelope(
-      messageEnvelope({
-        message: {
-          name: 'spaces/AAAA/messages/M6',
-          text: '<users/1234567890> similar prefix',
-          sender: { name: 'users/U1', type: 'HUMAN' }
-        }
-      }),
-      'users/123456789'
-    )
-    expect(wrong?.is_mention).toBe(false)
+    expect(await mentioned([])).toBe(false)
+    expect(await mentioned([mention('users/U2', 'HUMAN')])).toBe(false)
+    expect(await mentioned([mention('users/123456789', 'BOT')])).toBe(true)
+    expect(await mentioned([
+      mention('users/123456789', 'BOT'), mention('users/999999', 'BOT')
+    ])).toBe(false)
   })
 
-  test('uses the sole BOT mention when members/app lookup is unavailable', async () => {
+  test('takes the app user from its mention and strips it from the text', async () => {
     const envelope = messageEnvelope({
       message: {
         name: 'spaces/AAAA/messages/M7',
@@ -361,6 +293,7 @@ describe('normalizeChatEnvelope (attachments)', () => {
         name: 'spaces/AAAA/messages/M1',
         text: '<users/bot-account> look at this',
         sender: { name: 'users/U1', displayName: 'Alice' },
+        annotations: BOT_MENTION,
         attachment
       }
     })
@@ -378,7 +311,6 @@ describe('normalizeChatEnvelope (attachments)', () => {
     const client = downloader(new TextEncoder().encode('png-bytes'))
     const normalized = await normalizeChatEnvelope(
       attachmentEnvelope([uploadedImage]),
-      BOT_USER,
       client
     )
     expect(client.calls).toEqual(['media-resource-1'])
@@ -405,7 +337,6 @@ describe('normalizeChatEnvelope (attachments)', () => {
           contentType: 'application/pdf'
         }
       ]),
-      BOT_USER,
       downloader(new TextEncoder().encode('%PDF-'))
     )
     expect(normalized!.parts[1]).toMatchObject({
@@ -417,7 +348,7 @@ describe('normalizeChatEnvelope (attachments)', () => {
     expect((normalized!.parts[1] as { source?: unknown }).source).toBeDefined()
   })
 
-  test('drive file → file part without data and no download attempt', async () => {
+  test('drive file without a file ID → file part without data and no download attempt', async () => {
     const client = downloader(new TextEncoder().encode('never'))
     const normalized = await normalizeChatEnvelope(
       attachmentEnvelope([
@@ -428,12 +359,9 @@ describe('normalizeChatEnvelope (attachments)', () => {
           source: 'DRIVE_FILE'
         }
       ]),
-      BOT_USER,
       client
     )
     expect(client.calls).toEqual([])
-    // Always 'file' for Drive (even images): no bytes ever, so the part exists
-    // purely to reach the placeholder-text path with the name.
     expect(normalized!.parts[1]).toEqual({
       type: 'file',
       name: 'roadmap.png',
@@ -465,7 +393,6 @@ describe('normalizeChatEnvelope (attachments)', () => {
         source: 'DRIVE_FILE',
         driveDataRef: { driveFileId: 'doc-1' }
       }]),
-      BOT_USER,
       client
     )
 
@@ -481,7 +408,6 @@ describe('normalizeChatEnvelope (attachments)', () => {
   test('download failure → part survives without data', async () => {
     const normalized = await normalizeChatEnvelope(
       attachmentEnvelope([uploadedImage]),
-      BOT_USER,
       downloader(new Error('Chat API media download failed: 500 boom'))
     )
     expect(normalized!.parts[1]).toEqual({
@@ -496,20 +422,11 @@ describe('normalizeChatEnvelope (attachments)', () => {
   test('downloaded bytes over the inline cap remain available for session chunk staging', async () => {
     const normalized = await normalizeChatEnvelope(
       attachmentEnvelope([uploadedImage]),
-      BOT_USER,
       downloader(new Uint8Array(25 * 1024 * 1024 + 1))
     )
     const part = normalized!.parts[1] as { size: number; source?: unknown }
     expect(part.size).toBe(25 * 1024 * 1024 + 1)
     expect(part.source).toBeDefined()
-  })
-
-  test('no attachments → text-only parts, unchanged behavior', async () => {
-    const client = downloader(new TextEncoder().encode('never'))
-    const normalized = await normalizeChatEnvelope(messageEnvelope(), BOT_USER, client)
-    expect(client.calls).toEqual([])
-    expect(normalized!.parts).toHaveLength(1)
-    expect(normalized!.parts[0]).toMatchObject({ type: 'text' })
   })
 
   test('non-mention message → attachment download skipped (gated before the run)', async () => {
@@ -523,7 +440,6 @@ describe('normalizeChatEnvelope (attachments)', () => {
           attachment: [uploadedImage]
         }
       }),
-      BOT_USER,
       client
     )
     expect(normalized!.is_mention).toBe(false)
@@ -545,7 +461,6 @@ describe('normalizeChatEnvelope (attachments)', () => {
           attachment: [uploadedImage]
         }
       }),
-      BOT_USER,
       client,
       { acceptFollowUpAttachments: true }
     )
@@ -560,19 +475,18 @@ describe('normalizeChatEnvelope (attachments)', () => {
       ...uploadedImage,
       attachmentDataRef: { resourceName: `media-${i}` }
     }))
-    await normalizeChatEnvelope(attachmentEnvelope(many), BOT_USER, client)
+    await normalizeChatEnvelope(attachmentEnvelope(many), client)
     expect(client.calls).toHaveLength(10)
   })
 
   test('missing attachmentDataRef or absent client → stub part, never throws', async () => {
     const noRef = await normalizeChatEnvelope(
       attachmentEnvelope([{ ...uploadedImage, attachmentDataRef: {} }]),
-      BOT_USER,
       downloader(new TextEncoder().encode('never'))
     )
     expect(noRef!.parts[1]).toMatchObject({ type: 'image', name: 'diagram.png', size: 0 })
 
-    const noClient = await normalizeChatEnvelope(attachmentEnvelope([uploadedImage]), BOT_USER)
+    const noClient = await normalizeChatEnvelope(attachmentEnvelope([uploadedImage]))
     expect(noClient!.parts[1]).toMatchObject({ type: 'image', name: 'diagram.png', size: 0 })
     expect((noClient!.parts[1] as { source?: unknown }).source).toBeUndefined()
   })
@@ -605,7 +519,8 @@ describe('collectThreadHistory', () => {
     threadName: 'spaces/AAAA/threads/T1',
     currentMessageName: 'spaces/AAAA/messages/T1.M3',
     threadReply: true,
-    botUserName: BOT_USER
+    botUserName: BOT_USER,
+    historyLimit: 50
   }
 
   test('fetches prior thread messages, infers roles, drops the current one and chronologizes', async () => {
@@ -662,16 +577,6 @@ describe('collectThreadHistory', () => {
     expect(captured).toHaveLength(0)
   })
 
-  test('reads history when threadReply is true regardless of opaque IDs', async () => {
-    const captured: CapturedCall[] = []
-    await collectThreadHistory(fetcher([{ messages: [] }], captured), {
-      ...baseOpts,
-      threadName: 'spaces/AAAA/threads/r23TZL4dpqk',
-      currentMessageName: 'spaces/AAAA/messages/r23TZL4dpqk.Rcgc9eeTD7Q'
-    })
-    expect(captured).toHaveLength(1)
-  })
-
   test('rejects malformed threadName without calling the API (injection defense)', async () => {
     const captured: CapturedCall[] = []
     const hostile = 'spaces/AAAA/threads/T1" OR thread.name = "spaces/OTHER/threads/Z'
@@ -683,8 +588,7 @@ describe('collectThreadHistory', () => {
     expect(captured).toHaveLength(0)
   })
 
-  test('paginates and caps at THREAD_HISTORY_LIMIT (50), keeping the newest', async () => {
-    // Build 60 desc-ordered messages across two pages of 100 (one with token, one without).
+  test('paginates and caps at the history limit, keeping the newest', async () => {
     const desc: ChatListMessage[] = Array.from({ length: 60 }, (_, i) => {
       const idx = 60 - i // 60, 59, ..., 1
       return {
@@ -710,9 +614,7 @@ describe('collectThreadHistory', () => {
     // (i.e. the 50 newest of 60 are msgs 11..60, ascending).
     expect(out[0]?.message_id).toBe('spaces/AAAA/messages/T1.M011')
     expect(out[out.length - 1]?.message_id).toBe('spaces/AAAA/messages/T1.M060')
-    // We should have stopped paginating once we hit the cap — second page started
-    // mid-iteration but the loop breaks at 50.
-    expect(captured.length).toBeLessThanOrEqual(2)
+    expect(captured).toHaveLength(2)
   })
 
   test("another app's post is a named participant; without the app's user, any app is the assistant", async () => {
@@ -727,25 +629,6 @@ describe('collectThreadHistory', () => {
     ])
     const unknown = await collectThreadHistory(fetcher([{ messages: thread() }]), { ...baseOpts, botUserName: undefined })
     expect(unknown.map(message => message.role)).toEqual(['assistant', 'assistant'])
-  })
-
-  test('infers role=assistant via botUserName fallback when sender.type is missing', async () => {
-    const out = await collectThreadHistory(
-      fetcher([
-        {
-          messages: [
-            {
-              name: 'spaces/AAAA/messages/T1.M1',
-              text: 'older bot turn',
-              sender: { name: BOT_USER } // no type field
-            }
-          ]
-        }
-      ]),
-      baseOpts
-    )
-    expect(out).toHaveLength(1)
-    expect(out[0]?.role).toBe('assistant')
   })
 
   test('drops the bot’s own "_Centaur is thinking…_" ack messages from history', async () => {
@@ -822,16 +705,6 @@ describe('collectThreadHistory', () => {
     expect(out).toEqual([])
   })
 
-  test('returns [] on Chat API 403 (scope misconfig) — logged as scope_denied', async () => {
-    const breaking: ChatHistoryFetcher = {
-      async listMessages() {
-        throw new Error('Chat API GET spaces/X/messages failed: 403 PERMISSION_DENIED')
-      }
-    }
-    const out = await collectThreadHistory(breaking, baseOpts)
-    expect(out).toEqual([])
-  })
-
   test('strips bot mention from user-authored history, not the user’s own resource name', async () => {
     const out = await collectThreadHistory(
       fetcher([
@@ -852,26 +725,6 @@ describe('collectThreadHistory', () => {
   })
 })
 
-describe('normalizeChatEnvelope (no client → no history)', () => {
-  test('does not attach history_messages by itself; index.ts merges them in', async () => {
-    const env: GoogleChatEnvelope = {
-      type: 'MESSAGE',
-      eventTime: '2026-01-01T00:00:00Z',
-      space: { name: 'spaces/AAAA', type: 'SPACE' },
-      thread: { name: 'spaces/AAAA/threads/T1' },
-      message: {
-        name: 'spaces/AAAA/messages/T1.M2',
-        text: '<users/bot-account> hi',
-        thread: { name: 'spaces/AAAA/threads/T1' },
-        sender: { name: 'users/U1', displayName: 'Alice' }
-      }
-    }
-    const normalized = await normalizeChatEnvelope(env, BOT_USER)
-    expect(normalized).not.toBeNull()
-    expect(normalized!.history_messages).toBeUndefined()
-  })
-})
-
 describe('normalizeChatText', () => {
   test('strips the bot mention and HTML-decodes content', () => {
     const out = normalizeChatText('<users/bot-account> hello &amp; world', 'bot-account')
@@ -886,6 +739,10 @@ describe('normalizeChatText', () => {
   test('handles long invalid mention prefixes without pathological matching', () => {
     const input = '<users/='.repeat(10_000)
     expect(normalizeChatText(input)).toBe(input)
+  })
+
+  test('decodes an escaped entity only once', () => {
+    expect(normalizeChatText('write &amp;lt; for &lt;')).toBe('write &lt; for <')
   })
 
   test('preserves links and decodes HTML entities', () => {

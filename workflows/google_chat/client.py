@@ -73,8 +73,14 @@ class GoogleChatBrokerError(RuntimeError):
     """A Chat read through the api-rs DWD broker that failed.
 
     The message is api-rs's fixed reason text (no subject, URL or token), so
-    the caller may show it to operators.
+    the caller may show it to operators. `status` is the HTTP status that text
+    reports, or None when the broker gave no answer.
     """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        match = re.search(r" with status (\d{3})\b", reason)
+        self.status = int(match[1]) if match else None
 
 
 async def _broker_read(ctx: Any, subject: str, operation: str, **kwargs: Any) -> dict[str, Any]:
@@ -96,7 +102,6 @@ class GoogleChatReadonlyClient:
 
     Uses raw REST (not the discovery client) because the bundled
     google-api-python-client static discovery does not always include Chat v1.
-    App-auth requests rely on iron-proxy; opt-in DM reads use subject-bound DWD.
     """
 
     def __init__(self, ctx: Any) -> None:
@@ -105,7 +110,6 @@ class GoogleChatReadonlyClient:
 
     def _transport(self) -> Any:
         if self._http is None:
-            # httplib2 applies `timeout` to every connection.
             http = build_http()
             http.timeout = CHAT_HTTP_TIMEOUT_SECONDS
             self._http = http
@@ -135,6 +139,9 @@ class GoogleChatReadonlyClient:
         if page_token:
             params["pageToken"] = page_token
         return self._get(f"{CHAT_API_BASE}/spaces?{urlencode(params)}")
+
+    def get_space(self, space_name: str) -> dict[str, Any]:
+        return self._get(f"{CHAT_API_BASE}/{space_name}")
 
     def list_messages(
         self,
@@ -211,7 +218,7 @@ class GoogleChatDelegatedClient:
             page_size=page_size,
             page_token=page_token,
             filter=filter,
-            **({"show_deleted": True} if show_deleted else {}),
+            show_deleted=show_deleted,
         )
 
     async def list_spaces(

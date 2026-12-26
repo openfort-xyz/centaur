@@ -15,15 +15,12 @@
 // The caller selects exactly one contract and supplies its paired issuer,
 // audience, and JWK route. The generic verifier can validate either model but
 // never treats them as an interchangeable issuer/audience cross-product.
-// Web Crypto (RSASSA-PKCS1-v1_5 / SHA-256), no new deps.
 // https://developers.google.com/workspace/chat/verify-requests-from-chat
 
 /** Self-signed-JWT model issuer (audience = project number). */
 export const GOOGLE_CHAT_SA_ISSUER = 'chat@system.gserviceaccount.com'
 /** OIDC ID-token model issuers (audience = app endpoint URL). */
 export const GOOGLE_OIDC_ISSUERS = ['https://accounts.google.com', 'accounts.google.com']
-/** Every issuer we accept, in one list. */
-export const GOOGLE_REQUEST_ISSUERS = [GOOGLE_CHAT_SA_ISSUER, ...GOOGLE_OIDC_ISSUERS]
 
 const GOOGLE_CHAT_SA_JWKS_URL =
   'https://www.googleapis.com/service_accounts/v1/jwk/chat@system.gserviceaccount.com'
@@ -61,7 +58,7 @@ function decodeJsonSegment(segment: string): Record<string, unknown> | null {
  * Verify a compact JWS bearer token against a resolved RSA public key.
  *
  * Order: structural shape, `alg === RS256`, issuer allow-list (selects the JWK
- * set), signature over `header.payload`, audience membership, `exp`/`iat`
+ * set), signature over `header.payload`, audience, `exp`/`iat`
  * freshness. The issuer is checked before key resolution only to pick the JWK
  * set — the signature is then verified against that set's key, so a forged `iss`
  * cannot bypass anything. Returns a typed failure reason (with the non-secret
@@ -70,7 +67,7 @@ function decodeJsonSegment(segment: string): Record<string, unknown> | null {
  */
 export async function verifyGoogleSignedJwt(opts: {
   token: string
-  audiences: string[]
+  audience: string
   allowedIssuers: string[]
   maxAgeSeconds?: number
   nowSeconds?: number
@@ -100,7 +97,7 @@ export async function verifyGoogleSignedJwt(opts: {
   const valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, signature, signingInput)
   if (!valid) return { ok: false, reason: 'bad_signature' }
 
-  if (typeof payload.aud !== 'string' || !opts.audiences.includes(payload.aud)) {
+  if (typeof payload.aud !== 'string' || payload.aud !== opts.audience) {
     // Surface the observed audience so a wrong PROJECT_NUMBER/WEBHOOK_AUDIENCE is
     // obvious in logs when enforcement rejects a real event (aud is not secret).
     return { ok: false, reason: `audience_mismatch(aud=${String(payload.aud)})` }

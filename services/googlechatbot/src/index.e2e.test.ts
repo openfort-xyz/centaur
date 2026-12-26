@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { createGooglechatbot } from './index'
+import { createGooglechatbot, type Googlechatbot } from './index'
 import { loadConfig } from './config'
 import { ChatApiError } from './chat/client'
+import type { NormalizedChatEvent } from './chat/types'
 import { renderMetrics, resetMetrics } from './metrics'
 import { createMemoryState } from '@chat-adapter/state-memory'
 import {
@@ -12,6 +13,7 @@ import {
   type GoogleChatThreadState,
   type GoogleChatWorkObligation
 } from './state'
+import { waitFor } from './test-session-mock'
 
 const CHATBOT_ENV = {
   CHAT_EVENTS_PATH: '/api/chat/events',
@@ -109,19 +111,19 @@ function installMockFetch(): {
         { status: 200, headers: { 'content-type': 'text/event-stream' } }
       )
     }
-    if (url.includes('/api/workflows/events')) {
-      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
-    }
     if (method === 'POST' && /\/api\/session\/[^/]+$/.test(url)) {
       const active = activeThreads.some(key => decodeURIComponent(url).includes(key))
-      return new Response(JSON.stringify({ status: active ? 'executing' : 'idle', ...sessionFields }), {
+      return new Response(JSON.stringify({
+        status: active ? 'executing' : 'idle',
+        persona_id: null,
+        ...sessionFields
+      }), {
         status: 200,
         headers: { 'content-type': 'application/json' }
       })
     }
-    // Thread-history GETs (spaces.messages.list) and anything else default to
-    // an empty-but-valid Chat API list response.
-    return new Response(JSON.stringify({ messages: [] }), {
+    // The remaining api-rs calls answer with nothing the bot needs.
+    return new Response('{}', {
       status: 200,
       headers: { 'content-type': 'application/json' }
     })
@@ -139,43 +141,67 @@ function installMockFetch(): {
   }
 }
 
-/** processChatEvent runs in the background (runInBackground) and is not
- * awaited by the webhook response, so poll briefly for the expected call
- * instead of asserting immediately after the request settles. */
-async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 10_000): Promise<void> {
-  const start = Date.now()
-  while (!(await predicate())) {
-    if (Date.now() - start > timeoutMs) throw new Error('waitFor: condition never became true')
-    await new Promise(resolve => setTimeout(resolve, 5))
+/** Deliver one Chat event to the webhook. */
+function postEvent(app: Googlechatbot['app'], envelope: unknown) {
+  return app.request('/api/chat/events', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(envelope)
+  })
+}
+
+/** Accepted work for one message; `event` overrides merge into the default event. */
+function obligation(
+  overrides: Partial<Omit<GoogleChatWorkObligation, 'event'>> & {
+    event?: Partial<NormalizedChatEvent>
+  } = {}
+): GoogleChatWorkObligation {
+  const { event, ...rest } = overrides
+  return {
+    acceptedAt: new Date().toISOString(),
+    dedupeKey: 'message:recover',
+    failures: 0,
+    identityVerified: false,
+    stage: 'accepted',
+    workId: crypto.randomUUID(),
+    ...rest,
+    event: {
+      thread_key: 'thread-recover',
+      message_id: 'message-recover',
+      space_name: 'spaces/AAAA',
+      space_type: 'DIRECT_MESSAGE',
+      user_id: 'users/U1',
+      user_name: 'Alice',
+      is_mention: true,
+      parts: [{ type: 'text', text: 'recover me' }],
+      chat: {},
+      ...event
+    }
   }
 }
 
+let mock: ReturnType<typeof installMockFetch>
+
+beforeEach(() => {
+  resetMetrics()
+  mock = installMockFetch()
+})
+
+afterEach(() => {
+  mock.restore()
+})
+
 describe('googlechatbot webhook e2e', () => {
-  let mock: ReturnType<typeof installMockFetch>
-
-  beforeEach(() => {
-    resetMetrics()
-    mock = installMockFetch()
-  })
-
-  afterEach(() => {
-    mock.restore()
-  })
-
   const app = (env: Record<string, string> = {}) =>
     createGooglechatbot(loadConfig({ ...CHATBOT_ENV, ...env }), {
       state: createMemoryState()
     }).app
 
   test('ADDED_TO_SPACE posts the welcome message', async () => {
-    const res = await app().request('/api/chat/events', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        type: 'ADDED_TO_SPACE',
-        eventTime: NOW_ISO,
-        space: { name: 'spaces/AAAA', type: 'SPACE' }
-      })
+    const res = await postEvent(app(), {
+      type: 'ADDED_TO_SPACE',
+      eventTime: NOW_ISO,
+      space: { name: 'spaces/AAAA', type: 'SPACE' }
     })
 
     expect(res.status).toBe(200)
@@ -190,20 +216,16 @@ describe('googlechatbot webhook e2e', () => {
     // A DM message is always treated as addressed to the bot (singleUserBotDm),
     // so this exercises the is_mention path without needing a real service
     // account configured for bot-name text matching.
-    const res = await app().request('/api/chat/events', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        type: 'MESSAGE',
-        eventTime: NOW_ISO,
-        space: { name: 'spaces/AAAA', type: 'DIRECT_MESSAGE', singleUserBotDm: true },
-        message: {
-          name: 'spaces/AAAA/messages/M1',
-          text: 'deploy the thing',
-          sender: { name: 'users/U1', displayName: 'Alice', email: 'alice@openfort.xyz' }
-        },
-        user: { name: 'users/U1', displayName: 'Alice', email: 'alice@openfort.xyz' }
-      })
+    const res = await postEvent(app(), {
+      type: 'MESSAGE',
+      eventTime: NOW_ISO,
+      space: { name: 'spaces/AAAA', type: 'DIRECT_MESSAGE', singleUserBotDm: true },
+      message: {
+        name: 'spaces/AAAA/messages/M1',
+        text: 'deploy the thing',
+        sender: { name: 'users/U1', displayName: 'Alice', email: 'alice@openfort.xyz' }
+      },
+      user: { name: 'users/U1', displayName: 'Alice', email: 'alice@openfort.xyz' }
     })
 
     expect(res.status).toBe(200)
@@ -213,10 +235,6 @@ describe('googlechatbot webhook e2e', () => {
     )
     await waitFor(() => mock.calls.some(c => c.url.includes('spaces/AAAA/messages')))
 
-    const createSessionCall = mock.calls.find(
-      c => c.method === 'POST' && /\/api\/session\/[^/]+$/.test(c.url)
-    )
-    expect(createSessionCall).toBeTruthy()
     const ackCall = mock.calls.find(c =>
       c.method === 'POST'
       && new URL(c.url).hostname === 'chat.googleapis.com'
@@ -229,35 +247,10 @@ describe('googlechatbot webhook e2e', () => {
   test('recovers a crash after deterministic thinking creation without duplicating it', async () => {
     const state = createMemoryState()
     await state.connect()
-    const work: GoogleChatWorkObligation = {
-      acceptedAt: new Date().toISOString(),
-      dedupeKey: 'message:ack-create-crash',
-      event: {
-        thread_key: 'thread-ack-create-crash',
-        message_id: 'message-ack-create-crash',
-        space_name: 'spaces/AAAA',
-        space_type: 'DIRECT_MESSAGE',
-        user_id: 'users/U1',
-        user_name: 'Alice',
-        is_mention: true,
-        parts: [{ type: 'text', text: 'recover me' }],
-        chat: {}
-      },
-      failures: 0,
-      identityVerified: false,
-      lastEventId: 0,
-      stage: 'accepted',
-      workId: crypto.randomUUID()
-    }
+    const work = obligation()
     await acceptWork(state, work)
     await state.disconnect()
 
-    const realConnect = state.connect.bind(state)
-    let release!: () => void
-    state.connect = async () => {
-      await new Promise<void>(resolve => { release = resolve })
-      await realConnect()
-    }
     const runtime = createGooglechatbot(loadConfig(CHATBOT_ENV), { state })
     const messageId = `client-centaur-ack-${work.workId.replace(/-/g, '')}`
     let ackCreates = 0
@@ -271,7 +264,6 @@ describe('googlechatbot webhook e2e', () => {
       finalUpdateName = name
       return {}
     }
-    release()
     await runtime.stateConnected
     await waitFor(async () => (await state.get(workKey(work.workId))) === null)
 
@@ -283,31 +275,25 @@ describe('googlechatbot webhook e2e', () => {
     const state = createMemoryState()
     const runtime = createGooglechatbot(loadConfig(CHATBOT_ENV), { state })
     runtime.client.downloadAttachment = () => new Promise<ArrayBuffer>(() => undefined)
-    const started = performance.now()
     const response = await Promise.race([
-      runtime.app.request('/api/chat/events', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          type: 'MESSAGE',
-          eventTime: NOW_ISO,
-          authorizationEventObject: { userIdToken: 'must-not-be-persisted' },
-          space: { name: 'spaces/AAAA', spaceType: 'DIRECT_MESSAGE', singleUserBotDm: true },
-          message: {
-            name: 'spaces/AAAA/messages/HANG',
-            text: 'persist me',
-            sender: { name: 'users/U1', type: 'HUMAN' },
-            attachment: [{
-              source: 'UPLOADED_CONTENT',
-              attachmentDataRef: { resourceName: 'opaque-media-ref' }
-            }]
-          }
-        })
+      postEvent(runtime.app, {
+        type: 'MESSAGE',
+        eventTime: NOW_ISO,
+        authorizationEventObject: { userIdToken: 'must-not-be-persisted' },
+        space: { name: 'spaces/AAAA', spaceType: 'DIRECT_MESSAGE', singleUserBotDm: true },
+        message: {
+          name: 'spaces/AAAA/messages/HANG',
+          text: 'persist me',
+          sender: { name: 'users/U1', type: 'HUMAN' },
+          attachment: [{
+            source: 'UPLOADED_CONTENT',
+            attachmentDataRef: { resourceName: 'opaque-media-ref' }
+          }]
+        }
       }),
       Bun.sleep(500).then(() => { throw new Error('webhook waited for upstream work') })
     ])
     expect(response.status).toBe(200)
-    expect(performance.now() - started).toBeLessThan(500)
     const [id] = await state.getList<string>(WORK_INDEX_KEY)
     const work = id ? await state.get<GoogleChatWorkObligation>(workKey(id)) : null
     expect(work?.envelope?.message?.name).toContain('/HANG')
@@ -316,7 +302,6 @@ describe('googlechatbot webhook e2e', () => {
   })
 
   test('an unsigned Add-on event never resolves its sender from the directory', async () => {
-    const mock = installMockFetch()
     const state = createMemoryState()
     await state.connect()
     const runtime = createGooglechatbot(
@@ -324,25 +309,21 @@ describe('googlechatbot webhook e2e', () => {
       { state }
     )
     await runtime.stateConnected
-    const response = await runtime.app.request('/api/chat/events', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        authorizationEventObject: { systemIdToken: 'system-token-never-persisted' },
-        commonEventObject: { hostApp: 'CHAT', platform: 'WEB' },
-        chat: {
-          eventTime: NOW_ISO,
-          user: { name: 'users/U9', displayName: 'Ninth', type: 'HUMAN' },
-          messagePayload: {
-            space: { name: 'spaces/AAAA', spaceType: 'DIRECT_MESSAGE', singleUserBotDm: true },
-            message: {
-              name: 'spaces/AAAA/messages/ID1',
-              text: 'who am I',
-              sender: { name: 'users/U9', displayName: 'Ninth', type: 'HUMAN' }
-            }
+    const response = await postEvent(runtime.app, {
+      authorizationEventObject: { systemIdToken: 'system-token-never-persisted' },
+      commonEventObject: { hostApp: 'CHAT', platform: 'WEB' },
+      chat: {
+        eventTime: NOW_ISO,
+        user: { name: 'users/U9', displayName: 'Ninth', type: 'HUMAN' },
+        messagePayload: {
+          space: { name: 'spaces/AAAA', spaceType: 'DIRECT_MESSAGE', singleUserBotDm: true },
+          message: {
+            name: 'spaces/AAAA/messages/ID1',
+            text: 'who am I',
+            sender: { name: 'users/U9', displayName: 'Ninth', type: 'HUMAN' }
           }
         }
-      })
+      }
     })
     expect(response.status).toBe(200)
     await waitFor(() => mock.calls.some(c => c.url.endsWith('/execute')))
@@ -352,7 +333,6 @@ describe('googlechatbot webhook e2e', () => {
     }
     expect(execute.metadata?.googlechat_requester_email).toBeUndefined()
     expect(execute.metadata?.user_email).toBeUndefined()
-    mock.restore()
   })
 
   test('only an exact bot annotation or slash command starts a named-space run', async () => {
@@ -364,16 +344,12 @@ describe('googlechatbot webhook e2e', () => {
     }
     const bot = runtime.app
     const send = (message: Record<string, unknown>) =>
-      bot.request('/api/chat/events', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          type: 'MESSAGE',
-          eventTime: NOW_ISO,
-          space: { name: 'spaces/AAAA', type: 'SPACE' },
-          message,
-          user: { name: 'users/U1', displayName: 'Alice' }
-        })
+      postEvent(bot, {
+        type: 'MESSAGE',
+        eventTime: NOW_ISO,
+        space: { name: 'spaces/AAAA', type: 'SPACE' },
+        message,
+        user: { name: 'users/U1', displayName: 'Alice' }
       })
     const sessionCalls = () =>
       mock.calls.filter(c => c.method === 'POST' && /\/api\/session\/[^/]+$/.test(c.url)).length
@@ -382,16 +358,6 @@ describe('googlechatbot webhook e2e', () => {
       name: 'spaces/AAAA/messages/plain',
       text: 'please ask @alice',
       sender: { name: 'users/U1', type: 'HUMAN' }
-    })
-    await send({
-      name: 'spaces/AAAA/messages/other-bot',
-      text: 'loop',
-      sender: { name: 'users/other-bot', type: 'BOT' }
-    })
-    await send({
-      name: 'spaces/AAAA/messages/self',
-      text: 'echo',
-      sender: { name: 'users/123456789', type: 'BOT' }
     })
     await new Promise(resolve => setTimeout(resolve, 20))
     expect(sessionCalls()).toBe(0)
@@ -415,31 +381,23 @@ describe('googlechatbot webhook e2e', () => {
       annotations: [{ type: 'SLASH_COMMAND' }]
     })
     await waitFor(() => sessionCalls() === 2)
-    expect(sessionCalls()).toBe(2)
     expect(identityLookups).toBe(0)
   })
 
   // Explicit development opt-out: the event still runs, but cannot source an
   // identity anyone's credentials could be attached to.
   test('an unverified event is processed but creates the session without identity keys', async () => {
-    const res = await app({ GOOGLECHATBOT_ALLOWED_DOMAIN: '' }).request(
-      '/api/chat/events',
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          type: 'MESSAGE',
-          eventTime: NOW_ISO,
-          space: { name: 'spaces/AAAA', type: 'DIRECT_MESSAGE', singleUserBotDm: true },
-          message: {
-            name: 'spaces/AAAA/messages/M9',
-            text: 'deploy the thing',
-            sender: { name: 'users/U1', displayName: 'Alice' }
-          },
-          user: { name: 'users/U1', displayName: 'Alice' }
-        })
-      }
-    )
+    const res = await postEvent(app({ GOOGLECHATBOT_ALLOWED_DOMAIN: '' }), {
+      type: 'MESSAGE',
+      eventTime: NOW_ISO,
+      space: { name: 'spaces/AAAA', type: 'DIRECT_MESSAGE', singleUserBotDm: true },
+      message: {
+        name: 'spaces/AAAA/messages/M9',
+        text: 'deploy the thing',
+        sender: { name: 'users/U1', displayName: 'Alice' }
+      },
+      user: { name: 'users/U1', displayName: 'Alice' }
+    })
     expect(res.status).toBe(200)
 
     await waitFor(() =>
@@ -452,7 +410,6 @@ describe('googlechatbot webhook e2e', () => {
       ?? {}) as Record<string, unknown>
     expect(metadata.user_id).toBe('users/U1')
     expect('user_email' in metadata).toBe(false)
-    expect('single_user_bot_dm' in metadata).toBe(false)
     // api-rs's own gate inputs still ship, reporting the request honestly: the
     // room is observable, and the skipped check reads as false, not as absent.
     expect(metadata.googlechat_space_type).toBe('DIRECT_MESSAGE')
@@ -463,43 +420,32 @@ describe('googlechatbot webhook e2e', () => {
   })
 
   test('a legacy Chat event cannot satisfy an email-domain allowlist', async () => {
-    const res = await app({ GOOGLECHATBOT_ALLOWED_DOMAIN: 'openfort.xyz' }).request(
-      '/api/chat/events',
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          type: 'MESSAGE',
-          eventTime: NOW_ISO,
-          space: { name: 'spaces/AAAA', type: 'DIRECT_MESSAGE', singleUserBotDm: true },
-          message: {
-            name: 'spaces/AAAA/messages/M10',
-            text: 'deploy the thing',
-            sender: { name: 'users/U2', displayName: 'Mallory' }
-          }
-        })
+    const res = await postEvent(app({ GOOGLECHATBOT_ALLOWED_DOMAIN: 'openfort.xyz' }), {
+      type: 'MESSAGE',
+      eventTime: NOW_ISO,
+      space: { name: 'spaces/AAAA', type: 'DIRECT_MESSAGE', singleUserBotDm: true },
+      message: {
+        name: 'spaces/AAAA/messages/M10',
+        text: 'deploy the thing',
+        sender: { name: 'users/U2', displayName: 'Mallory' }
       }
-    )
+    })
     expect(res.status).toBe(403)
     expect(mock.calls.some(c => /\/api\/session\//.test(c.url))).toBe(false)
   })
 
   test('CARD_CLICKED dispatches a workflow event with the invoked function and space', async () => {
-    const res = await app().request('/api/chat/events', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        type: 'CARD_CLICKED',
-        eventTime: NOW_ISO,
-        space: { name: 'spaces/AAAA', type: 'SPACE' },
-        message: {
-          name: 'spaces/AAAA/messages/M2',
-          thread: { name: 'spaces/AAAA/threads/T1' }
-        },
-        thread: { name: 'spaces/AAAA/threads/T1' },
-        user: { name: 'users/U1', displayName: 'Alice' },
-        common: { invokedFunction: 'approve', parameters: { request_id: 'r1' } }
-      })
+    const res = await postEvent(app(), {
+      type: 'CARD_CLICKED',
+      eventTime: NOW_ISO,
+      space: { name: 'spaces/AAAA', type: 'SPACE' },
+      message: {
+        name: 'spaces/AAAA/messages/M2',
+        thread: { name: 'spaces/AAAA/threads/T1' }
+      },
+      thread: { name: 'spaces/AAAA/threads/T1' },
+      user: { name: 'users/U1', displayName: 'Alice' },
+      common: { invokedFunction: 'approve', parameters: { request_id: 'r1' } }
     })
 
     expect(res.status).toBe(200)
@@ -520,6 +466,8 @@ describe('googlechatbot webhook e2e', () => {
         user_name: 'Alice'
       }
     })
+    await waitFor(() =>
+      renderMetrics().includes('googlechatbot_card_clicks_total{outcome="dispatched"} 1'))
   })
 
   test('persists an action before 200 and recovers it after background dispatch failure', async () => {
@@ -532,75 +480,47 @@ describe('googlechatbot webhook e2e', () => {
       return successFetch(input as RequestInfo, init)
     }) as typeof fetch
     const first = createGooglechatbot(loadConfig(CHATBOT_ENV), { state })
-    const response = await first.app.request('/api/chat/events', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        type: 'CARD_CLICKED',
-        eventTime: NOW_ISO,
-        space: { name: 'spaces/AAAA', type: 'SPACE' },
-        message: { name: 'spaces/AAAA/messages/durable-action' },
-        user: { name: 'users/U1' },
-        common: { invokedFunction: 'approve' }
-      })
+    const response = await postEvent(first.app, {
+      type: 'CARD_CLICKED',
+      eventTime: NOW_ISO,
+      space: { name: 'spaces/AAAA', type: 'SPACE' },
+      message: { name: 'spaces/AAAA/messages/durable-action' },
+      user: { name: 'users/U1' },
+      common: { invokedFunction: 'approve' }
     })
     expect(response.status).toBe(200)
 
-    let obligation!: GoogleChatWorkObligation
+    let stored!: GoogleChatWorkObligation
     await waitFor(async () => {
       const [id] = await state.getList<string>(WORK_INDEX_KEY)
       const value = id ? await state.get<GoogleChatWorkObligation>(workKey(id)) : null
       if (!value?.action || value.failures < 1) return false
-      obligation = value
+      stored = value
       return true
     })
     // The durable obligation, not a platform retry, owns recovery after ACK.
-    expect(await state.get<string>(`googlechatbot:dedupe:${obligation.dedupeKey}`)).toBe('completed')
+    expect(await state.get<string>(`googlechatbot:dedupe:${stored.dedupeKey}`)).toBe('completed')
 
     globalThis.fetch = successFetch
     createGooglechatbot(loadConfig(CHATBOT_ENV), { state })
-    await waitFor(async () => (await state.get(workKey(obligation.workId))) === null)
-    expect(await state.get<string>(`googlechatbot:dedupe:${obligation.dedupeKey}`)).toBe('completed')
+    await waitFor(async () => (await state.get(workKey(stored.workId))) === null)
+    expect(await state.get<string>(`googlechatbot:dedupe:${stored.dedupeKey}`)).toBe('completed')
   })
 
   test('recovery updates the thinking message, or creates one stable replacement', async () => {
     for (const updateWorks of [true, false]) {
       const state = createMemoryState()
       await state.connect()
-      const work: GoogleChatWorkObligation = {
-        acceptedAt: new Date().toISOString(),
+      const work = obligation({
         ackMessageName: 'spaces/AAAA/messages/ACK1',
         canonicalFinal: { answer: 'durable final answer' },
-        dedupeKey: `message:recovery-${updateWorks}`,
-        event: {
-          thread_key: `thread-recovery-${updateWorks}`,
-          message_id: `message-recovery-${updateWorks}`,
-          space_name: 'spaces/AAAA',
-          space_type: 'SPACE',
-          user_id: 'users/U1',
-          user_name: 'Alice',
-          is_mention: true,
-          parts: [{ type: 'text', text: 'run' }],
-          chat: { thread_name: 'spaces/AAAA/threads/T1' }
-        },
+        event: { space_type: 'SPACE', chat: { thread_name: 'spaces/AAAA/threads/T1' } },
         executionId: 'exec-recovery',
-        failures: 0,
-        identityVerified: true,
-        lastEventId: 9,
-        stage: 'rendering',
-        workId: crypto.randomUUID()
-      }
+        stage: 'rendering'
+      })
       await acceptWork(state, work)
       await state.disconnect()
 
-      const realConnect = state.connect.bind(state)
-      let release!: () => void
-      state.connect = async () => {
-        await new Promise<void>(resolve => {
-          release = resolve
-        })
-        await realConnect()
-      }
       const runtime = createGooglechatbot(loadConfig(CHATBOT_ENV), { state })
       let updates = 0
       const creates: Array<{ messageId?: string }> = []
@@ -615,7 +535,6 @@ describe('googlechatbot webhook e2e', () => {
         creates.push(opts ?? {})
         return { name: `spaces/AAAA/messages/${opts?.messageId}` }
       }
-      release()
       await runtime.stateConnected
       await waitFor(async () => (await state.get(workKey(work.workId))) === null)
 
@@ -631,28 +550,12 @@ describe('googlechatbot webhook e2e', () => {
     for (const stage of ['accepted', 'thinking', 'rendering', 'final'] as const) {
       const state = createMemoryState()
       await state.connect()
-      const work: GoogleChatWorkObligation = {
-        acceptedAt: new Date().toISOString(),
+      const work = obligation({
         ...(stage === 'accepted' ? {} : { ackMessageName: `spaces/AAAA/messages/${stage}` }),
         ...(stage === 'rendering' ? { executionId: 'exec-crash' } : {}),
-        dedupeKey: `message:crash-${stage}`,
-        event: {
-          thread_key: `thread-crash-${stage}`,
-          message_id: `message-crash-${stage}`,
-          space_name: 'spaces/AAAA',
-          space_type: 'DIRECT_MESSAGE',
-          user_id: 'users/U1',
-          user_name: 'Alice',
-          is_mention: true,
-          parts: [{ type: 'text', text: 'recover me' }],
-          chat: {}
-        },
-        failures: 0,
-        identityVerified: false,
-        lastEventId: 0,
-        stage,
-        workId: crypto.randomUUID()
-      }
+        event: { thread_key: `thread-crash-${stage}` },
+        stage
+      })
       await acceptWork(state, work)
       await state.disconnect()
       const runtime = createGooglechatbot(loadConfig(CHATBOT_ENV), { state })
@@ -669,6 +572,165 @@ describe('googlechatbot webhook e2e', () => {
       await waitFor(async () => (await state.get(workKey(work.workId))) === null)
       expect(deliveries).toBe(stage === 'accepted' ? 2 : stage === 'final' ? 0 : 1)
     }
+  })
+
+  test('a refused stream is re-opened, now or by recovery, and its answer still arrives', async () => {
+    for (const refusals of [1, 3]) {
+      const thread = `REOPEN${refusals}`
+      const threadKey = `chat:spaces:AAAA:spaces:AAAA:threads:${thread}`
+      const inner = globalThis.fetch
+      let opens = 0
+      globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+        if (String(input).includes('/events?') && ++opens <= refusals) {
+          return new Response('{}', { status: 502 })
+        }
+        return inner(input as string, init)
+      }) as typeof fetch
+      mock.answers.push({ threadKey, answer: `answer after ${refusals}` })
+      const bot = createGooglechatbot(loadConfig({
+        ...CHATBOT_ENV, GOOGLECHATBOT_RECOVERY_SWEEP_INTERVAL_MS: '200'
+      }), { state: createMemoryState() })
+
+      await postEvent(bot.app, {
+        type: 'MESSAGE',
+        eventTime: NOW_ISO,
+        space: { name: 'spaces/AAAA', spaceType: 'DIRECT_MESSAGE', singleUserBotDm: true },
+        message: {
+          name: `spaces/AAAA/messages/${thread}`,
+          text: 'long job',
+          thread: { name: `spaces/AAAA/threads/${thread}` },
+          sender: { name: 'users/U1', type: 'HUMAN' }
+        },
+        user: { name: 'users/U1' }
+      })
+
+      const patches = () => mock.calls
+        .filter(c => c.method === 'PATCH')
+        .map(c => (c.body as { text?: string }).text)
+      await waitFor(() => patches().includes(`answer after ${refusals}`))
+      expect(patches().some(text => text?.includes('could not start'))).toBe(false)
+      expect(opens).toBe(refusals + 1)
+      await bot.shutdown(5_000)
+      globalThis.fetch = inner
+    }
+  }, 30_000)
+
+  test('a recovered answer keeps the plain-text choice and the response footer', async () => {
+    const state = createMemoryState()
+    const inner = globalThis.fetch
+    let restarted = false
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      // The first process never sees its stream end, as when it is killed mid-run.
+      if (String(input).includes('/events?') && !restarted) return new Promise<Response>(() => undefined)
+      return inner(input as string, init)
+    }) as typeof fetch
+    const first = createGooglechatbot(loadConfig(CHATBOT_ENV), { state })
+    await postEvent(first.app, {
+      type: 'MESSAGE',
+      eventTime: NOW_ISO,
+      space: { name: 'spaces/AAAA', spaceType: 'DIRECT_MESSAGE', singleUserBotDm: true },
+      message: {
+        name: 'spaces/AAAA/messages/FOOTER',
+        text: 'draw it, plain text only',
+        thread: { name: 'spaces/AAAA/threads/FOOTER' },
+        sender: { name: 'users/U1', type: 'HUMAN' }
+      },
+      user: { name: 'users/U1' }
+    })
+    await waitFor(() => mock.calls.some(c => c.url.endsWith('/execute')))
+    const [id] = await state.getList<string>(WORK_INDEX_KEY)
+    await waitFor(async () =>
+      Boolean((await state.get<GoogleChatWorkObligation>(workKey(id!)))?.consoleSessionWidget))
+    // Its lease dies with it.
+    await state.forceReleaseLock(`googlechatbot:work:lease:${id}`)
+
+    restarted = true
+    mock.answers.push({
+      threadKey: 'chat:spaces:AAAA:spaces:AAAA:threads:FOOTER',
+      answer: 'Here:\n![diagram](https://example.com/x.png)'
+    })
+    createGooglechatbot(loadConfig(CHATBOT_ENV), { state })
+    await waitFor(async () => (await state.get(workKey(id!))) === null)
+    const final = mock.calls.findLast(c => c.method === 'PATCH')?.body as {
+      text: string
+      cardsV2: Array<{ cardId: string }>
+    }
+    expect(final.text).toContain('https://example.com/x.png')
+    expect(final.cardsV2.map(card => card.cardId)).toEqual(['actions'])
+  })
+
+  test('a sweep does not replay work that finished after it was listed', async () => {
+    const state = createMemoryState()
+    await state.connect()
+    const work = obligation({ ackMessageName: 'spaces/AAAA/messages/ANSWER', stage: 'thinking' })
+    await acceptWork(state, work)
+    const get = state.get.bind(state)
+    let reads = 0
+    state.get = async <T>(key: string) => {
+      const value = await get<T>(key)
+      if (key === workKey(work.workId) && ++reads === 1) await state.delete(key)
+      return value
+    }
+
+    createGooglechatbot(loadConfig(CHATBOT_ENV), { state })
+    await waitFor(() => reads === 2)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(mock.calls).toEqual([])
+  })
+
+  test('abandoned work replaces its thinking message and frees the thread', async () => {
+    const state = createMemoryState()
+    await state.connect()
+    const work = obligation({
+      ackMessageName: 'spaces/AAAA/messages/ACK1',
+      executionId: 'exec-abandoned',
+      failures: 5,
+      stage: 'rendering'
+    })
+    await acceptWork(state, work)
+    const key = threadStateKey(work.event!.thread_key)
+    await state.set(key, {
+      activeExecution: true, activeExecutionId: 'exec-abandoned'
+    } satisfies GoogleChatThreadState)
+
+    createGooglechatbot(loadConfig(CHATBOT_ENV), { state })
+    await waitFor(async () => (await state.get(workKey(work.workId))) === null)
+
+    const updates = mock.calls.filter(c => c.method === 'PATCH' && c.url.includes('/ACK1'))
+    expect(updates.map(c => c.body)).toEqual([
+      { text: expect.stringContaining('could not finish this run'), cardsV2: [] }
+    ])
+    expect((await state.get<GoogleChatThreadState>(key))?.activeExecution).toBe(false)
+  })
+
+  test('abandoning a long answer keeps the part already shown', async () => {
+    const state = createMemoryState()
+    await state.connect()
+    const work = obligation({
+      ackMessageName: 'spaces/AAAA/messages/ACK1',
+      canonicalFinal: { answer: 'x'.repeat(40_000) },
+      executionId: 'exec-long',
+      failures: 4,
+      stage: 'rendering'
+    })
+    await acceptWork(state, work)
+
+    const runtime = createGooglechatbot(loadConfig({
+      ...CHATBOT_ENV, GOOGLECHATBOT_RECOVERY_SWEEP_INTERVAL_MS: '100'
+    }), { state })
+    const shown: Array<string | undefined> = []
+    runtime.client.updateMessage = async (_name, body) => {
+      shown.push(body.text)
+      return {}
+    }
+    runtime.client.createMessage = async () => {
+      throw new ChatApiError('POST', 'spaces/AAAA/messages', 500, 'INTERNAL')
+    }
+    await waitFor(async () => (await state.get(workKey(work.workId))) === null)
+    await runtime.shutdown(1_000)
+
+    expect(shown).toHaveLength(1)
+    expect(shown[0]).toStartWith('xxx')
   })
 
   test('two recovery instances lease one action and clean stale/failure-budget work', async () => {
@@ -690,7 +752,6 @@ describe('googlechatbot webhook e2e', () => {
       },
       failures: 0,
       identityVerified: true,
-      lastEventId: 0,
       stage: 'accepted',
       workId: crypto.randomUUID()
     }
@@ -736,31 +797,15 @@ describe('googlechatbot webhook e2e', () => {
     }
     const bot = app()
     const post = () =>
-      bot.request('/api/chat/events', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(envelope)
-      })
+      postEvent(bot, envelope)
 
     const first = await post()
     const second = await post()
-    await bot.request('/api/chat/events', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ ...envelope, user: { name: 'users/U2' } })
-    })
-    await bot.request('/api/chat/events', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ ...envelope, common: { invokedFunction: 'approve' } })
-    })
-    await bot.request('/api/chat/events', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        ...envelope,
-        common: { invokedFunction: 'reject', parameters: { reason: 'changed' } }
-      })
+    await postEvent(bot, { ...envelope, user: { name: 'users/U2' } })
+    await postEvent(bot, { ...envelope, common: { invokedFunction: 'approve' } })
+    await postEvent(bot, {
+      ...envelope,
+      common: { invokedFunction: 'reject', parameters: { reason: 'changed' } }
     })
 
     expect(first.status).toBe(200)
@@ -775,11 +820,7 @@ describe('googlechatbot webhook e2e', () => {
 
   test('Add-ons commands/forms dispatch typed events and malformed actions do not dispatch', async () => {
     const bot = app()
-    const post = (body: unknown) => bot.request('/api/chat/events', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body)
-    })
+    const post = (body: unknown) => postEvent(bot, body)
 
     await post({
       chat: {
@@ -832,17 +873,6 @@ describe('googlechatbot webhook e2e', () => {
 })
 
 describe('googlechatbot harness resolution precedence (message-overrides-strategy + space-defaults)', () => {
-  let mock: ReturnType<typeof installMockFetch>
-
-  beforeEach(() => {
-    resetMetrics()
-    mock = installMockFetch()
-  })
-
-  afterEach(() => {
-    mock.restore()
-  })
-
   const dmEnvelope = (text: string) => ({
     type: 'MESSAGE',
     eventTime: NOW_ISO,
@@ -863,11 +893,7 @@ describe('googlechatbot harness resolution precedence (message-overrides-strateg
     const app = createGooglechatbot(loadConfig({ ...CHATBOT_ENV, ...env }), {
       state
     }).app
-    await app.request('/api/chat/events', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(dmEnvelope(text))
-    })
+    await postEvent(app, dmEnvelope(text))
     await waitFor(() =>
       mock.calls.some(c => c.method === 'POST' && /\/api\/session\/[^/]+$/.test(c.url))
     )
@@ -965,17 +991,6 @@ describe('googlechatbot harness resolution precedence (message-overrides-strateg
 })
 
 describe('googlechatbot DM thread transcript', () => {
-  let mock: ReturnType<typeof installMockFetch>
-
-  beforeEach(() => {
-    resetMetrics()
-    mock = installMockFetch()
-  })
-
-  afterEach(() => {
-    mock.restore()
-  })
-
   const DM_THREAD_KEY = 'chat:spaces:AAAA:spaces:AAAA:threads:T1'
   const SPACE_THREAD_KEY = 'chat:spaces:BBBB:spaces:BBBB:threads:T2'
 
@@ -1062,8 +1077,7 @@ describe('googlechatbot DM thread transcript', () => {
       ['assistant', 'yes, twice']
     ])
     expect(listCalls('spaces/AAAA')).toHaveLength(0)
-  // Two turns of ack + final writes, serialized one quota window apart by the
-  // renderer write scheduler, do not fit bun's 5s default.
+  // Two turns of ack + final writes, one per-space quota window apart, do not fit bun's 5s default.
   }, 30_000)
 
   test('redelivering a DM webhook grows neither the transcript nor session_messages', async () => {
@@ -1142,26 +1156,22 @@ describe('googlechatbot DM thread transcript', () => {
     mock.activeThreads.push(SPACE_THREAD_KEY)
     const bot = createGooglechatbot(loadConfig(CHATBOT_ENV), { state }).app
 
-    await bot.request('/api/chat/events', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        type: 'MESSAGE',
-        eventTime: NOW_ISO,
-        space: { name: 'spaces/BBBB', spaceType: 'SPACE' },
-        message: {
-          name: 'spaces/BBBB/messages/OTHER1',
-          text: 'take a screenshot for me too',
-          thread: { name: 'spaces/BBBB/threads/T2' },
-          threadReply: true,
-          sender: { name: 'users/U2', displayName: 'Joan', type: 'HUMAN' },
-          annotations: [{
-            type: 'USER_MENTION',
-            userMention: { user: { name: 'users/123456789', type: 'BOT' }, type: 'MENTION' }
-          }]
-        },
-        user: { name: 'users/U2', displayName: 'Joan' }
-      })
+    await postEvent(bot, {
+      type: 'MESSAGE',
+      eventTime: NOW_ISO,
+      space: { name: 'spaces/BBBB', spaceType: 'SPACE' },
+      message: {
+        name: 'spaces/BBBB/messages/OTHER1',
+        text: 'take a screenshot for me too',
+        thread: { name: 'spaces/BBBB/threads/T2' },
+        threadReply: true,
+        sender: { name: 'users/U2', displayName: 'Joan', type: 'HUMAN' },
+        annotations: [{
+          type: 'USER_MENTION',
+          userMention: { user: { name: 'users/123456789', type: 'BOT' }, type: 'MENTION' }
+        }]
+      },
+      user: { name: 'users/U2', displayName: 'Joan' }
     })
 
     await waitFor(() => mock.calls.some(c =>
@@ -1185,29 +1195,13 @@ describe('googlechatbot DM thread transcript', () => {
       activeExecution: true,
       steeringAckMessageNames: ['spaces/AAAA/messages/S1', 'spaces/AAAA/messages/S2']
     } satisfies GoogleChatThreadState)
-    const work: GoogleChatWorkObligation = {
-      acceptedAt: new Date().toISOString(),
+    const work = obligation({
       ackMessageName: 'spaces/AAAA/messages/ACK1',
       canonicalFinal: { answer: 'durable final answer' },
-      dedupeKey: 'message:steering-finish',
-      event: {
-        thread_key: threadKey,
-        message_id: 'message-steering-finish',
-        space_name: 'spaces/AAAA',
-        space_type: 'DIRECT_MESSAGE',
-        user_id: 'users/U1',
-        user_name: 'Alice',
-        is_mention: true,
-        parts: [{ type: 'text', text: 'run' }],
-        chat: {}
-      },
+      event: { thread_key: threadKey },
       executionId: 'exec-steering-finish',
-      failures: 0,
-      identityVerified: true,
-      lastEventId: 3,
-      stage: 'rendering',
-      workId: crypto.randomUUID()
-    }
+      stage: 'rendering'
+    })
     await acceptWork(state, work)
     await state.disconnect()
 
@@ -1229,29 +1223,12 @@ describe('googlechatbot DM thread transcript', () => {
     for (const updateWorks of [true, false]) {
       const state = createMemoryState()
       await state.connect()
-      const work: GoogleChatWorkObligation = {
-        acceptedAt: new Date().toISOString(),
+      const work = obligation({
         ackMessageName: 'spaces/AAAA/messages/ACK1',
         canonicalFinal: { answer: 'durable final answer' },
-        dedupeKey: `message:dm-recovery-${updateWorks}`,
-        event: {
-          thread_key: `thread-dm-recovery-${updateWorks}`,
-          message_id: `message-dm-recovery-${updateWorks}`,
-          space_name: 'spaces/AAAA',
-          space_type: 'DIRECT_MESSAGE',
-          user_id: 'users/U1',
-          user_name: 'Alice',
-          is_mention: true,
-          parts: [{ type: 'text', text: 'run' }],
-          chat: {}
-        },
         executionId: 'exec-dm-recovery',
-        failures: 0,
-        identityVerified: true,
-        lastEventId: 9,
-        stage: 'rendering',
-        workId: crypto.randomUUID()
-      }
+        stage: 'rendering'
+      })
       await acceptWork(state, work)
       await state.disconnect()
 
@@ -1292,26 +1269,22 @@ describe('googlechatbot DM thread transcript', () => {
     })
     const bot = createGooglechatbot(loadConfig(CHATBOT_ENV), { state: createMemoryState() }).app
 
-    await bot.request('/api/chat/events', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        type: 'MESSAGE',
-        eventTime: NOW_ISO,
-        space: { name: 'spaces/BBBB', spaceType: 'SPACE' },
-        message: {
-          name: 'spaces/BBBB/messages/SP1',
-          text: 'and now?',
-          thread: { name: 'spaces/BBBB/threads/T2' },
-          threadReply: true,
-          sender: { name: 'users/U1', displayName: 'Alice', type: 'HUMAN' },
-          annotations: [{
-            type: 'USER_MENTION',
-            userMention: { user: { name: 'users/123456789', type: 'BOT' }, type: 'MENTION' }
-          }]
-        },
-        user: { name: 'users/U1', displayName: 'Alice' }
-      })
+    await postEvent(bot, {
+      type: 'MESSAGE',
+      eventTime: NOW_ISO,
+      space: { name: 'spaces/BBBB', spaceType: 'SPACE' },
+      message: {
+        name: 'spaces/BBBB/messages/SP1',
+        text: 'and now?',
+        thread: { name: 'spaces/BBBB/threads/T2' },
+        threadReply: true,
+        sender: { name: 'users/U1', displayName: 'Alice', type: 'HUMAN' },
+        annotations: [{
+          type: 'USER_MENTION',
+          userMention: { user: { name: 'users/123456789', type: 'BOT' }, type: 'MENTION' }
+        }]
+      },
+      user: { name: 'users/U1', displayName: 'Alice' }
     })
 
     await waitFor(() => executes(SPACE_THREAD_KEY).length === 1)

@@ -18,7 +18,8 @@ import { loadConfig, type AppConfig } from '../src/config'
 import { createGooglechatbot, type Googlechatbot } from '../src/index'
 import { generateRsaKeyPair, signJwt } from '../src/chat/test-jwt'
 import { renderMetrics } from '../src/metrics'
-import { BUSY_STATUS, STEERING_STATUS, STOP_CARD_FUNCTION } from '../src/renderer'
+import { STOP_CARD_FUNCTION } from '../src/constants'
+import { BUSY_STATUS, STEERING_STATUS } from '../src/renderer'
 import { stopControlKey, threadStateKey, type GoogleChatThreadState } from '../src/state'
 
 const DATABASE_URL = process.env.GOOGLECHATBOT_TEST_DATABASE_URL
@@ -246,7 +247,7 @@ async function sessionApi(url: URL, method: string, init: RequestInit | undefine
   const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
   if (!op && method === 'POST') {
     await passGate('create', threadKey)
-    return Response.json({ status: world.active.has(threadKey) ? 'executing' : 'idle', harness_type: 'codex' })
+    return Response.json({ status: world.active.has(threadKey) ? 'executing' : 'idle', harness_type: 'codex', persona_id: null })
   }
   if (op === 'messages') {
     const messages = body.messages as Array<{ client_message_id?: string }>

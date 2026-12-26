@@ -3,6 +3,7 @@ import {
   CARD_FALLBACK_TEXT,
   fenceMarkdownTables,
   flattenCardProseInline,
+  hasStandaloneImage,
   markdownToChatMessage,
   messageUtf8Bytes,
   normalizeCardBreaks,
@@ -89,8 +90,6 @@ describe('markdownToChatMessage', () => {
   test('aligns ragged unpadded tables and tables without outer pipes', () => {
     const md = 'Metric | Value\n--- | ---\nLatency | 42ms\nErrors | 0'
     const out = markdownToChatMessage(md)
-    // No outer pipes => not "rich" by the delivery heuristic, so the plain `text`
-    // path must still carry an aligned, fenced table (never raw pipes).
     expect(out.text).toContain('```')
     expect(out.text).toContain('Metric  | Value')
     expect(out.text).toContain('Latency | 42ms')
@@ -114,16 +113,6 @@ describe('markdownToChatMessage', () => {
     expect(joined).toContain('**[demo.openfort.io](https://demo.openfort.io/)**')
     expect(joined).toContain('- What it is: **"Openfort Examples"**')
     expect(joined).toContain('- Repo: `openfort-xyz/demo-directory`')
-  })
-
-  test('compact plain tables still render as an aligned monospace fence', () => {
-    const md = '| name | age |\n| --- | --- |\n| bob | 30 |'
-    const out = markdownToChatMessage(md)
-    const joined = paragraphs(out)
-      .map((p) => p.text)
-      .join('\n')
-    expect(joined).toContain('```')
-    expect(joined).toContain('name | age')
   })
 
   test('table-first answers fence the table and keep the prose in the card body', () => {
@@ -216,6 +205,98 @@ describe('markdownToChatMessage', () => {
     expect(flattenCardProseInline('## **Q2** [report](https://x/y)')).toBe('## **Q2** [report](https://x/y)')
     // Fences are never touched.
     expect(flattenCardProseInline('```\n**not stripped**\n```')).toBe('```\n**not stripped**\n```')
+  })
+
+  test('identifiers in headings keep their underscores and asterisks', () => {
+    expect(toChatTextMarkup('## Rename max_widget_count')).toBe('*Rename max_widget_count*')
+    expect(toChatTextMarkup('## Set `GOOGLE_CHAT_URL` now')).toBe('*Set GOOGLE_CHAT_URL now*')
+    expect(stripInlineMarkdown('***Both*** _and max_count_ **a *b* c**')).toBe('Both and max_count a b c')
+  })
+
+  test('toChatTextMarkup leaves inline code and URLs verbatim, also inside emphasis', () => {
+    for (const line of [
+      'Runs on `0 9 * * 1-5` daily',
+      'Edit `__init__.py`',
+      '`**/*.ts` and `src/*`',
+      '`f(**kw)` and `g(**kw)`',
+      'See https://x.io/__init__/a_b_c'
+    ]) expect(toChatTextMarkup(line)).toBe(line)
+    expect(toChatTextMarkup('**use `a * b * c` now** and [`x_y_z`](https://x.io/__a__)')).toBe(
+      '*use `a * b * c` now* and <https://x.io/__a__|`x_y_z`>'
+    )
+    expect(toChatTextMarkup('**https://x.io/a**')).toBe('*https://x.io/a*')
+  })
+
+  test('toChatTextMarkup does not read multiplication signs or star bullets as emphasis', () => {
+    expect(toChatTextMarkup('Cost is 2 * 3 * 4')).toBe('Cost is 2 * 3 * 4')
+    expect(toChatTextMarkup('2 ** 3 ** 4')).toBe('2 ** 3 ** 4')
+    expect(toChatTextMarkup('* High on *what* only')).toBe('* High on _what_ only')
+  })
+
+  test('emphasis patterns stay fast on long unclosed markers', () => {
+    const started = performance.now()
+    for (const unit of ['_a ', '*a ', '__a ', '**a ', '_a_a', '`a ', 'https://_']) {
+      toChatTextMarkup(unit.repeat(10_000))
+      stripInlineMarkdown(unit.repeat(10_000))
+    }
+    expect(performance.now() - started).toBeLessThan(2_000)
+  })
+
+  test('card prose keeps URLs, identifiers, and code that would read as emphasis', () => {
+    expect(flattenCardProseInline('See [docs](https://x.io/a_b_c) or https://x.io/d_e_f')).toBe(
+      'See docs (https://x.io/a_b_c) or https://x.io/d_e_f'
+    )
+    expect(flattenCardProseInline('Set max_widget_count, _then_ `retry_max_count`')).toBe(
+      'Set max_widget_count, then retry_max_count'
+    )
+    expect(flattenCardProseInline('Edit `__init__.py`')).toBe('Edit `__init__.py`')
+  })
+
+  test('a wide table keeps its header when it has no data rows', () => {
+    const wide = '| ' + 'a'.repeat(40) + ' | ' + 'b'.repeat(40) + ' |\n| --- | --- |'
+    expect(fenceMarkdownTables(`Results:\n\n${wide}\n\nNone found.`)).toBe(
+      `Results:\n\n${'a'.repeat(40)} | ${'b'.repeat(40)}\n\nNone found.`
+    )
+  })
+
+  test('a record-list title that is already bold is not wrapped twice', () => {
+    const table = (title: string) => `| Topic | Note |\n| --- | --- |\n| ${title} | ${'long '.repeat(20)}|`
+    expect(markdownToChatMessage(table('**Speed**')).text).toStartWith('*Speed*\n')
+    expect(markdownToChatMessage(table('__Speed__')).text).toStartWith('*Speed*\n')
+    expect(markdownToChatMessage(table('**Speed** of `a_b`')).text).toStartWith('*Speed of `a_b`*\n')
+  })
+
+  test('images and headings inside a code block stay code in a card', () => {
+    const image = '![alt](https://example.com/x.png)'
+    const block = '```md\na=1\n# setup\n' + image + '\n```'
+    expect(hasStandaloneImage(block)).toBe(false)
+    expect(hasStandaloneImage(`${block}\n${image}`)).toBe(true)
+
+    const out = markdownToChatMessage(`${block}\n${image}`)
+    expect(paragraphs(out).map(p => p.text)).toEqual([block])
+    expect((out.cardsV2 ?? []).flatMap(c => c.card.sections ?? []).map(s => s.header)).toEqual([
+      undefined, undefined
+    ])
+  })
+
+  test('a code block too long for one card widget is closed and reopened', () => {
+    const limit = chatReplyLimits.card.textParagraphBytes
+    const code = [
+      ...Array.from({ length: 1_000 }, (_, i) => `value_${i} = __init__(${i})`), '', '漢'.repeat(limit)
+    ]
+    const texts = paragraphs(markdownToChatMessage(`Intro\n\`\`\`py\n${code.join('\n')}\n\`\`\`\nbye`))
+      .map(p => p.text)
+    expect(texts.length).toBeGreaterThan(2)
+    for (const text of texts) {
+      expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(limit)
+      expect(text.match(/^```/gm)?.length).toBe(2)
+    }
+    const kept = texts.join('\n').split('\n').filter(line => !line.startsWith('```') && line !== 'Intro' && line !== 'bye')
+    expect(kept.join('')).toBe(code.join(''))
+
+    // An opening line longer than a widget is not repeated in the next one.
+    const oneLiner = `\`\`\`${'x'.repeat(limit * 2)}\ny\n\`\`\``
+    expect(paragraphs(markdownToChatMessage(oneLiner)).map(p => p.text).join('')).toContain('y')
   })
 
   test('normalizeCardBreaks collapses mashing blank lines but keeps lists and gaps after lists', () => {

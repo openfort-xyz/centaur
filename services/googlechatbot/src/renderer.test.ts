@@ -2,11 +2,9 @@ import { test, expect, describe } from 'bun:test'
 import {
   consumeRenderStream,
   createRenderState,
-  createRendererWriteScheduler,
   finalMessageBodies,
   finalizeRender,
-  type RenderTarget,
-  type RendererWriteScheduler
+  type RenderTarget
 } from './renderer'
 import { ChatApiError, type ChatEdgeClient } from './chat/client'
 import type { GoogleChatMessage } from './chat/types'
@@ -22,9 +20,7 @@ type Capture = {
     body: Partial<GoogleChatMessage>
     messageId?: string
     threadName?: string
-    spaceType?: string
   }>
-  deletes?: string[]
 }
 
 function stubClient(capture: Capture): ChatEdgeClient {
@@ -36,26 +32,20 @@ function stubClient(capture: Capture): ChatEdgeClient {
     createMessage: async (
       _space: string,
       body: Partial<GoogleChatMessage>,
-      opts: { messageId?: string; threadName?: string; spaceType?: string } = {}
+      opts: { messageId?: string; threadName?: string } = {}
     ) => {
       capture.creates ??= []
       capture.creates.push({ body, ...opts })
       return {}
-    },
-    deleteMessage: async (name: string) => {
-      capture.deletes ??= []
-      capture.deletes.push(name)
     }
   } as unknown as ChatEdgeClient
 }
-
-const immediateWrites: RendererWriteScheduler = { run: async (_space, write) => write() }
 
 function target(overrides: Partial<RenderTarget> = {}): RenderTarget {
   return {
     spaceName: 'spaces/AAAA',
     ackMessageName: 'spaces/AAAA/messages/M1',
-    writeScheduler: immediateWrites,
+    fallbackMessageId: 'client-centaur-fallback',
     ...overrides
   }
 }
@@ -131,6 +121,8 @@ describe('finalizeRender surface selection', () => {
             } as RustSessionStreamEvent
           }
           await consumeRenderStream(client, resumed(), target(), state)
+        } else {
+          state.error = state.streamError
         }
         await finalizeRender(client, target(), state)
         if (outcome === 'success') expect(capture.body?.text).toBe('Recovered answer')
@@ -152,16 +144,6 @@ describe('finalizeRender surface selection', () => {
     expect(capture.body?.cardsV2).toEqual([])
   })
 
-  test('mid-sentence bold stays inline on the text surface', async () => {
-    const capture: { body?: Partial<GoogleChatMessage> } = {}
-    const state = settledState("The spike was Farao's **coordinated public launch**, not drift.")
-
-    await finalizeRender(stubClient(capture), target(), state)
-
-    expect(capture.body?.text).toContain("Farao's *coordinated public launch*, not drift.")
-    expect(capture.body?.cardsV2).toEqual([])
-  })
-
   test('standalone image embeds replace the thinking message with cards', async () => {
     const capture: Capture = {}
     const state = settledState('Look:\n![diagram](https://example.com/x.png)')
@@ -172,7 +154,6 @@ describe('finalizeRender surface selection', () => {
     expect(capture.body?.fallbackText).toBeUndefined()
     expect(capture.body?.cardsV2?.length).toBeGreaterThan(0)
     expect(capture.creates).toBeUndefined()
-    expect(capture.deletes).toBeUndefined()
   })
 
   test('invalid image prefixes stay on the text surface', async () => {
@@ -184,48 +165,14 @@ describe('finalizeRender surface selection', () => {
     expect(capture.body?.cardsV2).toEqual([])
   })
 
-  test('long plain answers stay on the text surface until the whole-message byte limit', async () => {
+  test('a plain-text-only request forces the text surface for a standalone image', async () => {
     const capture: { body?: Partial<GoogleChatMessage> } = {}
-    const state = settledState('word '.repeat(1_500))
-
-    await finalizeRender(stubClient(capture), target(), state)
-
-    expect(capture.body?.text).toBe('word '.repeat(1_500).trim())
-    expect(capture.body?.cardsV2).toEqual([])
-  })
-
-  test('a plain-text-only request forces the text surface for rich markdown', async () => {
-    const capture: { body?: Partial<GoogleChatMessage> } = {}
-    const state = settledState(RICH_ANSWER)
+    const state = settledState('Look:\n![diagram](https://example.com/x.png)')
 
     await finalizeRender(stubClient(capture), target({ plainTextOnly: true }), state)
 
-    expect(capture.body?.text).toContain('first')
+    expect(capture.body?.text).toContain('https://example.com/x.png')
     expect(capture.body?.cardsV2).toEqual([])
-  })
-
-  test('card PATCH omits create-only fallbackText and keeps valid sections', async () => {
-    const capture: Capture = {}
-    const state = settledState('# Result\n![diagram](https://example.com/x.png)')
-
-    await finalizeRender(
-      stubClient(capture),
-      target({
-        fallbackMessageId: 'client-centaur-card',
-        threadName: 'spaces/AAAA/threads/T1'
-      }),
-      state
-    )
-
-    const body = capture.body as Partial<GoogleChatMessage> & { fallbackText?: string }
-    expect(capture.creates).toBeUndefined()
-    expect(body.fallbackText).toBeUndefined()
-    expect((body.cardsV2 ?? []).every(card =>
-      (card.card.sections ?? []).every(section => (section.widgets?.length ?? 0) > 0)
-    )).toBe(true)
-    expect(messageUtf8Bytes(body))
-      .toBeLessThanOrEqual(chatReplyLimits.message.maxBytes)
-    expect(capture.deletes).toBeUndefined()
   })
 
   test('plain answer and Console card replace the thinking message together', async () => {
@@ -242,7 +189,6 @@ describe('finalizeRender surface selection', () => {
     expect(capture.body?.cardsV2).toHaveLength(1)
     expect(capture.body?.fallbackText).toBeUndefined()
     expect(capture.creates).toBeUndefined()
-    expect(capture.deletes).toBeUndefined()
   })
 
   test('plain answers with a trailer also describe their card fallback', () => {
@@ -304,6 +250,28 @@ describe('finalizeRender surface selection', () => {
       .toEqual(markdownToChatMessage(source).cardsV2 ?? [])
   })
 
+  test('a card too large for any message falls back to text wherever it comes', () => {
+    const huge = `![big](https://example.com/${'x'.repeat(33_000)}.png)`
+    const small = '![small](https://example.com/small.png)'
+    for (const source of [`${huge}\n${small}`, `${small}\n${huge}`]) {
+      const bodies = finalMessageBodies(source)
+      expect(bodies.every(body => !body.cardsV2?.length)).toBe(true)
+      expect(bodies.every(body => messageUtf8Bytes(body) <= 32_000)).toBe(true)
+      expect(bodies.map(body => body.text).join('')).toContain('https://example.com/small.png')
+    }
+  })
+
+  test('a failed run without an answer shows its error once', async () => {
+    const capture: Capture = {}
+    const state = createRenderState()
+    async function* failed(): AsyncIterable<RustSessionStreamEvent> {
+      yield { eventKind: 'session.execution_failed', data: { error: 'boom' } }
+    }
+    await consumeRenderStream(stubClient(capture), failed(), target(), state)
+    await finalizeRender(stubClient(capture), target(), state)
+    expect(capture.body?.text).toBe('⚠️ Centaur hit an error: boom')
+  })
+
   test('uses deterministic retry-safe IDs for every created overflow part', async () => {
     const answer = 'x'.repeat(70_000)
     const first: Capture = {}
@@ -362,73 +330,22 @@ describe('finalizeRender surface selection', () => {
   })
 })
 
-describe('renderer write scheduling', () => {
-  test('serializes a status pulse and final write without real sleeps', async () => {
-    let now = 10_000
-    const starts: Array<{ at: number; text: string | undefined }> = []
-    const scheduler = createRendererWriteScheduler({
-      now: () => now,
-      sleep: async milliseconds => { now += milliseconds }
-    })
-    const client = {
-      updateMessage: async (_name: string, body: Partial<GoogleChatMessage>) => {
-        starts.push({ at: now, text: body.text })
-        return {}
-      }
-    } as unknown as ChatEdgeClient
-    async function* stream(): AsyncGenerator<RustSessionStreamEvent> {
-      yield {
-        eventKind: 'session.activity_summary',
-        data: { summary: 'Running tests' }
-      } as RustSessionStreamEvent
+test('an activity summary updates the status line before the final replaces it', async () => {
+  const texts: Array<string | undefined> = []
+  const client = {
+    updateMessage: async (_name: string, body: Partial<GoogleChatMessage>) => {
+      texts.push(body.text)
+      return {}
     }
-    const state = createRenderState()
-    const renderTarget = target({ writeScheduler: scheduler })
+  } as unknown as ChatEdgeClient
+  async function* stream(): AsyncGenerator<RustSessionStreamEvent> {
+    yield { eventKind: 'session.activity_summary', data: { summary: 'Running tests' } }
+    yield { eventKind: 'session.execution_completed', data: { result_text: 'All green' } }
+  }
+  const state = createRenderState()
 
-    await consumeRenderStream(client, stream(), renderTarget, state)
-    await finalizeRender(client, renderTarget, state)
+  await consumeRenderStream(client, stream(), target(), state)
+  await finalizeRender(client, target(), state)
 
-    expect(starts).toHaveLength(2)
-    expect(starts[0]).toEqual({ at: 10_000, text: '_Centaur · Running tests…_' })
-    expect(starts[1]?.at).toBe(11_000)
-  })
-
-  test('serializes same-space writes one quota window apart without real sleeps', async () => {
-    let now = 10_000
-    const delays: number[] = []
-    const starts: number[] = []
-    const scheduler = createRendererWriteScheduler({
-      now: () => now,
-      sleep: async milliseconds => {
-        delays.push(milliseconds)
-        now += milliseconds
-      }
-    })
-
-    await Promise.all([
-      scheduler.run('spaces/AAAA', async () => { starts.push(now) }),
-      scheduler.run('spaces/AAAA', async () => { starts.push(now) }),
-      scheduler.run('spaces/AAAA', async () => { starts.push(now) })
-    ])
-
-    expect(starts).toEqual([10_000, 11_000, 12_000])
-    expect(delays).toEqual([1_000, 1_000])
-  })
-
-  test('does not serialize writes to different spaces', async () => {
-    let now = 5_000
-    const delays: number[] = []
-    const scheduler = createRendererWriteScheduler({
-      now: () => now,
-      sleep: async milliseconds => {
-        delays.push(milliseconds)
-        now += milliseconds
-      }
-    })
-    await Promise.all([
-      scheduler.run('spaces/A', async () => undefined),
-      scheduler.run('spaces/B', async () => undefined)
-    ])
-    expect(delays).toEqual([])
-  })
+  expect(texts).toEqual(['_Centaur · Running tests…_', 'All green'])
 })

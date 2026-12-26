@@ -15,7 +15,6 @@ hex = "0.4"
 jsonwebtoken.workspace = true
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
-regex = "1"
 # Enables rustls `prefer-post-quantum` so reqwest/sqlx TLS leads with X25519MLKEM768.
 rustls.workspace = true
 serde = { version = "1", features = ["derive"] }

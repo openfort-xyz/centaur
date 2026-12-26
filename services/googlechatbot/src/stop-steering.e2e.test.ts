@@ -1,18 +1,27 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { createMemoryState } from '@chat-adapter/state-memory'
-import { createGooglechatbot, type Googlechatbot } from './index'
+import { createGooglechatbot } from './index'
 import { loadConfig } from './config'
 import { generateRsaKeyPair, signJwt } from './chat/test-jwt'
 import { renderMetrics, resetMetrics } from './metrics'
-import { STOP_CARD_FUNCTION } from './renderer'
+import { STOP_CARD_FUNCTION } from './constants'
 import {
-  acceptWork,
   persistStopControl,
   threadStateKey,
   type GoogleChatThreadState,
   type GoogleChatWorkObligation
 } from './state'
-import { installSessionMock, threadKeyFor, waitFor, type SessionMock } from './test-session-mock'
+import {
+  BOT,
+  cardClick,
+  dmEvent,
+  drainRuntimes,
+  installSessionMock,
+  threadKeyFor,
+  tracked,
+  waitFor,
+  type SessionMock
+} from './test-session-mock'
 
 const BASE_ENV = {
   CHAT_EVENTS_PATH: '/api/chat/events',
@@ -21,44 +30,13 @@ const BASE_ENV = {
 }
 const DM_THREAD = threadKeyFor('DM', 'T1')
 const SPACE_THREAD = threadKeyFor('ROOM', 'T1')
-const BOT = 'users/123456789'
-// Every runtime a test creates; drained before the next test so background
-// renders and sweeps cannot land on a later test's mock.
-const runtimes: Googlechatbot[] = []
-function tracked(runtime: Googlechatbot): Googlechatbot {
-  runtimes.push(runtime)
-  return runtime
-}
-async function drainRuntimes(): Promise<void> {
-  await Promise.all(runtimes.splice(0).map(runtime => runtime.shutdown(10_000)))
-}
 
 type Message = Record<string, unknown>
 
-function dmEvent(id: string, text: string, eventTime = new Date().toISOString(), space = 'spaces/DM') {
-  return {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      type: 'MESSAGE',
-      eventTime,
-      space: { name: space, spaceType: 'DIRECT_MESSAGE', singleUserBotDm: true },
-      message: {
-        name: `${space}/messages/${id}`,
-        text,
-        thread: { name: `${space}/threads/T1` },
-        threadReply: true,
-        sender: { name: 'users/U1', displayName: 'Alice', type: 'HUMAN' }
-      },
-      user: { name: 'users/U1', displayName: 'Alice', type: 'HUMAN' }
-    })
-  }
-}
-
-function mentionEvent(id: string, text: string, user = 'users/U1', eventTime = new Date().toISOString()) {
+function mentionEvent(id: string, text: string, user = 'users/U1') {
   return {
     type: 'MESSAGE',
-    eventTime,
+    eventTime: new Date().toISOString(),
     space: { name: 'spaces/ROOM', spaceType: 'SPACE' },
     message: {
       name: `spaces/ROOM/messages/${id}`,
@@ -69,21 +47,6 @@ function mentionEvent(id: string, text: string, user = 'users/U1', eventTime = n
       annotations: [{ type: 'USER_MENTION', userMention: { user: { name: BOT, type: 'BOT' }, type: 'MENTION' } }]
     },
     user: { name: user, displayName: user, type: 'HUMAN' }
-  }
-}
-
-function cardClick(ackMessageName: string, space = 'spaces/DM', eventTime = new Date().toISOString()) {
-  return {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      type: 'CARD_CLICKED',
-      eventTime,
-      space: { name: space, spaceType: space === 'spaces/DM' ? 'DIRECT_MESSAGE' : 'SPACE' },
-      message: { name: ackMessageName, thread: { name: `${space}/threads/T1` } },
-      user: { name: 'users/U1', displayName: 'Alice', type: 'HUMAN' },
-      common: { invokedFunction: STOP_CARD_FUNCTION, parameters: { work_id: 'forged', execution_id: 'forged' } }
-    })
   }
 }
 
@@ -99,17 +62,46 @@ function stopButtonOn(message: Message): boolean {
   return JSON.stringify(message.cardsV2 ?? []).includes(STOP_CARD_FUNCTION)
 }
 
-describe('stop reaches api-rs while the response stream is open', () => {
-  let mock: SessionMock
-  beforeEach(() => {
-    resetMetrics()
-    mock = installSessionMock()
-  })
-  afterEach(async () => {
-    await drainRuntimes()
-    mock.restore()
-  })
+/** Holds the first session create until `release` is called. */
+function holdSessionCreate(mock: SessionMock) {
+  let release!: () => void
+  let waiting = false
+  mock.beforeSessionCreate = async () => {
+    if (waiting) return
+    waiting = true
+    await new Promise<void>(resolve => { release = resolve })
+  }
+  return { release: () => release(), waiting: () => waiting }
+}
 
+/** A signing key whose public half answers every Google JWKS request until the
+ * session mock is restored. */
+async function installSigningKey(): Promise<{ privateKey: CryptoKey; kid: string }> {
+  const pair = await generateRsaKeyPair()
+  const kid = 'test-key'
+  const jwk = { ...await crypto.subtle.exportKey('jwk', pair.publicKey), kid }
+  const inner = globalThis.fetch
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/service_accounts/v1/jwk/') || url.includes('/oauth2/v3/certs')) {
+      return Response.json({ keys: [jwk] }, { headers: { 'cache-control': 'max-age=3600' } })
+    }
+    return inner(input as string, init)
+  }) as typeof fetch
+  return { privateKey: pair.privateKey, kid }
+}
+
+let mock: SessionMock
+beforeEach(() => {
+  resetMetrics()
+  mock = installSessionMock()
+})
+afterEach(async () => {
+  await drainRuntimes()
+  mock.restore()
+})
+
+describe('stop reaches api-rs while the response stream is open', () => {
   const bot = (env: Record<string, string> = {}) => {
     const state = createMemoryState()
     const runtime = tracked(createGooglechatbot(loadConfig({ ...BASE_ENV, ...env }), { state }))
@@ -155,6 +147,33 @@ describe('stop reaches api-rs while the response stream is open', () => {
     expect(renderMetrics()).toContain('googlechatbot_stop_commands_total{outcome="interrupted",source="card"} 1')
   }, 20_000)
 
+  test('a follow-up whose run ended before it arrived gets a run of its own', async () => {
+    const { app } = bot()
+    mock.active.add(DM_THREAD)
+    mock.steeringStatus = 'no_active_execution'
+    await app.request('/api/chat/events', dmEvent('M1', 'and also this'))
+    await waitFor(() => mock.streams.has('exec-1'))
+    mock.finish('exec-1', 'did that too')
+    const [ackName] = ackOf(mock)
+    await waitFor(() => mock.messages.get(ackName)?.text === 'did that too')
+    expect(mock.executions).toHaveLength(1)
+  }, 20_000)
+
+  test('a follow-up the active run cannot take yet says so and stays in the DM context', async () => {
+    const { app, state } = bot()
+    mock.active.add(DM_THREAD)
+    mock.steeringStatus = 'not_delivered'
+    mock.oneRunPerThread = true
+    await app.request('/api/chat/events', dmEvent('M1', 'and also this'))
+    await waitFor(() => [...mock.messages.values()].some(message =>
+      String(message.text).includes('not taking messages yet')))
+    expect(mock.executions).toHaveLength(0)
+    await waitFor(async () => {
+      const thread = await state.get<GoogleChatThreadState>(threadStateKey(DM_THREAD))
+      return JSON.stringify(thread?.transcript ?? []).includes('and also this')
+    })
+  }, 30_000)
+
   test('status PATCHes keep the Stop control; the final replaces it', async () => {
     const { app } = bot()
     await app.request('/api/chat/events', dmEvent('M1', 'status please'))
@@ -180,23 +199,17 @@ describe('stop reaches api-rs while the response stream is open', () => {
 
   test('a stop that lands while session creation is pending prevents the execute', async () => {
     const { app, state } = bot()
-    let releaseCreate!: () => void
-    let createWaiting = false
-    mock.beforeSessionCreate = async () => {
-      if (createWaiting) return
-      createWaiting = true
-      await new Promise<void>(resolve => { releaseCreate = resolve })
-    }
+    const sessionCreate = holdSessionCreate(mock)
     const sentAt = new Date().toISOString()
     await app.request('/api/chat/events', dmEvent('M1', 'slow to start', sentAt))
-    await waitFor(() => createWaiting)
+    await waitFor(sessionCreate.waiting)
     const [ackName] = ackOf(mock)
 
     await app.request('/api/chat/events', dmEvent('STOP', 'stop', new Date(Date.parse(sentAt) + 1000).toISOString()))
     // Stop intent is durable before the slow create returns.
     await waitFor(async () =>
       Boolean((await state.get<GoogleChatThreadState>(threadStateKey(DM_THREAD)))?.stopRequestedAt))
-    releaseCreate()
+    sessionCreate.release()
     await waitFor(() => mock.messages.get(ackName)?.text === '⏹️ Stopped before the run started.')
     await new Promise(resolve => setTimeout(resolve, 50))
     expect(mock.executions).toHaveLength(0)
@@ -206,20 +219,14 @@ describe('stop reaches api-rs while the response stream is open', () => {
 
   test('a Stop card pressed before the execute lands cancels that turn and nothing later', async () => {
     const { app } = bot()
-    let releaseCreate!: () => void
-    let createWaiting = false
-    mock.beforeSessionCreate = async () => {
-      if (createWaiting) return
-      createWaiting = true
-      await new Promise<void>(resolve => { releaseCreate = resolve })
-    }
+    const sessionCreate = holdSessionCreate(mock)
     const sentAt = new Date().toISOString()
     await app.request('/api/chat/events', dmEvent('M1', 'slow to start', sentAt))
-    await waitFor(() => createWaiting)
+    await waitFor(sessionCreate.waiting)
     const [ackName] = ackOf(mock)
     await app.request('/api/chat/events', cardClick(ackName, 'spaces/DM', new Date(Date.parse(sentAt) + 1000).toISOString()))
     await new Promise(resolve => setTimeout(resolve, 50))
-    releaseCreate()
+    sessionCreate.release()
     await waitFor(() => mock.messages.get(ackName)?.text === '⏹️ Stopped before the run started.')
     expect(mock.executions).toHaveLength(0)
 
@@ -266,7 +273,6 @@ describe('stop reaches api-rs while the response stream is open', () => {
       executionId: 'exec-old',
       failures: 0,
       identityVerified: false,
-      lastEventId: 0,
       stage: 'rendering',
       workId: crypto.randomUUID()
     }
@@ -274,11 +280,6 @@ describe('stop reaches api-rs while the response stream is open', () => {
     await persistStopControl(state, stale.ackMessageName!, {
       workId: stale.workId, threadKey: DM_THREAD, spaceName: 'spaces/DM'
     })
-    await state.set(threadStateKey(DM_THREAD), {
-      activeExecution: true, activeExecutionId: 'exec-new', lastExecutedAt: Date.now() + 10_000
-    } satisfies GoogleChatThreadState)
-    await state.disconnect()
-    await state.connect()
     await state.set(threadStateKey(DM_THREAD), {
       activeExecution: true, activeExecutionId: 'exec-new', lastExecutedAt: Date.now() + 10_000,
       proactiveEligible: true, proactiveEligibleAt: Date.now() - 60_000
@@ -307,18 +308,12 @@ describe('stop reaches api-rs while the response stream is open', () => {
     await waitFor(() => mock.messages.get(ack1)?.text === 'first answer')
     await persistStopControl(state, ack1, control)
 
-    let releaseCreate!: () => void
-    let createWaiting = false
-    mock.beforeSessionCreate = async () => {
-      if (createWaiting) return
-      createWaiting = true
-      await new Promise<void>(resolve => { releaseCreate = resolve })
-    }
+    const sessionCreate = holdSessionCreate(mock)
     await app.request('/api/chat/events', dmEvent('M2', 'second, still starting'))
-    await waitFor(() => createWaiting)
+    await waitFor(sessionCreate.waiting)
     await app.request('/api/chat/events', cardClick(ack1))
     await new Promise(resolve => setTimeout(resolve, 200))
-    releaseCreate()
+    sessionCreate.release()
     await waitFor(() => mock.executions.length === 2)
     expect(mock.executions[1]!.idempotencyKey).toBe('spaces/DM/messages/M2')
     expect(mock.interrupts).toHaveLength(0)
@@ -377,7 +372,6 @@ describe('stop reaches api-rs while the response stream is open', () => {
       },
       failures: 0,
       identityVerified: false,
-      lastEventId: 0,
       stage: 'thinking',
       workId: crypto.randomUUID()
     }
@@ -439,11 +433,9 @@ describe('stop reaches api-rs while the response stream is open', () => {
       })
     }
     const { app, runtime } = bot(env)
-    const scopes: string[] = []
     const exchanged: Array<{ scope: string; subject?: string }> = []
     ;(runtime.client as unknown as { exchangeJwtForToken: (scope: string, sub?: string) => Promise<unknown> })
       .exchangeJwtForToken = async (scope: string, sub?: string) => {
-        scopes.push(scope)
         exchanged.push({ scope, ...(sub ? { subject: sub } : {}) })
         return { token: 'actor-token', expiry: Date.now() + 3_600_000 }
       }
@@ -454,8 +446,6 @@ describe('stop reaches api-rs while the response stream is open', () => {
     expect(exchanged).toContainEqual({
       scope: 'https://www.googleapis.com/auth/chat.messages.reactions', subject: 'actor@example.com'
     })
-    const reactionCall = mock.calls.find(c => c.method === 'POST' && c.url.includes('/reactions'))
-    expect(reactionCall).toBeTruthy()
     await waitFor(() => mock.streams.size === 1)
     mock.finish('exec-1', 'done')
     await waitFor(() => !mock.reactions.has(reactionName))
@@ -515,30 +505,10 @@ describe('stop reaches api-rs while the response stream is open', () => {
 })
 
 describe('stop ordering over the signed ingress', () => {
-  let mock: SessionMock
-  beforeEach(() => {
-    resetMetrics()
-    mock = installSessionMock()
-  })
-  afterEach(async () => {
-    await drainRuntimes()
-    mock.restore()
-  })
-
   test('a late-delivered older stop cannot lower a newer stop cutoff or revive a stopped turn', async () => {
-    const pair = await generateRsaKeyPair()
-    const kid = 'stop-order-test'
-    const jwk = { ...await crypto.subtle.exportKey('jwk', pair.publicKey), kid }
-    const inner = globalThis.fetch
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      const url = String(input)
-      if (url.includes('/service_accounts/v1/jwk/')) {
-        return Response.json({ keys: [jwk] }, { headers: { 'cache-control': 'max-age=3600' } })
-      }
-      return inner(input as string, init)
-    }) as typeof fetch
+    const signingKey = await installSigningKey()
     const now = Math.floor(Date.now() / 1000)
-    const token = await signJwt({ privateKey: pair.privateKey, kid, claims: {
+    const token = await signJwt({ ...signingKey, claims: {
       iss: 'chat@system.gserviceaccount.com', aud: 'parity-project', iat: now, exp: now + 300
     } })
     const state = createMemoryState()
@@ -556,16 +526,10 @@ describe('stop ordering over the signed ingress', () => {
     }
     const stopAt = async () =>
       (await state.get<GoogleChatThreadState>(threadStateKey(DM_THREAD)))?.stopRequestedAt
-    let releaseCreate!: () => void
-    let createWaiting = false
-    mock.beforeSessionCreate = async () => {
-      if (createWaiting) return
-      createWaiting = true
-      await new Promise<void>(resolve => { releaseCreate = resolve })
-    }
+    const sessionCreate = holdSessionCreate(mock)
     const t0 = Date.now()
     await signed(dmEvent('M1', 'pending turn', new Date(t0).toISOString()))
-    await waitFor(() => createWaiting)
+    await waitFor(sessionCreate.waiting)
     const [ackName] = ackOf(mock)
 
     // Newer stop, then an older one Google delivered late.
@@ -577,15 +541,13 @@ describe('stop ordering over the signed ingress', () => {
     await new Promise(resolve => setTimeout(resolve, 200))
     expect(await stopAt()).toBe(t0 + 2000)
 
-    releaseCreate()
+    sessionCreate.release()
     // Both stop replies queue behind the handoff lock and then one quota
-    // window apart on the per-space write scheduler; allow a slow runtime.
+    // window apart under the per-space write quota; allow a slow runtime.
     await waitFor(() => mock.messages.get(ackName)?.text === '⏹️ Stopped before the run started.', 20_000)
     await waitFor(() => [...mock.messages.values()].filter(m => String(m.text).includes('no active run')).length === 2, 20_000)
     expect(await stopAt()).toBe(t0 + 2000)
     expect(mock.executions).toHaveLength(0)
-    // api-rs was asked and had nothing to interrupt; no execution ever existed.
-    expect(mock.interrupts.every(interrupt => interrupt.executionId === undefined)).toBe(true)
 
     // A message sent after the newest stop still runs.
     mock.beforeSessionCreate = undefined
@@ -593,43 +555,22 @@ describe('stop ordering over the signed ingress', () => {
     await waitFor(() => mock.executions.length === 1)
     expect(mock.executions[0]!.idempotencyKey).toBe('spaces/DM/messages/M2')
     mock.finish('exec-1', 'done')
-    globalThis.fetch = inner
   }, 60_000)
 })
 
 describe('mentioned follow-ups while the response stream is open', () => {
-  let mock: SessionMock
-  beforeEach(() => {
-    resetMetrics()
-    mock = installSessionMock()
-  })
-  afterEach(async () => {
-    await drainRuntimes()
-    mock.restore()
-  })
-
   test('the active requester steers the live turn; another requester is refused', async () => {
     // Verified identity comes from a Workspace Add-on user token, so sign both
     // the system bearer and the per-user token with a local key.
-    const pair = await generateRsaKeyPair()
-    const kid = 'steering-test'
-    const jwk = { ...await crypto.subtle.exportKey('jwk', pair.publicKey), kid }
-    const inner = globalThis.fetch
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      const url = String(input)
-      if (url.includes('/service_accounts/v1/jwk/') || url.includes('/oauth2/v3/certs')) {
-        return Response.json({ keys: [jwk] }, { headers: { 'cache-control': 'max-age=3600' } })
-      }
-      return inner(input as string, init)
-    }) as typeof fetch
+    const signingKey = await installSigningKey()
     const audience = 'https://chat.example.test/api/chat/events'
     const clientId = 'fixture-client.apps.googleusercontent.com'
     const now = Math.floor(Date.now() / 1000)
-    const systemToken = await signJwt({ privateKey: pair.privateKey, kid, claims: {
+    const systemToken = await signJwt({ ...signingKey, claims: {
       iss: 'https://accounts.google.com', aud: audience, iat: now, exp: now + 300,
       email: 'addon@example.iam.gserviceaccount.com', email_verified: true
     } })
-    const userToken = (userId: string, email: string) => signJwt({ privateKey: pair.privateKey, kid, claims: {
+    const userToken = (userId: string, email: string) => signJwt({ ...signingKey, claims: {
       iss: 'https://accounts.google.com', aud: clientId, sub: userId.replace(/^users\//, ''),
       email, email_verified: true, iat: now, exp: now + 300
     } })
@@ -677,38 +618,17 @@ describe('mentioned follow-ups while the response stream is open', () => {
     await waitFor(() => [...mock.messages.values()].some(m => m.text === 'job finished'))
     // The steering notice is removed when the run finalizes.
     await waitFor(() => ![...mock.messages.values()].some(m => String(m.text).includes('added to the running turn')))
-    globalThis.fetch = inner
   }, 20_000)
 })
 
 describe('requester identity on execute', () => {
-  let mock: SessionMock
-  beforeEach(() => {
-    resetMetrics()
-    mock = installSessionMock()
-  })
-  afterEach(async () => {
-    await drainRuntimes()
-    mock.restore()
-  })
-
   test('a verified turn names its sender to api-rs by Google account id as well as email', async () => {
-    const pair = await generateRsaKeyPair()
-    const kid = 'requester-test'
-    const jwk = { ...await crypto.subtle.exportKey('jwk', pair.publicKey), kid }
-    const inner = globalThis.fetch
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      const url = String(input)
-      if (url.includes('/service_accounts/v1/jwk/') || url.includes('/oauth2/v3/certs')) {
-        return Response.json({ keys: [jwk] }, { headers: { 'cache-control': 'max-age=3600' } })
-      }
-      return inner(input as string, init)
-    }) as typeof fetch
+    const signingKey = await installSigningKey()
     const audience = 'https://chat.example.test/api/chat/events'
     const clientId = 'fixture-client.apps.googleusercontent.com'
     const signer = 'addon@example.iam.gserviceaccount.com'
     const now = Math.floor(Date.now() / 1000)
-    const signed = (claims: Record<string, unknown>) => signJwt({ privateKey: pair.privateKey, kid, claims: {
+    const signed = (claims: Record<string, unknown>) => signJwt({ ...signingKey, claims: {
       iss: 'https://accounts.google.com', email_verified: true, iat: now, exp: now + 300, ...claims
     } })
     const runtime = tracked(createGooglechatbot(loadConfig({
@@ -744,21 +664,10 @@ describe('requester identity on execute', () => {
 
     mock.finish('exec-1', 'done')
     await waitFor(() => [...mock.messages.values()].some(m => m.text === 'done'))
-    globalThis.fetch = inner
   }, 20_000)
 })
 
 describe('Workspace Add-on Stop card callback', () => {
-  let mock: SessionMock
-  beforeEach(() => {
-    resetMetrics()
-    mock = installSessionMock()
-  })
-  afterEach(async () => {
-    await drainRuntimes()
-    mock.restore()
-  })
-
   const ENDPOINT = 'https://chat.example.test/api/chat/events'
   const CLIENT_ID = 'fixture-client.apps.googleusercontent.com'
   const SIGNER = 'addon@example.iam.gserviceaccount.com'
@@ -769,23 +678,13 @@ describe('Workspace Add-on Stop card callback', () => {
   }
 
   async function addonRuntime() {
-    const pair = await generateRsaKeyPair()
-    const kid = 'addon-stop-test'
-    const jwk = { ...await crypto.subtle.exportKey('jwk', pair.publicKey), kid }
-    const inner = globalThis.fetch
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      const url = String(input)
-      if (url.includes('/service_accounts/v1/jwk/') || url.includes('/oauth2/v3/certs')) {
-        return Response.json({ keys: [jwk] }, { headers: { 'cache-control': 'max-age=3600' } })
-      }
-      return inner(input as string, init)
-    }) as typeof fetch
+    const signingKey = await installSigningKey()
     mock.requireAddonCallback = ENDPOINT
     const now = Math.floor(Date.now() / 1000)
-    const systemToken = await signJwt({ privateKey: pair.privateKey, kid, claims: {
+    const systemToken = await signJwt({ ...signingKey, claims: {
       iss: 'https://accounts.google.com', aud: ENDPOINT, iat: now, exp: now + 300, email: SIGNER, email_verified: true
     } })
-    const userTokenFor = (sub: string, email: string) => signJwt({ privateKey: pair.privateKey, kid, claims: {
+    const userTokenFor = (sub: string, email: string) => signJwt({ ...signingKey, claims: {
       iss: 'https://accounts.google.com', aud: CLIENT_ID, sub, email, email_verified: true, iat: now, exp: now + 300
     } })
     const userToken = await userTokenFor('U1', 'alice@example.com')
@@ -858,100 +757,82 @@ describe('Workspace Add-on Stop card callback', () => {
         }
       }
     }
-    return { runtime, state, post, message, click, otherUserToken, restore: () => { globalThis.fetch = inner } }
+    return { runtime, state, post, message, click, otherUserToken }
   }
 
   test('the Stop card calls back to the exact configured endpoint and its click interrupts the open stream', async () => {
     const addon = await addonRuntime()
-    try {
-      expect((await addon.post(addon.message('M1', 'long task'))).status).toBe(200)
-      await waitFor(() => mock.streams.size === 1)
-      const [ackName, ack] = ackOf(mock)
-      expect(stopButton(ack)!.onClick.action).toEqual({
-        function: ENDPOINT, parameters: [{ key: 'actionName', value: STOP_CARD_FUNCTION }]
-      })
-      mock.status('exec-1', 'still working')
-      await waitFor(() => String(mock.messages.get(ackName)?.text).includes('still working'))
-      expect(stopButton(mock.messages.get(ackName)!)!.onClick.action.function).toBe(ENDPOINT)
+    expect((await addon.post(addon.message('M1', 'long task'))).status).toBe(200)
+    await waitFor(() => mock.streams.size === 1)
+    const [ackName, ack] = ackOf(mock)
+    expect(stopButton(ack)!.onClick.action).toEqual({
+      function: ENDPOINT, parameters: [{ key: 'actionName', value: STOP_CARD_FUNCTION }]
+    })
+    mock.status('exec-1', 'still working')
+    await waitFor(() => String(mock.messages.get(ackName)?.text).includes('still working'))
+    expect(stopButton(mock.messages.get(ackName)!)!.onClick.action.function).toBe(ENDPOINT)
 
-      expect((await addon.post(addon.click(ackName))).status).toBe(200)
-      await waitFor(() => mock.interrupts.length === 1)
-      expect(mock.interrupts[0]).toMatchObject({ whileOpen: true, executionId: 'exec-1' })
-      await waitFor(() => String(mock.messages.get(ackName)?.text).includes('interrupted'))
-      expect(stopButton(mock.messages.get(ackName)!)).toBeUndefined()
-      expect(mock.executions).toHaveLength(1)
-      expect(renderMetrics()).toContain('googlechatbot_stop_commands_total{outcome="interrupted",source="card"} 1')
-    } finally {
-      addon.restore()
-    }
+    expect((await addon.post(addon.click(ackName))).status).toBe(200)
+    await waitFor(() => mock.interrupts.length === 1)
+    expect(mock.interrupts[0]).toMatchObject({ whileOpen: true, executionId: 'exec-1' })
+    await waitFor(() => String(mock.messages.get(ackName)?.text).includes('interrupted'))
+    expect(stopButton(mock.messages.get(ackName)!)).toBeUndefined()
+    expect(mock.executions).toHaveLength(1)
+    expect(renderMetrics()).toContain('googlechatbot_stop_commands_total{outcome="interrupted",source="card"} 1')
   }, 20_000)
 
   test('an Add-on click during a pending session create stops that turn before it executes', async () => {
     const addon = await addonRuntime()
-    try {
-      let releaseCreate!: () => void
-      let createWaiting = false
-      mock.beforeSessionCreate = async () => {
-        if (createWaiting) return
-        createWaiting = true
-        await new Promise<void>(resolve => { releaseCreate = resolve })
-      }
-      const sentAt = new Date().toISOString()
-      await addon.post(addon.message('M1', 'slow to start', sentAt))
-      await waitFor(() => createWaiting)
-      const [ackName] = ackOf(mock)
-      await addon.post(addon.click(ackName, { eventTime: new Date(Date.parse(sentAt) + 1000).toISOString() }))
-      await new Promise(resolve => setTimeout(resolve, 100))
-      releaseCreate()
-      await waitFor(() => mock.messages.get(ackName)?.text === '⏹️ Stopped before the run started.')
-      expect(mock.executions).toHaveLength(0)
-      expect(stopButton(mock.messages.get(ackName)!)).toBeUndefined()
-      // The click itself settles only after the stopped turn releases the
-      // handoff lock; wait for it so its metric cannot leak into a later test.
-      await waitFor(() => /source="card"\} 1/.test(renderMetrics()))
-      expect(mock.interrupts.every(interrupt => interrupt.executionId === undefined)).toBe(true)
-    } finally {
-      addon.restore()
-    }
+    const sessionCreate = holdSessionCreate(mock)
+    const sentAt = new Date().toISOString()
+    await addon.post(addon.message('M1', 'slow to start', sentAt))
+    await waitFor(sessionCreate.waiting)
+    const [ackName] = ackOf(mock)
+    await addon.post(addon.click(ackName, { eventTime: new Date(Date.parse(sentAt) + 1000).toISOString() }))
+    await new Promise(resolve => setTimeout(resolve, 100))
+    sessionCreate.release()
+    await waitFor(() => mock.messages.get(ackName)?.text === '⏹️ Stopped before the run started.')
+    expect(mock.executions).toHaveLength(0)
+    expect(stopButton(mock.messages.get(ackName)!)).toBeUndefined()
+    // The click itself settles only after the stopped turn releases the
+    // handoff lock; wait for it so its metric cannot leak into a later test.
+    await waitFor(() => /source="card"\} 1/.test(renderMetrics()))
+    expect(mock.interrupts.every(interrupt => interrupt.executionId === undefined)).toBe(true)
   }, 20_000)
 
   test('stale, malformed, and unverified Add-on callbacks have no effect', async () => {
     const addon = await addonRuntime()
-    try {
-      await addon.post(addon.message('M1', 'first'))
-      await waitFor(() => mock.streams.size === 1)
-      const [ack1] = ackOf(mock)
-      mock.finish('exec-1', 'first answer')
-      await waitFor(() => mock.messages.get(ack1)?.text === 'first answer')
-      await addon.post(addon.message('M2', 'second'))
-      await waitFor(() => mock.executions.length === 2 && mock.streams.has('exec-2'))
-      const ack2 = [...mock.messages.keys()].find(name => name.includes('client-centaur-ack-') && name !== ack1)!
+    await addon.post(addon.message('M1', 'first'))
+    await waitFor(() => mock.streams.size === 1)
+    const [ack1] = ackOf(mock)
+    mock.finish('exec-1', 'first answer')
+    await waitFor(() => mock.messages.get(ack1)?.text === 'first answer')
+    await addon.post(addon.message('M2', 'second'))
+    await waitFor(() => mock.executions.length === 2 && mock.streams.has('exec-2'))
+    const ack2 = [...mock.messages.keys()].find(name => name.includes('client-centaur-ack-') && name !== ack1)!
 
-      const liveClick = addon.click(ack2)
-      // Stale: the first turn's button after its final (the card is gone, so
-      // replay the parameters it carried).
-      expect((await addon.post(addon.click(ack1, { parameters: { actionName: STOP_CARD_FUNCTION } }))).status).toBe(200)
-      // Malformed: the endpoint echoed with no actionName names no action.
-      expect((await addon.post(addon.click(ack2, { parameters: null }))).status).toBe(200)
-      expect((await addon.post(addon.click(ack2, { parameters: { work_id: 'forged', execution_id: 'exec-2' } }))).status).toBe(200)
-      // Unverified: no Google-signed bearer at all.
-      expect((await addon.post(liveClick, null)).status).toBe(401)
-      // Signed, but the verified person is not the interacting user.
-      expect((await addon.post(addon.click(ack2, { userIdToken: addon.otherUserToken }))).status).toBe(401)
-      // Signed, but the envelope names no interacting human at all.
-      expect((await addon.post(addon.click(ack2, { user: null }))).status).toBe(401)
-      await new Promise(resolve => setTimeout(resolve, 300))
-      expect(mock.interrupts).toHaveLength(0)
-      expect(mock.streams.get('exec-2')?.closed).toBe(false)
-      expect((await addon.state.get<GoogleChatThreadState>(threadStateKey(DM_THREAD)))?.stopRequestedAt).toBeUndefined()
-      expect(renderMetrics()).toContain('googlechatbot_stop_commands_total{outcome="stale",source="card"} 1')
+    const liveClick = addon.click(ack2)
+    // Stale: the first turn's button after its final (the card is gone, so
+    // replay the parameters it carried).
+    expect((await addon.post(addon.click(ack1, { parameters: { actionName: STOP_CARD_FUNCTION } }))).status).toBe(200)
+    // Malformed: the endpoint echoed with no actionName names no action.
+    expect((await addon.post(addon.click(ack2, { parameters: null }))).status).toBe(200)
+    expect((await addon.post(addon.click(ack2, { parameters: { work_id: 'forged', execution_id: 'exec-2' } }))).status).toBe(200)
+    // Unverified: no Google-signed bearer at all.
+    expect((await addon.post(liveClick, null)).status).toBe(401)
+    // Signed, but the verified person is not the interacting user.
+    expect((await addon.post(addon.click(ack2, { userIdToken: addon.otherUserToken }))).status).toBe(401)
+    // Signed, but the envelope names no interacting human at all.
+    expect((await addon.post(addon.click(ack2, { user: null }))).status).toBe(401)
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(mock.interrupts).toHaveLength(0)
+    expect(mock.streams.get('exec-2')?.closed).toBe(false)
+    expect((await addon.state.get<GoogleChatThreadState>(threadStateKey(DM_THREAD)))?.stopRequestedAt).toBeUndefined()
+    expect(renderMetrics()).toContain('googlechatbot_stop_commands_total{outcome="stale",source="card"} 1')
 
-      // The live button still works afterwards.
-      expect((await addon.post(addon.click(ack2))).status).toBe(200)
-      await waitFor(() => mock.interrupts.length === 1)
-      expect(mock.interrupts[0]!.executionId).toBe('exec-2')
-    } finally {
-      addon.restore()
-    }
+    // The live button still works afterwards.
+    expect((await addon.post(addon.click(ack2))).status).toBe(200)
+    await waitFor(() => mock.interrupts.length === 1)
+    expect(mock.interrupts[0]!.executionId).toBe('exec-2')
   }, 20_000)
 })

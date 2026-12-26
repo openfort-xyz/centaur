@@ -74,15 +74,10 @@ wrong: fix the action, not the rule. Never weaken an invariant to make it pass.
    finds no active execution and returns without forwarding. `holdSteeringAck` still shows
    "added to the running turn", and no run answers m2.
 
-   The fix belongs in api-rs (report that nothing was forwarded), outside the Google Chat
-   bot.
+   api-rs reports that nothing was forwarded in the append response's `steering` status,
+   which the bot ignores. The fix belongs in the bot.
 
-Every other rule passes, and no run deadlocks. Two earlier findings are fixed:
-`finishThreadRun` now runs under `withThreadHandoff` and leaves a thread whose
-`activeExecutionId` names a newer execution. Before that, an older turn's finish could
-mark a newer running turn idle (so a stop killed it, or its own Stop card was refused as
-stale), and a steering notice recorded between the finish's read and its clear was never
-deleted and left the thread marked running.
+Every other rule passes, and no run deadlocks.
 
 ## Coverage
 

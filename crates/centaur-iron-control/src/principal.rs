@@ -387,10 +387,8 @@ pub fn derive_github_requester_principal(
 /// console links it to the same signed-in user a DM principal links to.
 /// The key is the slug plus the first 12 hex of sha256 over the lowercased,
 /// trimmed email: the slug alone would fold `a.b@x` and `a-b@x` onto one
-/// principal, and the digest is the one the console already puts on its
-/// `console-user-<email>-<digest>` principal for the same person. Returns
-/// `None` for non-Chat thread keys and for anything that is not
-/// `local@domain`.
+/// principal. Returns `None` for non-Chat thread keys and for anything that is
+/// not `local@domain`.
 ///
 /// The email is only the key of a person seen for the first time. `subject`,
 /// the sender's numeric Google account id, is labeled `google_subject` so the
@@ -435,9 +433,8 @@ pub fn derive_gchat_requester_principal(
     })
 }
 
-/// First 12 hex characters of sha256 over the lowercased, trimmed email; the
-/// same digest `ConsoleUserPrincipalProvisioner` uses, so one person's two
-/// principals share a suffix.
+/// First 12 hex characters of sha256 over the lowercased, trimmed email. Stored
+/// `gchat_user` foreign ids end in it, so it must not change.
 fn email_digest(email: &str) -> String {
     use sha2::Digest;
     let normalized = email.trim().to_lowercase();

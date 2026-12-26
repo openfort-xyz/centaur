@@ -1218,9 +1218,10 @@ googlechatbot:
   addonServiceAccountEmail: ""
   addonOauthClientId: ""
   signedRequestMaxAgeSeconds: 300
-  # Comma/space-separated verified-human email-domain allowlist. Only a
-  # workspace_addon userIdToken exposes an email; Chat API modes fail closed
-  # when this is non-empty. Empty = no domain filter and no identity emission.
+  # Comma/space-separated verified-human email-domain allowlist, checked against
+  # the email from a workspace_addon userIdToken or the directory lookup
+  # (GOOGLECHATBOT_DIRECTORY_LOOKUP_USER via extraEnv). When this is non-empty,
+  # events without a resolved email are rejected. Empty = no domain filter.
   allowedDomain: ""
   # Workspace user the service account impersonates for attachment uploads
   # (Google Chat's media.upload rejects app auth). Requires a one-time admin
@@ -1263,11 +1264,10 @@ googlechatbot:
   # spaces.messages.list for exactly the listed spaces under its
   # admin-approved chat.app.messages.readonly scope. `spaces` is required when
   # enabled; there is no "every space" mode, and rules apply only in listed
-  # spaces. The openai classifier reads OPENAI_API_KEY from the shared secret,
+  # spaces. The classifier reads OPENAI_API_KEY from the shared secret,
   # or GOOGLECHATBOT_PROACTIVITY_OPENAI_API_KEY via extraEnv.
   proactivity:
     enabled: false
-    classifier: openai
     model: gpt-6-luna
     openaiBaseUrl: https://api.openai.com/v1
     spaces: []

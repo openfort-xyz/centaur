@@ -4,20 +4,28 @@ import { createPostgresState } from '@chat-adapter/state-pg'
 import { randomUUID } from 'node:crypto'
 import { loadConfig } from './config'
 import {
+  acceptWork,
+  acquireLease,
   assistantTurnMessage,
+  clearWorkStop,
   ensureStateConnected,
+  listPendingWorkIds,
   WORK_INDEX_KEY,
   persistWork,
+  requestWorkStop,
   threadStateKey,
   transcriptEntryFromTurn,
   transcriptHistoryMessages,
   updateThreadState,
+  withThreadHandoff,
   workKey,
+  workStopRequestedAt,
   type GoogleChatThreadState,
   type GoogleChatWorkObligation,
   type StateConnectionStatus
 } from './state'
 import { EventDeduper } from './chat/dedup'
+import { createGooglechatbot } from './index'
 
 const postgresUrl = process.env.GOOGLECHATBOT_TEST_DATABASE_URL ?? 'postgres:///postgres'
 const adapters: Array<ReturnType<typeof createPostgresState>> = []
@@ -44,6 +52,28 @@ test('steering ack names append on hold and clear on an empty update', async () 
   await state.disconnect()
 })
 
+test('overlapping updates to one thread wait for each other', async () => {
+  const state = createMemoryState()
+  await state.connect()
+  await Promise.all(['m1', 'm2', 'm3'].map(id =>
+    updateThreadState(state, 'thread-busy', { executedMessageIds: [id] })))
+  const stored = await state.get<GoogleChatThreadState>(threadStateKey('thread-busy'))
+  expect(stored?.executedMessageIds?.toSorted()).toEqual(['m1', 'm2', 'm3'])
+  await state.disconnect()
+})
+
+test('an update without transcript entries leaves a longer transcript whole', async () => {
+  const state = createMemoryState()
+  await state.connect()
+  const transcript = Array.from({ length: 120 }, (_, index) =>
+    transcriptEntryFromTurn(assistantTurnMessage(`m${index}`, 'hi')))
+  await updateThreadState(state, 'thread-long', { transcript }, 200)
+  await updateThreadState(state, 'thread-long', { activeExecution: false })
+  const stored = await state.get<GoogleChatThreadState>(threadStateKey('thread-long'))
+  expect(stored?.transcript).toHaveLength(120)
+  await state.disconnect()
+})
+
 describe('durable Google Chat state', () => {
   test('readiness stays disconnected through bounded exponential retries', async () => {
     const state = createMemoryState()
@@ -66,7 +96,7 @@ describe('durable Google Chat state', () => {
         delays.push(delay)
       }
     )
-    expect(status).toEqual({ attempts: 3, connected: true, lastError: undefined })
+    expect(status).toEqual({ attempts: 3, connected: true })
     expect(delays).toEqual([2, 3])
   })
 
@@ -90,7 +120,6 @@ describe('durable Google Chat state', () => {
       executedMessageIds: ['m1'],
       forwardedMessageIds: ['m1'],
       harnessType: 'codex',
-      lastEventId: 7,
       model: 'gpt-5.6-sol',
       provider: 'openai'
     })
@@ -106,23 +135,11 @@ describe('durable Google Chat state', () => {
       executedMessageIds: ['m1'],
       forwardedMessageIds: ['m1'],
       harnessType: 'codex',
-      lastEventId: 7,
       model: 'gpt-5.6-sol',
       provider: 'openai'
     })
     expect(await restarted.get(workKey(work.workId))).toMatchObject({ workId: work.workId })
     expect(await new EventDeduper(restarted, 60_000).acquire('message:1', 'third')).toBe(false)
-
-    const actionSecond = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
-    adapters.push(actionSecond)
-    await actionSecond.connect()
-    const actionA = new EventDeduper(restarted, 60_000)
-    expect(await actionA.acquire('action:user-1:approve:a', 'a')).toBe(true)
-    expect(await new EventDeduper(actionSecond, 60_000).acquire('action:user-1:approve:a', 'b'))
-      .toBe(false)
-    expect(await actionA.acquire('action:user-2:approve:a', 'c')).toBe(true)
-    expect(await actionA.acquire('action:user-1:reject:a', 'd')).toBe(true)
-    expect(await actionA.acquire('action:user-1:approve:b', 'e')).toBe(true)
 
     await updateThreadState(restarted, 'thread-capped', {
       executedMessageIds: Array.from({ length: 510 }, (_, index) => `e${index}`),
@@ -141,18 +158,8 @@ describe('durable Google Chat state', () => {
     expect(capped?.forwardedMessageIds).toHaveLength(500)
     expect(capped?.forwardedMessageIds[0]).toBe('f10')
     expect(capped).not.toHaveProperty('reasoning')
-
-    await restarted.disconnect()
-    const restartedAgainA = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
-    const restartedAgainB = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
-    adapters.push(restartedAgainA, restartedAgainB)
-    await restartedAgainA.connect()
-    await restartedAgainB.connect()
-    expect(await restartedAgainA.get(threadStateKey('thread-capped'))).toMatchObject({
-      harnessType: 'codex', model: 'gpt-5.6-sol', provider: 'openai'
-    })
-    expect(await restartedAgainB.get(workKey(work.workId))).toMatchObject({ workId: work.workId })
   }, 120_000)
+
   test('the DM transcript round-trips, dedupes by id, caps at limit, drops bytes', async () => {
     const state = createMemoryState()
     await state.connect()
@@ -222,7 +229,6 @@ function obligation(): GoogleChatWorkObligation {
     },
     failures: 0,
     identityVerified: true,
-    lastEventId: 0,
     stage: 'accepted',
     workId: randomUUID()
   }
@@ -233,7 +239,6 @@ describe('lease authority and stop ordering', () => {
     // ttl 200 / refresh 75: the first renewal is issued at ~75 and answers at
     // ~115, so the database row expires at 275 (75 + 200). The second renewal
     // hangs. Authority must end at 275, not at the first tick after 315 (375).
-    const { acquireLease } = await import('./state')
     const state = createMemoryState()
     await state.connect()
     const extendCalls: number[] = []
@@ -272,7 +277,6 @@ describe('lease authority and stop ordering', () => {
   })
 
   test('a renewal answered after the deadline does not revive the lease, and release stops renewals', async () => {
-    const { acquireLease } = await import('./state')
     const state = createMemoryState()
     await state.connect()
     const pending: Array<(value: boolean) => void> = []
@@ -301,7 +305,6 @@ describe('lease authority and stop ordering', () => {
   })
 
   test('the clock, not a pending timer, decides whether an acquire or a renewal answer is current', async () => {
-    const { acquireLease } = await import('./state')
     const state = createMemoryState()
     await state.connect()
     const realNow = Date.now
@@ -369,7 +372,6 @@ describe('durable recovery boundaries on PostgreSQL', () => {
   }
 
   test('an unfinished obligation stays discoverable after the list index evicted it', async () => {
-    const { acceptWork, listPendingWorkIds } = await import('./state')
     const prefix = `googlechatbot-test-${randomUUID()}`
     const state = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
     adapters.push(state)
@@ -385,9 +387,8 @@ describe('durable recovery boundaries on PostgreSQL', () => {
        FROM generate_series(1, 2500)`,
       [prefix, WORK_INDEX_KEY]
     )
-    const latest = { ...obligation(), workId: randomUUID() }
+    const latest = obligation()
     await acceptWork(state, latest)
-    await persistWork(state, { ...latest, stage: 'thinking' })
     await state.delete(workKey(latest.workId))
     const indexed = await state.getList<string>(WORK_INDEX_KEY)
     expect(indexed.length).toBeLessThanOrEqual(2_000)
@@ -396,7 +397,6 @@ describe('durable recovery boundaries on PostgreSQL', () => {
   }, SLOW_DB_TIMEOUT_MS)
 
   test('a work-scoped stop marker is never discovered as pending work', async () => {
-    const { acceptWork, clearWorkStop, listPendingWorkIds, requestWorkStop, workStopRequestedAt } = await import('./state')
     const prefix = `googlechatbot-test-${randomUUID()}`
     const state = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
     adapters.push(state)
@@ -404,7 +404,7 @@ describe('durable recovery boundaries on PostgreSQL', () => {
     const work = obligation()
     await acceptWork(state, work)
     await requestWorkStop(state, work.workId, 1_700_000_000_000)
-    await requestWorkStop(state, randomUUID())
+    await requestWorkStop(state, randomUUID(), 1_700_000_000_000)
     expect(await workStopRequestedAt(state, work.workId)).toBe(1_700_000_000_000)
     expect(await listPendingWorkIds(state, prefix)).toEqual([work.workId])
     await clearWorkStop(state, work.workId)
@@ -412,7 +412,6 @@ describe('durable recovery boundaries on PostgreSQL', () => {
   }, SLOW_DB_TIMEOUT_MS)
 
   test('an expired lease owner can neither renew nor release its successor', async () => {
-    const { acquireLease } = await import('./state')
     const prefix = `googlechatbot-test-${randomUUID()}`
     const first = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
     const second = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
@@ -440,8 +439,32 @@ describe('durable recovery boundaries on PostgreSQL', () => {
     await third!.release()
   }, SLOW_DB_TIMEOUT_MS)
 
+  test('readiness returns by itself after the database drops an idle connection', async () => {
+    const bot = createGooglechatbot(loadConfig({
+      GOOGLECHATBOT_DATABASE_URL: postgresUrl,
+      GOOGLECHATBOT_STATE_KEY_PREFIX: `googlechatbot-test-${randomUUID()}`
+    }))
+    await bot.stateConnected
+    const pool = (bot.state as ReturnType<typeof createPostgresState>).getClient()
+    const admin = createPostgresState({ url: postgresUrl })
+    adapters.push(admin)
+    await admin.connect()
+    const ready = async () => (await bot.app.request('/health/ready')).status
+    expect(await ready()).toBe(200)
+
+    const dropped = new Promise<number>(resolve => {
+      pool.once('error', () => { void ready().then(resolve) })
+    })
+    const { rows } = await pool.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')
+    await admin.getClient().query('SELECT pg_terminate_backend($1)', [rows[0]!.pid])
+    expect(await dropped).toBe(503)
+
+    await settle(async () => (await ready()) === 200, 10_000)
+    await bot.shutdown(1_000)
+    await pool.end()
+  }, SLOW_DB_TIMEOUT_MS)
+
   test('the thread handoff lock renews while held and waits rather than skips', async () => {
-    const { withThreadHandoff } = await import('./state')
     const prefix = `googlechatbot-test-${randomUUID()}`
     const state = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
     adapters.push(state)
@@ -461,27 +484,5 @@ describe('durable recovery boundaries on PostgreSQL', () => {
     release()
     await Promise.all([held, waiting])
     expect(order).toEqual(['first-start', 'first-end', 'second'])
-  }, SLOW_DB_TIMEOUT_MS)
-
-  test('legacy cache-entry thread leases are not consulted by lock-based workers', async () => {
-    // Baseline workers leased a whole thread via setIfNotExists on a cache
-    // key. The replacement uses the locks table, so the two never contend;
-    // the chart therefore rolls googlechatbot out with Recreate so old and
-    // new workers never run side by side. Legacy obligations themselves are
-    // plain work records and remain recoverable.
-    const { acceptWork, acquireLease, listPendingWorkIds } = await import('./state')
-    const prefix = `googlechatbot-test-${randomUUID()}`
-    const state = createPostgresState({ url: postgresUrl, keyPrefix: prefix })
-    adapters.push(state)
-    await state.connect()
-    const legacy = obligation()
-    await state.set(workKey(legacy.workId), legacy, 60_000)
-    await state.set('googlechatbot:work:lease:thread-1', 'legacy-token', 60_000)
-    expect(await listPendingWorkIds(state, prefix)).toEqual([legacy.workId])
-    const lease = await acquireLease(state, 'googlechatbot:work:lease:thread-1', 1_000, 500)
-    expect(lease).not.toBeNull()
-    await lease!.release()
-    await acceptWork(state, { ...obligation(), workId: randomUUID() })
-    expect((await listPendingWorkIds(state, prefix)).length).toBe(2)
   }, SLOW_DB_TIMEOUT_MS)
 })

@@ -30,9 +30,10 @@ const INSTRUCTIONS = [
 // Only messages that mention a model name or selection term can ask for an
 // override, so other messages skip the classifier and its latency. The letter
 // lookarounds keep version suffixes ("gpt5", "opus-4.7") and plurals matching
-// while ignoring longer words such as "solve" or "terraform".
+// while ignoring longer words such as "solve" or "terraform". The bare versions
+// are the ones MODEL_CHOICES accepts without a family name ("5.5 pro").
 const SELECTOR_TERM_PATTERN =
-  /(?<![a-z])(?:claude|claudecode|codex|amp|nanocode|hermes|pi|omp|opus|sonnet|haiku|fable|gpt|astra|sol|luna|terra|model|harness|provider|reasoning|effort|mode|bedrock|openrouter|think|thinking)(?:s|es)?(?![a-z])/i
+  /(?<![a-z])(?:claude|claudecode|codex|amp|nanocode|hermes|pi|omp|opus|sonnet|haiku|fable|gpt|astra|sol|luna|terra|model|harness|provider|reasoning|effort|mode|bedrock|openrouter|think|thinking)(?:s|es)?(?![a-z])|(?<![\d.])5\.[45](?!\.?\d|%)/i
 
 type Choice = { description?: string; value: string }
 
@@ -57,8 +58,9 @@ const REASONING_CHOICES: Choice[] = [
 // applies so a bare family name ("sol") resolves to its default generation.
 // Every value must be a STRATEGY_MODEL_HARNESSES key or validation drops it.
 export const MODEL_CHOICES: Choice[] = [
-  { value: 'claude-fable-5', description: 'Only when the user says "fable 5" (not 5.1).' },
-  { value: 'claude-fable-5-1', description: 'Fable: plain "fable", "claude fable", or "fable 5.1".' },
+  { value: 'claude-fable-5', description: 'Only when the user says "fable 5" (not 5.1 or 5.2).' },
+  { value: 'claude-fable-5-1', description: 'Only when the user says "fable 5.1".' },
+  { value: 'claude-fable-5-2', description: 'Fable: plain "fable", "claude fable", or "fable 5.2".' },
   { value: 'claude-haiku-4-5', description: 'Only when the user says "haiku 4.5".' },
   { value: 'claude-haiku-5-5', description: 'Haiku: plain "haiku" or "haiku 5.5".' },
   { value: 'claude-opus-4-7', description: 'Only when the user says "opus 4.7".' },
@@ -290,7 +292,7 @@ export function messageOverridesStrategyFromConfig(config: AppConfig): MessageOv
     logWarn('googlechatbot_message_overrides_strategy_missing_api_key', {
       strategy: 'llm'
     })
-    return async text => ({ cleanedText: text })
+    return createFlagMessageOverridesStrategy()
   }
   return createOpenAiMessageOverridesStrategy({
     apiKey: config.OPENAI_API_KEY,

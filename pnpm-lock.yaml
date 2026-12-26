@@ -317,9 +317,6 @@ importers:
       '@typescript/native-preview':
         specifier: ^7.0.0-dev.20260707.2
         version: 7.0.0-dev.20260707.2
-      typescript:
-        specifier: ^7.0.2
-        version: 7.0.2
 
   services/linearbot:
     dependencies:

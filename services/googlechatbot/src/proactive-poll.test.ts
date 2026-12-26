@@ -50,7 +50,7 @@ function harness(opts: { state?: StateAdapter; pages?: ChatListMessage[][]; now?
     GOOGLECHATBOT_PROACTIVITY_SPACES: SPACE,
     OPENAI_API_KEY: 'k'
   })
-  const client = new ChatEdgeClient(config)
+  const client = new ChatEdgeClient(config, { quotaState: state })
   const listCalls: Array<{ filter?: string; pageToken?: string }> = []
   const pages = opts.pages ?? [[]]
   client.getSpace = async () => ({ name: SPACE, spaceType: 'SPACE' })
@@ -329,14 +329,23 @@ describe('threads the app posted in', () => {
     await state.connect()
     await state.set(threadStateKey(THREAD_KEY), running)
 
-    const turnLock = await state.acquireLock(threadStateKey(THREAD_KEY), 30_000)
+    const acquireLock = state.acquireLock.bind(state)
+    state.acquireLock = async (key, ttlMs) => {
+      if (key === threadStateKey(THREAD_KEY)) throw new Error('database unavailable')
+      return acquireLock(key, ttlMs)
+    }
     await pollSpace(deps, SPACE, 1000)
+    state.acquireLock = acquireLock
     expect(await thread(state)).toEqual(running)
     expect(await state.get<PollCursor>(cursorKey(SPACE))).toEqual({ createTime: at(0), names: [] })
     expect(renderMetrics()).toContain('googlechatbot_proactive_poll_total{outcome="halted"} 1')
 
+    const turnLock = await state.acquireLock(threadStateKey(THREAD_KEY), 30_000)
+    const polling = pollSpace(deps, SPACE, 1000)
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(await thread(state)).toEqual(running)
     await state.releaseLock(turnLock!)
-    await pollSpace(deps, SPACE, 1000)
+    await polling
     expect(await thread(state)).toEqual({
       ...running,
       proactiveEligible: true,

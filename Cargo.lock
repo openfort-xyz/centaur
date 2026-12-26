@@ -840,7 +840,6 @@ dependencies = [
  "jsonwebtoken",
  "metrics",
  "metrics-exporter-prometheus",
- "regex",
  "rustls",
  "serde",
  "serde_json",

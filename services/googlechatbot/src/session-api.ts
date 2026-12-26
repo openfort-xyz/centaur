@@ -1,4 +1,5 @@
 import type { RustSessionStreamEvent } from '@centaur/harness-events'
+import { isRetryableCodexErrorNotification } from '@centaur/rendering'
 import { isHarnessEnabled } from './harness-routing'
 import type { AppConfig } from './config'
 import { centaurApiKey } from './config'
@@ -80,9 +81,9 @@ export const DEFAULT_SESSION_MAX_DURATION_MS = 30 * 60 * 1000
 
 /** Mirrors `DEFAULT_SESSION_IDLE_TIMEOUT_MS` in slackbotv2's session-api. */
 export const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 3 * 60 * 60 * 1000
-export const SESSION_CONTROL_TIMEOUT_MS = 30_000
 export const MAX_INLINE_ATTACHMENT_BYTES = 25 * 1024 * 1024
 export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024
+/** A multiple of 4, so every base64 chunk decodes on its own. */
 const STAGED_ATTACHMENT_CHUNK_CHARS = 700 * 1024
 
 /** Configuration overrides the built-in execution limit. */
@@ -97,19 +98,14 @@ function sessionIdleTimeoutMs(config: AppConfig): number {
 }
 
 type CreateSessionResponse = {
-  // Current responses expose status at the top level. Accept the nested
-  // form as a compatibility fallback.
-  status?: string
-  session?: { status?: string }
+  status: string
   harness_type?: string
-  persona_id?: string | null
+  persona_id: string | null
   unavailable_requested_persona_id?: string
   persona_model?: string | null
 }
 
 export type CreateSessionResult = {
-  /** Lifecycle status reported by api-rs, e.g. `idle` / `executing` / `failed`. */
-  status: string
   /** Append to the active execution instead of starting a competing turn. */
   activeExecution: boolean
   /** The harness persisted by api-rs. */
@@ -117,7 +113,7 @@ export type CreateSessionResult = {
   /** The model the session's persona pins for its harness. */
   personaModel?: string
   /** The persona persisted by api-rs. Null means the session has no persona. */
-  personaId?: string | null
+  personaId: string | null
   /** The unavailable persona api-rs replaced while creating the session. */
   unavailableRequestedPersonaId?: string
 }
@@ -145,8 +141,8 @@ export function isRetryableSessionApiError(error: unknown): boolean {
 }
 
 /** How an `/execute` failure relates to api-rs's one-active-execution-per-thread
- * invariant. `conflict` is the typed 409; `recheck` is an opaque 500 that *may*
- * be the same collision on servers that predate the typed conflict, so the
+ * invariant. `conflict` is a 409; `recheck` is a 500, which is how api-rs
+ * answers this collision today but also any other internal error, so the
  * caller must confirm a run is active before folding; `unrelated` is any other
  * failure. */
 export type ExecuteConflictClass = 'conflict' | 'recheck' | 'unrelated'
@@ -166,8 +162,8 @@ export function turnMessagesFromEvent(event: NormalizedChatEvent): {
   execute: GoogleChatTurnMessage
   history: GoogleChatTurnMessage[]
 } {
-  const history: GoogleChatTurnMessage[] = (event.history_messages ?? []).map((message, index) => ({
-    id: message.message_id || `${event.thread_key}:history:${index}`,
+  const history: GoogleChatTurnMessage[] = (event.history_messages ?? []).map(message => ({
+    id: message.message_id,
     role: message.role === 'assistant' ? 'assistant' : 'user',
     text: textFromParts(message.parts),
     parts: message.parts,
@@ -290,7 +286,7 @@ export async function createSession(
       config.GOOGLECHATBOT_SESSION_API_TIMEOUT_MS,
       suppressErrorLog
     )
-    return (await response.json().catch(() => ({}))) as CreateSessionResponse
+    return (await response.json()) as CreateSessionResponse
   }
 
   let payload: CreateSessionResponse
@@ -305,12 +301,10 @@ export async function createSession(
     payload = await post(isHarnessEnabled(existingHarness, config.GOOGLECHATBOT_ENABLED_HARNESSES)
       ? { ...body, harness_type: existingHarness }
       : { ...body, on_harness_conflict: 'restart' })
-    const status = payload.status ?? payload.session?.status ?? ''
-    if (options.restartOnHarnessConflict && status !== ACTIVE_SESSION_STATUS) {
+    if (options.restartOnHarnessConflict && payload.status !== ACTIVE_SESSION_STATUS) {
       payload = await post({ ...body, on_harness_conflict: 'restart' })
     }
   }
-  const status = payload.status ?? payload.session?.status ?? ''
   const resolvedHarness = payload.harness_type?.trim()
   if (resolvedHarness && !isHarnessEnabled(resolvedHarness, config.GOOGLECHATBOT_ENABLED_HARNESSES)) {
     throw new Error(`Harness ${resolvedHarness} is not enabled for this deployment`)
@@ -318,11 +312,10 @@ export async function createSession(
   const personaModel = payload.persona_model?.trim()
   const unavailableRequestedPersonaId = payload.unavailable_requested_persona_id?.trim()
   return {
-    status,
-    activeExecution: status === ACTIVE_SESSION_STATUS,
+    activeExecution: payload.status === ACTIVE_SESSION_STATUS,
     ...(resolvedHarness ? { harnessType: resolvedHarness } : {}),
     ...(personaModel ? { personaModel } : {}),
-    ...('persona_id' in payload ? { personaId: payload.persona_id ?? null } : {}),
+    personaId: payload.persona_id,
     ...(unavailableRequestedPersonaId ? { unavailableRequestedPersonaId } : {})
   }
 }
@@ -409,13 +402,22 @@ function requesterEmail(
   return email
 }
 
+type AppendMessagesResponse = {
+  /** Absent when api-rs had nothing to steer with. */
+  steering?: { status: 'delivered' | 'no_active_execution' | 'not_delivered' | 'delivery_unknown' }
+}
+
+/** `needsOwnRun`: the messages were stored without reaching any harness, so
+ * they still need a run. `delivery_unknown` is not that: the harness may have
+ * them, and a run of their own could answer them twice. `notAccepted`: a run
+ * is active but took no input, as while its sandbox starts. */
 export async function appendSessionMessages(
   config: AppConfig,
   threadKey: string,
   messages: GoogleChatTurnMessage[],
   opts: { forwardToActiveExecution?: boolean } = {}
-): Promise<void> {
-  if (messages.length === 0) return
+): Promise<{ needsOwnRun: boolean; notAccepted: boolean }> {
+  if (messages.length === 0) return { needsOwnRun: false, notAccepted: false }
   const body: AppendMessagesRequest = {
     ...(opts.forwardToActiveExecution === undefined
       ? {} : { forward_to_active_execution: opts.forwardToActiveExecution }),
@@ -426,7 +428,7 @@ export async function appendSessionMessages(
       metadata: sessionMetadata(threadKey, message)
     }))
   }
-  await sessionApiRequest('append_messages', 'append session messages', signal =>
+  const response = await sessionApiRequest('append_messages', 'append session messages', signal =>
     fetch(apiSessionUrl(config, threadKey, 'messages'), {
       method: 'POST',
       headers: apiHeaders(config),
@@ -434,6 +436,9 @@ export async function appendSessionMessages(
       signal
     }), config.GOOGLECHATBOT_SESSION_API_TIMEOUT_MS
   )
+  const status = ((await response.json()) as AppendMessagesResponse).steering?.status
+  const notAccepted = status === 'not_delivered'
+  return { needsOwnRun: notAccepted || status === 'no_active_execution', notAccepted }
 }
 
 export type TurnOverrides = {
@@ -577,7 +582,7 @@ async function sessionApiRequest(
   operation: SessionApiOperation,
   action: string,
   request: (signal: AbortSignal) => Promise<Response>,
-  timeoutMs = SESSION_CONTROL_TIMEOUT_MS,
+  timeoutMs: number,
   suppressErrorLog?: (status: number, body: string) => boolean
 ): Promise<Response> {
   const controller = new AbortController()
@@ -638,7 +643,7 @@ function sessionMessageParts(message: GoogleChatTurnMessage): JsonValue[] {
     if (part.type === 'text') continue
     parts.push({
       type: 'attachment',
-      attachment_type: part.type === 'image' ? 'image' : 'file',
+      attachment_type: part.type,
       name: part.name,
       mime_type: part.mime_type,
       size: part.size
@@ -650,16 +655,8 @@ function sessionMessageParts(message: GoogleChatTurnMessage): JsonValue[] {
 /**
  * Per-message metadata for the /messages and /execute payloads.
  *
- * WARNING: the `user_email` below is of UNVERIFIED provenance. It is copied
- * straight off the inbound envelope and is deliberately NOT gated by
- * resolveIdentityEmission — an unsigned request can put any address here. It
- * exists for Console display/attribution only and must never be used to source
- * principal labels, DM-principal identity, or credential grants.
- *
- * Today api-rs registers principals only from the session metadata (see
- * createSession), which IS gated, so there is no bypass. Anyone wiring api-rs
- * to read identity out of message metadata must route through that verified
- * session path instead of reading this.
+ * `user_email` here is for display only: it skips the domain and DM gates, so it
+ * must never source a principal or a credential grant.
  */
 function sessionMetadata(
   threadKey: string,
@@ -683,9 +680,9 @@ function sessionMetadata(
 function toCodexInputLine(
   threadKey: string,
   message: GoogleChatTurnMessage,
-  overrides?: TurnOverrides,
-  history?: GoogleChatTurnMessage[],
-  staged: ReadonlyMap<NormalizedPart, string> = new Map()
+  overrides: TurnOverrides | undefined,
+  history: GoogleChatTurnMessage[] | undefined,
+  staged: ReadonlyMap<NormalizedPart, string>
 ): string {
   return JSON.stringify({
     type: 'user',
@@ -756,8 +753,11 @@ function base64DecodedSize(value: string): number {
 function stagedAttachmentInputLines(part: NormalizedPart, attachmentId: string): string[] {
   if (part.type === 'text' || !part.source?.data) return []
   const lines: string[] = []
-  const chunkSize = STAGED_ATTACHMENT_CHUNK_CHARS - (STAGED_ATTACHMENT_CHUNK_CHARS % 4)
-  for (let offset = 0, index = 0; offset < part.source.data.length; offset += chunkSize, index++) {
+  for (
+    let offset = 0, index = 0;
+    offset < part.source.data.length;
+    offset += STAGED_ATTACHMENT_CHUNK_CHARS, index++
+  ) {
     lines.push(JSON.stringify({
       type: 'attachment.chunk',
       attachmentId,
@@ -765,8 +765,8 @@ function stagedAttachmentInputLines(part: NormalizedPart, attachmentId: string):
       mimeType: part.mime_type,
       attachmentType: part.type,
       chunkIndex: index,
-      final: offset + chunkSize >= part.source.data.length,
-      dataBase64: part.source.data.slice(offset, offset + chunkSize)
+      final: offset + STAGED_ATTACHMENT_CHUNK_CHARS >= part.source.data.length,
+      dataBase64: part.source.data.slice(offset, offset + STAGED_ATTACHMENT_CHUNK_CHARS)
     }))
   }
   return lines
@@ -806,9 +806,9 @@ function chatSessionContext(message: GoogleChatTurnMessage, threadKey: string): 
  */
 function requesterIdentityContext(message: GoogleChatTurnMessage): string | undefined {
   if (!message.userId && !message.userName) return undefined
-  // The display name is attacker-controllable (Google Chat webhooks aren't
-  // signed), so flatten it to a single line before it enters this instruction
-  // block — a newline would otherwise let it inject its own attribution lines.
+  // People choose their own display name, so flatten it to a single line before
+  // it enters this instruction block — a newline would otherwise let it inject
+  // its own attribution lines.
   const userName = sanitizeContextValue(message.userName)
   const promptedBy = userName || 'unknown Google Chat requester'
 
@@ -895,8 +895,8 @@ function indentChatContext(text: string): string {
 function codexInputContent(
   threadKey: string,
   message: GoogleChatTurnMessage,
-  history?: GoogleChatTurnMessage[],
-  staged: ReadonlyMap<NormalizedPart, string> = new Map()
+  history: GoogleChatTurnMessage[] | undefined,
+  staged: ReadonlyMap<NormalizedPart, string>
 ): JsonValue[] {
   const content: JsonValue[] = []
   const sessionContext = chatSessionContext(message, threadKey)
@@ -941,7 +941,7 @@ function codexInputContent(
       text: `[Google Chat attachment: name=${part.name} type=${part.type} mime=${part.mime_type}]`
     })
   }
-  return content.length > 0 ? content : [{ type: 'text', text: 'continue' }]
+  return content
 }
 
 function apiSessionUrl(
@@ -971,12 +971,7 @@ async function ensureApiOk(
   suppressErrorLog?: (status: number, body: string) => boolean
 ): Promise<void> {
   if (response.ok) return
-  let body = ''
-  try {
-    body = await response.text()
-  } catch {
-    body = ''
-  }
+  const body = await response.text().catch(() => '')
   if (body && !suppressErrorLog?.(response.status, body)) {
     logWarn('googlechatbot_session_api_error', {
       action,
@@ -1017,7 +1012,6 @@ async function* parseSessionEventStream(
     if (event.event === 'session.output.line') {
       yield {
         data: event.data,
-        event: event.event,
         eventId: event.id,
         eventKind: event.event
       }
@@ -1027,7 +1021,6 @@ async function* parseSessionEventStream(
     if (event.event === 'session.activity_summary') {
       yield {
         data: sessionEventData(event),
-        event: event.event,
         eventId: event.id,
         eventKind: event.event
       }
@@ -1035,8 +1028,7 @@ async function* parseSessionEventStream(
     }
     if (event.event === 'session.execution_failed' || event.event === 'session.stream_error') {
       yield {
-        data: { error: sessionErrorMessage(event) },
-        event: event.event,
+        data: { error: sessionErrorMessage(event, event.event) },
         eventId: event.id,
         eventKind: event.event
       }
@@ -1045,7 +1037,6 @@ async function* parseSessionEventStream(
     if (event.event === 'session.execution_cancelled') {
       yield {
         data: { error: sessionErrorMessage(event, 'Execution cancelled') },
-        event: event.event,
         eventId: event.id,
         eventKind: event.event
       }
@@ -1054,7 +1045,6 @@ async function* parseSessionEventStream(
     if (event.event === 'session.execution_completed') {
       yield {
         data: sessionEventData(event),
-        event: event.event,
         eventId: event.id,
         eventKind: event.event
       }
@@ -1150,6 +1140,8 @@ function isTerminalCodexOutputLine(line: string): boolean {
     return false
   }
   if (typeof payload !== 'object' || payload === null) return false
+  // Codex reports a dropped model stream it is about to retry; the turn goes on.
+  if (isRetryableCodexErrorNotification(payload)) return false
   const record = payload as Record<string, unknown>
   return (
     record.type === 'turn.completed' ||
@@ -1168,8 +1160,8 @@ function sessionEventData(event: ParsedSessionEvent): unknown {
   }
 }
 
-function sessionErrorMessage(event: ParsedSessionEvent, fallback?: string): string {
-  let message = fallback ?? `${event.event ?? 'session error'}`
+function sessionErrorMessage(event: ParsedSessionEvent, fallback: string): string {
+  let message = fallback
   try {
     const payload = JSON.parse(event.data)
     if (typeof payload === 'object' && payload !== null) {

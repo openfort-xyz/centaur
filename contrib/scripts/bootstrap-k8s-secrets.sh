@@ -209,6 +209,9 @@ if secret_exists centaur-infra-env; then
     if ! secret_key_present GOOGLECHATBOT_API_KEY; then
       patch_data+=("\"GOOGLECHATBOT_API_KEY\":\"$(printf '%s' "${GOOGLECHATBOT_API_KEY:-$(rand_hex)}" | base64 | tr -d '\n')\"")
     fi
+    if ! secret_key_present GOOGLECHATBOT_INTERNAL_API_KEY; then
+      patch_data+=("\"GOOGLECHATBOT_INTERNAL_API_KEY\":\"$(printf '%s' "${GOOGLECHATBOT_INTERNAL_API_KEY:-$(rand_hex)}" | base64 | tr -d '\n')\"")
+    fi
   fi
   # GITHUB_TOKEN for the repo-cache DaemonSet. Set whenever present so it can be
   # rotated; harmless when repoCache is disabled.
@@ -348,6 +351,7 @@ else
   if [[ -n "${GOOGLE_SERVICE_ACCOUNT_JSON:-}" ]]; then
     secret_args+=(--from-literal=GOOGLE_SERVICE_ACCOUNT_JSON="$GOOGLE_SERVICE_ACCOUNT_JSON")
     secret_args+=(--from-literal=GOOGLECHATBOT_API_KEY="${GOOGLECHATBOT_API_KEY:-$(rand_hex)}")
+    secret_args+=(--from-literal=GOOGLECHATBOT_INTERNAL_API_KEY="${GOOGLECHATBOT_INTERNAL_API_KEY:-$(rand_hex)}")
   fi
   if [[ -n "${GITHUB_TOKEN:-}" ]]; then
     secret_args+=(--from-literal=GITHUB_TOKEN="$GITHUB_TOKEN")

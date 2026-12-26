@@ -16,15 +16,10 @@ const STOP_COMMAND_PATTERN = new RegExp(
 )
 
 export function isChatStopCommand(text: string): boolean {
-  const trimmed = text.trim()
-  if (!trimmed) return false
   // normalize.ts already prefers argumentText (bot mention pre-stripped by
   // Google) and rewrites every remaining <users/{id}> token to @{id}, so only
   // standalone @mentions can reach here; mid-word @ (emails like
   // user@example.com) is left alone.
-  const withoutMentions = trimmed
-    .replace(/(^|\s)@[A-Za-z0-9._/-]+/g, '$1')
-    .replace(/\s+/g, ' ')
-    .trim()
+  const withoutMentions = text.replace(/(^|\s)@[A-Za-z0-9._/-]+/g, '$1').trim()
   return STOP_COMMAND_PATTERN.test(withoutMentions)
 }
