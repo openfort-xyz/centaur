@@ -1268,10 +1268,13 @@ async function abandonWork(
 ): Promise<void> {
   if (work.event && work.ackMessageName && work.stage !== 'final') {
     await clearStopControl(state, work.ackMessageName)
-    try {
-      await client.updateMessage(work.ackMessageName, { text: ABANDONED_TEXT, cardsV2: [] })
-    } catch (error) {
-      logWarn('googlechatbot_abandoned_ack_update_failed', error, { work_id: work.workId })
+    // Part of an answer is worth more than the notice that would overwrite it.
+    if (!work.firstPartShown) {
+      try {
+        await client.updateMessage(work.ackMessageName, { text: ABANDONED_TEXT, cardsV2: [] })
+      } catch (error) {
+        logWarn('googlechatbot_abandoned_ack_update_failed', error, { work_id: work.workId })
+      }
     }
     if (work.executionId) {
       await finishThreadRun(client, state, work.event.thread_key, work.executionId)
@@ -1474,7 +1477,11 @@ function durableRenderTarget(config: AppConfig, state: StateAdapter, work: Googl
     consoleSessionWidget: work.consoleSessionWidget,
     plainTextOnly: work.plainTextOnly,
     fallbackMessageId: `client-centaur-${work.workId.replace(/-/g, '')}`,
-    liveCards: () => liveStopCards(config, state, ackMessageName)
+    liveCards: () => liveStopCards(config, state, ackMessageName),
+    onFirstPartShown: async () => {
+      work.firstPartShown = true
+      await persistWork(state, work)
+    }
   }
 }
 
@@ -1884,8 +1891,8 @@ async function handoffTurn(
   } catch (error) {
     // The handoff lock serializes this bot's executes, but api-rs is the
     // authority: an execution it still reports active rejects the second
-    // execute on its one-active-execution index, as a 500 today. Re-check and fold into the
-    // live run instead of erroring into the thread.
+    // execute on its one-active-execution index, as a 500 today. Re-check and
+    // fold into the live run instead of erroring into the thread.
     if (work.proactive && classifyExecuteConflict(error) !== 'unrelated') {
       await skipProactiveTurn(client, ackMessageName, threadKey, execute.id)
       return noRun()
