@@ -59,6 +59,10 @@ export type RuleCooldownClaim = {
   threadName: string
 }
 
+function ruleCooldownKey(claim: Pick<RuleCooldownClaim, 'rule' | 'spaceName'>, title: string): string {
+  return `${KEY_PREFIX}${claim.spaceName}:${claim.rule}:${title}`
+}
+
 /**
  * Opens the window for this alert, or reports the open one it repeats.
  * Idempotent per message: a recovered obligation that already opened the
@@ -70,7 +74,7 @@ export async function claimRuleCooldown(
 ): Promise<RuleCooldownHit | undefined> {
   const title = normalizeAlertTitle(claim.text)
   if (!title) return undefined
-  const key = `${KEY_PREFIX}${claim.spaceName}:${claim.rule}:${title}`
+  const key = ruleCooldownKey(claim, title)
   const mine: CooldownRecord = {
     messageName: claim.messageName,
     startedAt: Date.now(),
@@ -99,7 +103,7 @@ export async function releaseRuleCooldown(
   state: StateAdapter,
   claim: Pick<RuleCooldownClaim, 'messageName' | 'rule' | 'spaceName' | 'text'>
 ): Promise<void> {
-  const key = ruleCooldownKey(claim.spaceName, claim.rule, normalizeAlertTitle(claim.text))
+  const key = ruleCooldownKey(claim, normalizeAlertTitle(claim.text))
   const record = await state.get<CooldownRecord>(key)
   if (record?.messageName === claim.messageName) await state.delete(key)
 }

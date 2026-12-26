@@ -845,7 +845,7 @@ describe('ChatEdgeClient conversation resources', () => {
     await expect(client.downloadAttachment('media/F1')).rejects.toThrow(
       'MIME type mismatch'
     )
-    expect((await client.downloadAttachment('media/F1', 'text/html', 18)).byteLength).toBe(18)
+    expect((await client.downloadAttachment('media/F1', 'text/html')).byteLength).toBe(18)
 
     globalThis.fetch = (async () => new Response(new Uint8Array([1, 2, 3]).buffer, {
       headers: { 'content-type': 'image/png', 'content-length': '3' }

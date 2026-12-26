@@ -330,7 +330,10 @@ describe('threads the app posted in', () => {
     await state.set(threadStateKey(THREAD_KEY), running)
 
     const acquireLock = state.acquireLock.bind(state)
-    state.acquireLock = async () => { throw new Error('database unavailable') }
+    state.acquireLock = async (key, ttlMs) => {
+      if (key === threadStateKey(THREAD_KEY)) throw new Error('database unavailable')
+      return acquireLock(key, ttlMs)
+    }
     await pollSpace(deps, SPACE, 1000)
     state.acquireLock = acquireLock
     expect(await thread(state)).toEqual(running)

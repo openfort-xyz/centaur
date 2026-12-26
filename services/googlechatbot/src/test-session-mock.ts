@@ -285,13 +285,13 @@ export function dmEvent(
 export function roomMessage(
   id: string,
   text: string,
-  opts: { mention?: boolean; user?: string; eventTime?: string; thread?: string } = {}
+  opts: { mention?: boolean; user?: string; eventTime?: string; thread?: string; spaceType?: string } = {}
 ) {
   const user = opts.user ?? 'users/U1'
   return chatEvent({
     type: 'MESSAGE',
     eventTime: opts.eventTime ?? new Date().toISOString(),
-    space: { name: 'spaces/ROOM', spaceType: 'SPACE' },
+    space: { name: 'spaces/ROOM', spaceType: opts.spaceType ?? 'SPACE' },
     message: {
       name: `spaces/ROOM/messages/${id}`,
       text,
