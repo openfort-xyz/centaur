@@ -152,6 +152,43 @@ describe('contextual replies in an opted-in space', () => {
     mock.finish('exec-2', 'Retried.')
   }, 20_000)
 
+  test('the files of an unmentioned message are downloaded only once it is accepted', async () => {
+    const { runtime } = proactivity(input =>
+      input.message.text.includes('thanks') ? { respond: false, probability: 0.1 } : { respond: true, probability: 0.9 })
+    const state = createMemoryState()
+    const googlechatbot = tracked(createGooglechatbot(
+      loadConfig({ ...ENV, GOOGLECHATBOT_PROACTIVITY_POLL_INTERVAL_MS: '20' }), { state, proactivity: runtime }
+    ))
+    const downloads: string[] = []
+    googlechatbot.client.getBotUserName = async () => BOT
+    googlechatbot.client.downloadAttachment = async resourceName => {
+      downloads.push(resourceName)
+      return new TextEncoder().encode('png-bytes').buffer as ArrayBuffer
+    }
+    await googlechatbot.stateConnected
+    await updateThreadState(state, THREAD, { proactiveEligible: true })
+    await waitFor(async () => Boolean(await state.get(cursorKey('spaces/ROOM'))))
+    await new Promise(resolve => setTimeout(resolve, 5))
+    const post = (id: string, text: string) => ({
+      name: `spaces/ROOM/messages/${id}`, text, sender: { name: 'users/U1', displayName: 'Alice', type: 'HUMAN' },
+      createTime: new Date().toISOString(), thread: { name: 'spaces/ROOM/threads/T1' }, threadReply: true,
+      attachment: [{
+        contentName: `${id}.png`, contentType: 'image/png', source: 'UPLOADED_CONTENT',
+        attachmentDataRef: { resourceName: `media-${id}` }
+      }]
+    })
+    mock.listed.push(post('F1', 'thanks!'))
+    await waitFor(() => renderMetrics().includes('googlechatbot_proactive_decisions_total{outcome="decline"} 1'))
+    expect(downloads).toEqual([])
+
+    mock.listed.unshift(post('F2', 'why does this fail?'))
+    await waitFor(() => mock.executions.length === 1)
+    expect(downloads).toEqual(['media-F2'])
+    const execute = mock.calls.find(call => call.url.endsWith('/execute'))
+    expect(JSON.stringify(execute?.body)).toContain(Buffer.from('png-bytes').toString('base64'))
+    mock.finish('exec-1', 'The import is missing.')
+  }, 20_000)
+
   test('the app posting in a thread lets the poller answer an untagged follow-up', async () => {
     const { runtime, inputs } = proactivity(() => ({ respond: true, probability: 0.9 }))
     const state = createMemoryState()

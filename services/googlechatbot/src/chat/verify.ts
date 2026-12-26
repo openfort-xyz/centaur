@@ -47,8 +47,6 @@ export async function verifyChatRequestToken(opts: {
   nowSeconds?: number
 }): Promise<ChatVerification> {
   const { config } = opts
-  // Skipped, not passed: the request is processed but nothing about it was
-  // authenticated, so it can never source identity metadata.
   if (!config.GOOGLECHATBOT_REQUIRE_SIGNED_REQUESTS) return { ok: true, verified: false }
 
   const mode = config.GOOGLECHATBOT_INGRESS_MODE
@@ -76,7 +74,7 @@ export async function verifyChatRequestToken(opts: {
   try {
     result = await verifyGoogleSignedJwt({
       token,
-      audiences: [audience],
+      audience,
       allowedIssuers,
       maxAgeSeconds: config.GOOGLECHATBOT_SIGNED_REQUEST_MAX_AGE_SECONDS,
       nowSeconds: opts.nowSeconds,
@@ -105,7 +103,7 @@ export async function verifyChatRequestToken(opts: {
   try {
     userResult = await verifyGoogleSignedJwt({
       token: opts.userIdToken,
-      audiences: [config.GOOGLECHATBOT_ADDON_OAUTH_CLIENT_ID],
+      audience: config.GOOGLECHATBOT_ADDON_OAUTH_CLIENT_ID,
       allowedIssuers: GOOGLE_OIDC_ISSUERS,
       maxAgeSeconds: config.GOOGLECHATBOT_SIGNED_REQUEST_MAX_AGE_SECONDS,
       nowSeconds: opts.nowSeconds,
@@ -232,8 +230,7 @@ export function resolveIdentityEmission(opts: {
   if (!opts.verified) return { emit: false, reason: 'unverified' }
 
   const email = (opts.userEmail ?? '').trim()
-  // Stricter than the 403 path's `split('@')[1]`: an address that is not
-  // exactly local@domain is not something to grant credentials from.
+  // An address must be exactly local@domain.
   const parts = email.split('@')
   const domain = parts.length === 2 ? (parts[1] ?? '').toLowerCase() : ''
   if (!parts[0] || !domain) return { emit: false, reason: 'no_email' }

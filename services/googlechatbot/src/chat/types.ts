@@ -18,7 +18,6 @@ export type NormalizedBinaryPart = {
   unavailable_reason?:
     | 'download_not_configured'
     | 'invalid_resource'
-    | 'declared_too_large'
     | 'export_too_large'
     | 'unsupported_native_file'
     | 'download_failed'
@@ -45,7 +44,6 @@ export type ChatSpaceResource = {
    * NOT the deprecated `type` field, which cannot express GROUP_CHAT. */
   spaceType?: unknown
   membershipCount?: { joinedDirectHumanUserCount?: unknown } | null
-  displayName?: string
 }
 
 export type NormalizedChatEvent = {
@@ -55,9 +53,10 @@ export type NormalizedChatEvent = {
   space_type: ChatSpaceType
   user_id: string
   user_name: string
-  /** Requester email when the sender profile exposes it (same-workspace
-   * humans). The Console matches it against the signed-in user's email to
-   * grant thread visibility (Chat analogue of Slack's slack_user_id, #875). */
+  /** Requester email from the verified Add-on user token or the directory
+   * lookup of the sender id; absent otherwise. The Console matches it against
+   * the signed-in user's email to grant thread visibility (Chat analogue of
+   * Slack's slack_user_id, #875). */
   user_email?: string
   is_mention: boolean
   parts: NormalizedPart[]
@@ -90,7 +89,6 @@ export type GoogleChatEnvelope = {
     name?: string
     spaceType?: string
     type?: string
-    displayName?: string
     singleUserBotDm?: boolean
   }
   message?: {
@@ -100,9 +98,7 @@ export type GoogleChatEnvelope = {
     sender?: {
       name?: string
       displayName?: string
-      domainId?: string
       type?: 'HUMAN' | 'BOT'
-      isAnonymous?: boolean
     }
     argumentText?: string
     slashCommand?: { commandId?: string }
@@ -112,8 +108,6 @@ export type GoogleChatEnvelope = {
       contentName?: string
       contentType?: string
       source?: 'UPLOADED_CONTENT' | 'DRIVE_FILE'
-      thumbnailUri?: string
-      downloadUri?: string
       attachmentDataRef?: { resourceName?: string }
       driveDataRef?: { driveFileId?: string }
     }>
@@ -135,9 +129,7 @@ export type GoogleChatEnvelope = {
   user?: {
     name?: string
     displayName?: string
-    domainId?: string
     type?: 'HUMAN' | 'BOT'
-    isAnonymous?: boolean
   }
   thread?: {
     name?: string
@@ -148,10 +140,7 @@ export type GoogleChatEnvelope = {
   }
   // CARD_CLICKED events: the invoked cardsV2 button (onClick.action.function)
   // and its parameters come back under `common`, per the modern Chat API
-  // (event.common.invokedFunction / event.common.parameters). NOTE: this
-  // shape is not exercised against a live Google Chat backend anywhere in
-  // this codebase yet -- verify it against a real CARD_CLICKED payload before
-  // relying on it in production (see SLACK_PARITY.md 6.4).
+  // (event.common.invokedFunction / event.common.parameters).
   common?: {
     invokedFunction?: string
     parameters?: Record<string, unknown>
@@ -188,40 +177,9 @@ export type GoogleChatWorkflowEvent = {
 // Inbound message shape returned by spaces.messages.list / spaces.messages.get.
 // Richer than the outbound `GoogleChatMessage` (which only types fields we send).
 // Field reference: https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces.messages#Message
-export type ChatListMessage = {
-  name?: string
+export type ChatListMessage = NonNullable<GoogleChatEnvelope['message']> & {
   clientAssignedMessageId?: string
-  text?: string
-  formattedText?: string
-  argumentText?: string
-  threadReply?: boolean
   createTime?: string
-  sender?: {
-    name?: string
-    displayName?: string
-    domainId?: string
-    type?: 'HUMAN' | 'BOT'
-    isAnonymous?: boolean
-  }
-  fallbackText?: string
-  attachedGifs?: Array<{ uri?: string }>
-  quotedMessageMetadata?: Record<string, unknown>
-  cardsV2?: Array<Record<string, unknown>>
-  /** Legacy cards, still posted by some alerting webhooks. */
-  cards?: Array<Record<string, unknown>>
-  thread?: { name?: string }
-  slashCommand?: { commandId?: string }
-  annotations?: NonNullable<GoogleChatEnvelope['message']>['annotations']
-  attachment?: Array<{
-    name?: string
-    contentName?: string
-    contentType?: string
-    source?: 'UPLOADED_CONTENT' | 'DRIVE_FILE'
-    thumbnailUri?: string
-    downloadUri?: string
-    attachmentDataRef?: { resourceName?: string }
-    driveDataRef?: { driveFileId?: string }
-  }>
 }
 
 /** spaces.messages.reactions resource; `name` is what a delete targets. */
@@ -273,7 +231,6 @@ export type GoogleChatCardWidget = {
 export type GoogleChatButton = {
   text: string
   onClick?: {
-    openLink?: { url: string }
     action?: {
       function: string
       parameters?: Array<{ key: string; value: string }>

@@ -72,8 +72,6 @@ export class SpaceDmVerifier {
       confirmation = classifySpaceAsDm(await this.lookup(spaceName))
       ttlMs = CONFIRMED_SPACE_TTL_MS
     } catch {
-      // Non-200, timeout, unreachable, unparseable — Google said nothing, so
-      // nothing is confirmed. Retried soon rather than pinned for the long TTL.
       confirmation = { confirmed: false, reason: 'space_unverified' }
       ttlMs = FAILED_LOOKUP_TTL_MS
     }
@@ -102,8 +100,6 @@ export class SpaceDmVerifier {
  */
 export function classifySpaceAsDm(space: ChatSpaceResource): SpaceDmConfirmation {
   const spaceType = knownSpaceType(space.spaceType)
-  // Reported even on the rejection path: when a forged envelope claims a DM,
-  // "Google says this is a SPACE" is the useful thing to carry forward.
   const observed = spaceType ? { spaceType } : {}
   if (spaceType !== 'DIRECT_MESSAGE') {
     return { confirmed: false, reason: 'space_not_dm', ...observed }

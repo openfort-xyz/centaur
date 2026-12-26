@@ -14,12 +14,12 @@ const CHAT_UPLOAD_BASE = 'https://chat.googleapis.com/upload/v1'
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3'
 const ADMIN_DIRECTORY_API_BASE = 'https://admin.googleapis.com/admin/directory/v1'
 const TOKEN_URL = 'https://oauth2.googleapis.com/token'
-export const CARDS_ONLY_UPDATE_PLACEHOLDER_TEXT = 'cards-only update'
 export const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
 export const MAX_DRIVE_EXPORT_BYTES = 10 * 1024 * 1024
 const MAX_JSON_RESPONSE_BYTES = 16 * 1024 * 1024
 const MAX_FETCH_ATTEMPTS = 3
 const MAX_RETRY_DELAY_MS = 30_000
+const SPACE_WRITE_INTERVAL_MS = 1_000
 const SPACE_READ_INTERVAL_MS = Math.ceil(1_000 / 15)
 const SENDER_EMAIL_TTL_MS = 24 * 60 * 60 * 1000
 // The lookup sits on the webhook path, ahead of Chat's 30 s acknowledgement.
@@ -27,8 +27,6 @@ const SENDER_LOOKUP_TIMEOUT_MS = 5_000
 
 export type ChatCredential =
   | 'app'
-  | 'upload-user'
-  | 'dm-setup-user'
   | 'reaction-reader'
   | 'reaction-actor'
   | { kind: 'delegated-reader' | 'delegated-etl-reader'; subject: string }
@@ -40,7 +38,6 @@ export type ChatPageOptions = {
 }
 
 export type ChatSpacePage = { spaces?: ChatSpaceResource[]; nextPageToken?: string }
-export type ChatMessagePage = { messages?: ChatListMessage[]; nextPageToken?: string }
 export type ChatMembership = {
   name?: string
   state?: string
@@ -48,16 +45,9 @@ export type ChatMembership = {
   member?: { name?: string; displayName?: string; type?: 'HUMAN' | 'BOT' }
 }
 export type ChatMembershipPage = { memberships?: ChatMembership[]; nextPageToken?: string }
-export type ChatReaction = {
-  name?: string
-  user?: { name?: string; displayName?: string }
-  emoji?: { unicode?: string; customEmoji?: { uid?: string } }
-  messageName?: string
-}
 export type ChatReactionPage = {
-  reactions?: ChatReaction[]
+  reactions?: GoogleChatReaction[]
   nextPageToken?: string
-  incomplete?: boolean
 }
 export type ChatAttachmentResource = NonNullable<ChatListMessage['attachment']>[number]
 export type AttachmentReadCredential = 'app' | { kind: 'delegated-reader'; subject: string }
@@ -75,19 +65,8 @@ export type DownloadedAttachment = {
 export class ChatEdgeClient {
   private accessToken: string | null = null
   private tokenExpiry = 0
-  private readonly uploadUserTokens = new Map<string, { token: string | null; expiry: number }>()
-  private readonly delegatedMutationTokens = new Map<string, { token: string | null; expiry: number }>()
-  private readonly dmSetupTokens = new Map<string, { token: string | null; expiry: number }>()
-  private reactionReadToken: string | null = null
-  private reactionReadTokenExpiry = 0
-  private reactionActorToken: string | null = null
-  private reactionActorTokenExpiry = 0
-  private driveReadToken: string | null = null
-  private driveReadTokenExpiry = 0
-  // DWD read tokens are keyed by the impersonated user (the requester), since a
-  // DM's history is only readable by that DM's human member — not a fixed user.
-  private readonly userReadTokens = new Map<string, { token: string | null; expiry: number }>()
-  private readonly userEtlReadTokens = new Map<string, { token: string | null; expiry: number }>()
+  // Keyed by scope and impersonated user, so a token is never reused for another.
+  private readonly delegatedTokens = new Map<string, { token: string | null; expiry: number }>()
   private botUserNamePromise: Promise<string | undefined> | null = null
   private readonly serviceAccountEmail: string | null
   private readonly privateKey: string | null
@@ -96,52 +75,41 @@ export class ChatEdgeClient {
   private readonly reactionActorUser: string
   private readonly driveDownloadUser: string
   private readonly directoryLookupUser: string
-  private directoryReadToken: string | null = null
-  private directoryReadTokenExpiry = 0
   private readonly senderEmails = new Map<string, { email: string | null; expiry: number }>()
   private readonly apiTimeoutMs: number
   private readonly now: () => number
   private readonly sleep: (milliseconds: number) => Promise<void>
-  private readonly quotaState?: StateAdapter
-  private readonly writeTails = new Map<string, Promise<void>>()
-  private readonly nextWriteStart = new Map<string, number>()
-  private readonly reactionReadTails = new Map<string, Promise<void>>()
-  private readonly nextReactionReadStart = new Map<string, number>()
+  private readonly quotaState: StateAdapter
 
   constructor(
     config: AppConfig,
-    timing: {
+    opts: {
+      quotaState: StateAdapter
       now?: () => number
       sleep?: (milliseconds: number) => Promise<void>
-      quotaState?: StateAdapter
-    } = {}
+    }
   ) {
     this.apiTimeoutMs = config.GOOGLECHATBOT_CHAT_API_TIMEOUT_MS
-    this.now = timing.now ?? Date.now
-    this.sleep = timing.sleep
+    this.now = opts.now ?? Date.now
+    this.sleep = opts.sleep
       ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)))
-    this.quotaState = timing.quotaState
+    this.quotaState = opts.quotaState
     this.uploadUser = config.GOOGLECHATBOT_UPLOAD_USER
     this.reactionReadUser = config.GOOGLECHATBOT_REACTION_READ_USER
     this.reactionActorUser = config.GOOGLECHATBOT_REACTION_ACTOR_USER
     this.driveDownloadUser = config.GOOGLECHATBOT_DRIVE_DOWNLOAD_USER
     this.directoryLookupUser = config.GOOGLECHATBOT_DIRECTORY_LOOKUP_USER
+    let serviceAccount: { client_email?: string; private_key?: string } = {}
     if (config.GOOGLE_SERVICE_ACCOUNT_JSON) {
       try {
-        const parsed = JSON.parse(config.GOOGLE_SERVICE_ACCOUNT_JSON) as {
-          client_email?: string
-          private_key?: string
-        }
-        this.serviceAccountEmail = parsed.client_email ?? null
-        this.privateKey = parsed.private_key ?? null
+        serviceAccount = JSON.parse(config.GOOGLE_SERVICE_ACCOUNT_JSON)
       } catch {
-        this.serviceAccountEmail = null
-        this.privateKey = null
+        // The parser's message can quote the value, which holds a private key.
+        throw new ChatConfigurationError('GOOGLE_SERVICE_ACCOUNT_JSON is not valid JSON')
       }
-    } else {
-      this.serviceAccountEmail = null
-      this.privateKey = null
     }
+    this.serviceAccountEmail = serviceAccount.client_email ?? null
+    this.privateKey = serviceAccount.private_key ?? null
   }
 
   /** Resolve the calling app alias through its membership and cache Google's
@@ -152,8 +120,7 @@ export class ChatEdgeClient {
   ): Promise<string | undefined> {
     if (!this.serviceAccountEmail || !this.privateKey) return undefined
     if (!this.botUserNamePromise) {
-      const id = spaceName.startsWith('spaces/') ? spaceName.slice('spaces/'.length) : spaceName
-      const path = `spaces/${encodeURIComponent(id)}/members/app`
+      const path = `${encodedSpacePath(spaceName)}/members/app`
       this.botUserNamePromise = (async () => {
         let membership = await this.request<ChatMembership>('GET', path).catch(() => null)
         if (!canonicalBotName(membership)) {
@@ -180,10 +147,6 @@ export class ChatEdgeClient {
   }
 
   private async getAccessToken(): Promise<string | null> {
-    if (!this.serviceAccountEmail || !this.privateKey) {
-      return null
-    }
-
     if (this.accessToken && Date.now() < this.tokenExpiry - 60_000) {
       return this.accessToken
     }
@@ -201,6 +164,16 @@ export class ChatEdgeClient {
     return this.accessToken
   }
 
+  private async delegatedToken(scope: string, subject: string): Promise<string | null> {
+    const key = `${scope}\n${subject}`
+    const cached = this.delegatedTokens.get(key)
+    if (cached?.token && Date.now() < cached.expiry - 60_000) return cached.token
+
+    const grant = await this.exchangeJwtForToken(scope, subject)
+    this.delegatedTokens.set(key, grant)
+    return grant.token
+  }
+
   /**
    * Token for attachment uploads. media.upload rejects app auth (chat.bot) —
    * the official headless path is domain-wide delegation: the SA impersonates
@@ -209,33 +182,20 @@ export class ChatEdgeClient {
    */
   private async getUploadUserToken(subject = this.uploadUser): Promise<string | null> {
     if (!this.canUploadAttachments(subject)) return null
-    const cached = this.uploadUserTokens.get(subject)
-    if (cached?.token && Date.now() < cached.expiry - 60_000) return cached.token
-
-    const grant = await this.exchangeJwtForToken(
-      'https://www.googleapis.com/auth/chat.messages.create',
-      subject
-    )
-    this.uploadUserTokens.set(subject, grant)
-    return grant.token
+    return this.delegatedToken('https://www.googleapis.com/auth/chat.messages.create', subject)
   }
 
   private async getDelegatedMutationToken(subject = this.uploadUser): Promise<string | null> {
     if (!this.canUploadAttachments(subject)) return null
-    const cached = this.delegatedMutationTokens.get(subject)
-    if (cached?.token && Date.now() < cached.expiry - 60_000) return cached.token
-    const grant = await this.exchangeJwtForToken(
+    return this.delegatedToken(
       [
         'https://www.googleapis.com/auth/chat.messages',
         'https://www.googleapis.com/auth/chat.memberships.readonly'
       ].join(' '),
       subject
     )
-    this.delegatedMutationTokens.set(subject, grant)
-    return grant.token
   }
 
-  /** True when uploads are configured: SA credentials + a user to impersonate. */
   canUploadAttachments(subject = this.uploadUser): boolean {
     return Boolean(this.serviceAccountEmail && this.privateKey && subject)
   }
@@ -267,14 +227,7 @@ export class ChatEdgeClient {
    * `users/<id>` is the same person id the Admin SDK uses, so `users.get`
    * answers it directly.
    *
-   * This used to call People API `people.get` with
-   * `sources=READ_SOURCE_TYPE_PROFILE`, which only ever reads the AUTHENTICATED
-   * user's own profile: it returned the email for GOOGLECHATBOT_DIRECTORY_LOOKUP_USER
-   * and 200-with-no-emailAddresses for every other person, so every turn but
-   * that one user's went out anonymous and routed no desktop. `people.get` has
-   * no source that reads another domain member (the directory enum belongs to
-   * the list/search calls), and `people:listDirectoryPeople` depends on domain
-   * contact sharing being on. `users.get` is id-exact and needs neither.
+   * People API `people.get` cannot read other domain members.
    *
    * Runs as GOOGLECHATBOT_DIRECTORY_LOOKUP_USER through domain-wide delegation,
    * so that user must hold the admin privilege to read users and the SA's DWD
@@ -288,13 +241,30 @@ export class ChatEdgeClient {
     const cached = this.senderEmails.get(id)
     if (cached && this.now() < cached.expiry) return cached.email
 
+    // One deadline for the token exchange, retries, and Retry-After waits together.
+    const timeoutMs = Math.min(this.apiTimeoutMs, SENDER_LOOKUP_TIMEOUT_MS)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`Admin SDK user lookup timed out after ${timeoutMs}ms`)),
+        timeoutMs
+      )
+    })
+    try {
+      return await Promise.race([this.readDirectoryEmail(id), deadline])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  private async readDirectoryEmail(id: string): Promise<string | null> {
     const token = await this.getDirectoryReadToken()
     if (!token) return null
     const url = `${ADMIN_DIRECTORY_API_BASE}/users/${id}?projection=basic`
     const response = await fetchWithRetry(url, {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` }
-    }, Math.min(this.apiTimeoutMs, SENDER_LOOKUP_TIMEOUT_MS), 'rate-limit-only')
+    }, SENDER_LOOKUP_TIMEOUT_MS, 'rate-limit-only')
     const text = await boundedResponseText(
       response,
       MAX_JSON_RESPONSE_BYTES,
@@ -312,74 +282,40 @@ export class ChatEdgeClient {
   }
 
   private async getDirectoryReadToken(): Promise<string | null> {
-    if (this.directoryReadToken && Date.now() < this.directoryReadTokenExpiry - 60_000) {
-      return this.directoryReadToken
-    }
-    const grant = await this.exchangeJwtForToken(
+    return this.delegatedToken(
       'https://www.googleapis.com/auth/admin.directory.user.readonly',
       this.directoryLookupUser
     )
-    this.directoryReadToken = grant.token
-    this.directoryReadTokenExpiry = grant.expiry
-    return grant.token
   }
 
   private async getDriveReadToken(): Promise<string | null> {
     if (!this.canDownloadDriveAttachments()) return null
-    if (this.driveReadToken && Date.now() < this.driveReadTokenExpiry - 60_000) {
-      return this.driveReadToken
-    }
-    const grant = await this.exchangeJwtForToken(
+    return this.delegatedToken(
       'https://www.googleapis.com/auth/drive.readonly',
       this.driveDownloadUser
     )
-    this.driveReadToken = grant.token
-    this.driveReadTokenExpiry = grant.expiry
-    return grant.token
   }
 
   private async getReactionReadToken(): Promise<string | null> {
     if (!this.canReadReactions()) return null
-    if (this.reactionReadToken && Date.now() < this.reactionReadTokenExpiry - 60_000) {
-      return this.reactionReadToken
-    }
-    const grant = await this.exchangeJwtForToken(
+    return this.delegatedToken(
       'https://www.googleapis.com/auth/chat.messages.reactions.readonly',
       this.reactionReadUser
     )
-    this.reactionReadToken = grant.token
-    this.reactionReadTokenExpiry = grant.expiry
-    return grant.token
   }
 
   /** reactions.create/delete reject app auth; both run as the configured
    * Workspace user under the read-write reaction scope. */
   private async getReactionActorToken(): Promise<string | null> {
     if (!this.canWriteReactions()) return null
-    if (this.reactionActorToken && Date.now() < this.reactionActorTokenExpiry - 60_000) {
-      return this.reactionActorToken
-    }
-    const grant = await this.exchangeJwtForToken(
+    return this.delegatedToken(
       'https://www.googleapis.com/auth/chat.messages.reactions',
       this.reactionActorUser
     )
-    this.reactionActorToken = grant.token
-    this.reactionActorTokenExpiry = grant.expiry
-    return grant.token
   }
 
   private async getDmSetupToken(subject: string): Promise<string | null> {
-    if (!this.canSetupDm()) return null
-    const cached = this.dmSetupTokens.get(subject)
-    if (cached?.token && Date.now() < cached.expiry - 60_000) {
-      return cached.token
-    }
-    const grant = await this.exchangeJwtForToken(
-      'https://www.googleapis.com/auth/chat.spaces.create',
-      subject
-    )
-    this.dmSetupTokens.set(subject, grant)
-    return grant.token
+    return this.delegatedToken('https://www.googleapis.com/auth/chat.spaces.create', subject)
   }
 
   /**
@@ -398,30 +334,13 @@ export class ChatEdgeClient {
    */
   private async getUserReadToken(subject: string): Promise<string | null> {
     if (!this.serviceAccountEmail || !this.privateKey || !subject) return null
-
-    const cached = this.userReadTokens.get(subject)
-    if (cached && cached.token && Date.now() < cached.expiry - 60_000) {
-      return cached.token
-    }
-
-    const grant = await this.exchangeJwtForToken(
-      'https://www.googleapis.com/auth/chat.messages.readonly',
-      subject
-    )
-    this.userReadTokens.set(subject, grant)
-    return grant.token
+    return this.delegatedToken('https://www.googleapis.com/auth/chat.messages.readonly', subject)
   }
 
-  /** Combined read-only grant used only by the owner-scoped DM ETL broker. */
+  /** Combined read-only grant for delegated reads. */
   private async getUserEtlReadToken(subject: string): Promise<string | null> {
     if (!this.serviceAccountEmail || !this.privateKey || !subject) return null
-
-    const cached = this.userEtlReadTokens.get(subject)
-    if (cached && cached.token && Date.now() < cached.expiry - 60_000) {
-      return cached.token
-    }
-
-    const grant = await this.exchangeJwtForToken(
+    return this.delegatedToken(
       [
         'https://www.googleapis.com/auth/chat.messages.readonly',
         'https://www.googleapis.com/auth/chat.spaces.readonly',
@@ -430,8 +349,6 @@ export class ChatEdgeClient {
       ].join(' '),
       subject
     )
-    this.userEtlReadTokens.set(subject, grant)
-    return grant.token
   }
 
   private async exchangeJwtForToken(
@@ -464,8 +381,7 @@ export class ChatEdgeClient {
 
     const responseText = await boundedResponseText(response)
     if (!response.ok) {
-      const errorText = responseText
-      throw new Error(`Google OAuth2 token exchange failed: ${response.status} ${errorText}`)
+      throw new Error(`Google OAuth2 token exchange failed: ${response.status} ${responseText}`)
     }
 
     const data = (responseText ? JSON.parse(responseText) : {}) as {
@@ -483,15 +399,16 @@ export class ChatEdgeClient {
     path: string,
     body?: unknown,
     opts: {
-      baseUrl?: string
       token?: string | null
       timeoutMs?: number
       credential?: ChatCredential
     } = {}
   ): Promise<T> {
-    const url = `${opts.baseUrl ?? CHAT_API_BASE}/${path.replace(/^\//, '')}`
+    const url = `${CHAT_API_BASE}/${path}`
     const token = opts.token ?? (await this.tokenForCredential(opts.credential ?? 'app'))
-    const send = () => fetchWithRetry(url, {
+    const writeSpace = method === 'GET' ? undefined : spaceFromApiPath(path)
+    if (writeSpace) await this.reserveSpaceQuota('write', writeSpace, SPACE_WRITE_INTERVAL_MS)
+    const response = await fetchWithRetry(url, {
       method,
       headers: {
         'Content-Type': 'application/json',
@@ -499,10 +416,6 @@ export class ChatEdgeClient {
       },
       body: body ? JSON.stringify(body) : undefined
     }, opts.timeoutMs ?? this.apiTimeoutMs)
-    const writeSpace = method === 'GET' ? undefined : spaceFromApiPath(path)
-    const response = writeSpace
-      ? await this.scheduleSpaceWrite(writeSpace, send)
-      : await send()
 
     if (!response.ok) {
       const rawErrorText = await boundedResponseText(response)
@@ -510,38 +423,16 @@ export class ChatEdgeClient {
       throw new ChatApiError(method, path, response.status, errorText)
     }
 
-    if (response.status === 204 || response.headers.get('content-length') === '0') {
-      return {} as T
-    }
     const text = await boundedResponseText(response)
     return (text ? JSON.parse(text) : {}) as T
   }
 
-  private scheduleSpaceWrite<T>(spaceName: string, write: () => Promise<T>): Promise<T> {
-    if (this.quotaState) {
-      return this.reserveDistributedQuota('write', spaceName, 1_000).then(write)
-    }
-    const previous = this.writeTails.get(spaceName) ?? Promise.resolve()
-    const scheduled = previous.catch(() => undefined).then(async () => {
-      const delay = Math.max(0, (this.nextWriteStart.get(spaceName) ?? 0) - this.now())
-      if (delay) await this.sleep(delay)
-      this.nextWriteStart.set(spaceName, this.now() + 1_000)
-      return write()
-    })
-    const tail = scheduled.then(() => undefined, () => undefined)
-    this.writeTails.set(spaceName, tail)
-    void tail.finally(() => {
-      if (this.writeTails.get(spaceName) === tail) this.writeTails.delete(spaceName)
-    })
-    return scheduled
-  }
-
-  private async reserveDistributedQuota(
+  private async reserveSpaceQuota(
     operation: 'write' | 'reaction-read',
     spaceName: string,
     intervalMs: number
   ): Promise<void> {
-    const state = this.quotaState!
+    const state = this.quotaState
     const key = `google-chat-quota:${operation}:${spaceName}`
     const deadline = this.now() + this.apiTimeoutMs
     while (true) {
@@ -569,10 +460,6 @@ export class ChatEdgeClient {
 
   private async tokenForCredential(credential: ChatCredential): Promise<string | null> {
     if (credential === 'app') return this.getAccessToken()
-    if (credential === 'upload-user') return this.getUploadUserToken()
-    if (credential === 'dm-setup-user') {
-      throw new ChatConfigurationError('DM setup credentials require a target email')
-    }
     if (credential === 'reaction-reader') return this.getReactionReadToken()
     if (credential === 'reaction-actor') return this.getReactionActorToken()
     return credential.kind === 'delegated-etl-reader'
@@ -584,20 +471,11 @@ export class ChatEdgeClient {
    * Create a message in a Google Chat space.
    * Path: POST /v1/spaces/{space}/messages
    *
-   * Accepts either a bare space id ("lw57hyAAAAE") or a fully-qualified resource
-   * name ("spaces/lw57hyAAAAE") — Google Chat's MESSAGE event sends the latter,
-   * so we normalize to avoid double-prefixing the URL.
-   *
    * When threadName is provided, the new message is threaded under the given
    * thread (resource name like "spaces/<id>/threads/<id>"), so the bot's reply
    * lands under the user's message instead of in the space root.
    *
-   * This applies to DMs and group chats too. Google shipped in-line threading to
-   * both on 2025-11-05, and `spaces.get` on a 1:1 bot DM now reports
-   * `spaceThreadingState: THREADED_MESSAGES`. The `messages.create` reference
-   * still says messageReplyOption is "Only supported in named spaces"; that line
-   * is stale. Probed live against a real DM on 2026-08-19: the create succeeded,
-   * landed in the requested thread, and came back `threadReply: true`.
+   * This applies to DMs and group chats too.
    *
    * For a space that genuinely does not thread (continuous meeting chat, legacy
    * pre-2022 group conversations) Google documents the field as ignored, and
@@ -607,9 +485,8 @@ export class ChatEdgeClient {
   async createMessage(
     spaceName: string,
     message: Partial<GoogleChatMessage>,
-    opts: { messageId?: string; threadName?: string } = {}
+    opts: { messageId?: string; threadName?: string; token?: string } = {}
   ): Promise<GoogleChatMessage> {
-    const id = spaceName.startsWith('spaces/') ? spaceName.slice('spaces/'.length) : spaceName
     const body: Partial<GoogleChatMessage> = { ...message }
     const query = new URLSearchParams()
     if (opts.threadName) {
@@ -620,8 +497,7 @@ export class ChatEdgeClient {
     // this exact URL instead of duplicating a committed message.
     query.set('messageId', opts.messageId ?? generatedMessageId())
     query.set('requestId', crypto.randomUUID())
-    const path = `spaces/${id}/messages${query.size ? `?${query}` : ''}`
-    return this.request('POST', path, body)
+    return this.request('POST', `${spaceName}/messages?${query}`, body, { token: opts.token })
   }
 
   /**
@@ -639,25 +515,6 @@ export class ChatEdgeClient {
     return this.request('PATCH', path, update)
   }
 
-  /** Replace only the cards of a message, leaving its text as it is. Used to
-   * take a Stop control off an acknowledgement whose text another writer owns. */
-  async updateMessageCards(
-    messageName: string,
-    cardsV2: NonNullable<GoogleChatMessage['cardsV2']>
-  ): Promise<GoogleChatMessage> {
-    // Google rejects a cards-only body as empty (HTTP 400) even though the mask
-    // excludes text, so send a placeholder the mask deliberately ignores; the
-    // message's real text is left untouched (verified against the live API).
-    return this.request('PATCH', `${messageName}?updateMask=cardsV2`, {
-      text: CARDS_ONLY_UPDATE_PLACEHOLDER_TEXT,
-      cardsV2
-    })
-  }
-
-  /**
-   * Delete a message.
-   * Path: DELETE /v1/{message.name}
-   */
   async deleteMessage(messageName: string): Promise<void> {
     return this.request('DELETE', messageName)
   }
@@ -673,11 +530,12 @@ export class ChatEdgeClient {
     readerSubject?: string
   ): Promise<GoogleChatMessage> {
     const owner = await this.ownedMessageCredential(spaceName, messageName, readerSubject)
+    // The mask strips cards that are not re-sent, so name them only when they
+    // are, or when the cards are the whole message being replaced.
+    const replacesCards = owner.kind === 'app' && Boolean(update.cardsV2 || owner.cardOnly)
     return this.request(
       'PATCH',
-      `${messageName}?updateMask=${encodeURIComponent(
-        owner.kind === 'app' ? 'text,cardsV2' : 'text'
-      )}`,
+      `${messageName}?updateMask=${encodeURIComponent(replacesCards ? 'text,cardsV2' : 'text')}`,
       update,
       { token: owner.token }
     )
@@ -696,15 +554,19 @@ export class ChatEdgeClient {
     spaceName: string,
     messageName: string,
     readerSubject?: string
-  ): Promise<{ kind: 'app' | 'delegated'; token: string }> {
+  ): Promise<{ kind: 'app'; token: string; cardOnly: boolean } | { kind: 'delegated'; token: string }> {
     const botToken = await this.getAccessToken()
     if (!botToken) throw new ChatOwnershipError('Google Chat app credentials are not configured')
     const message = await this.request<ChatListMessage>('GET', messageName, undefined, {
       token: botToken
-    }).catch(() => null)
+    }).catch(error => {
+      // The statuses Google answers when the app may not read this message.
+      if (error instanceof ChatApiError && [400, 403, 404].includes(error.status)) return null
+      throw error
+    })
     const botUserName = await this.getBotUserName(spaceName, readerSubject).catch(() => undefined)
     if (botUserName && message?.sender?.name === botUserName) {
-      return { kind: 'app', token: botToken }
+      return { kind: 'app', token: botToken, cardOnly: isCardOnly(message) }
     }
 
     if (botUserName && !message && readerSubject) {
@@ -715,17 +577,16 @@ export class ChatEdgeClient {
           })
         : null
       if (readerView?.sender?.name === botUserName) {
-        return { kind: 'app', token: botToken }
+        return { kind: 'app', token: botToken, cardOnly: isCardOnly(readerView) }
       }
     }
 
     const mutationSubject = readerSubject || this.uploadUser
     const delegatedToken = await this.getDelegatedMutationToken(mutationSubject)
     if (delegatedToken) {
-      const id = spaceName.startsWith('spaces/') ? spaceName.slice('spaces/'.length) : spaceName
       const membership = await this.request<ChatMembership>(
         'GET',
-        `spaces/${encodeURIComponent(id)}/members/${encodeURIComponent(mutationSubject)}`,
+        `${encodedSpacePath(spaceName)}/members/${encodeURIComponent(mutationSubject)}`,
         undefined,
         { token: delegatedToken }
       )
@@ -770,7 +631,6 @@ export class ChatEdgeClient {
       impersonateSubject?: string
     } = {}
   ): Promise<{ messages?: ChatListMessage[]; nextPageToken?: string }> {
-    const id = spaceName.startsWith('spaces/') ? spaceName.slice('spaces/'.length) : spaceName
     const params = new URLSearchParams()
     if (opts.pageSize) params.set('pageSize', String(opts.pageSize))
     if (opts.pageToken) params.set('pageToken', opts.pageToken)
@@ -778,7 +638,7 @@ export class ChatEdgeClient {
     if (opts.orderBy) params.set('orderBy', opts.orderBy)
     if (opts.showDeleted) params.set('showDeleted', 'true')
     const query = params.toString()
-    const path = `spaces/${id}/messages${query ? `?${query}` : ''}`
+    const path = `${spaceName}/messages${query ? `?${query}` : ''}`
     try {
       return await this.request('GET', path, undefined, { credential: opts.credential })
     } catch (error) {
@@ -825,8 +685,7 @@ export class ChatEdgeClient {
     spaceName: string,
     opts: { timeoutMs?: number; credential?: ChatCredential } = {}
   ): Promise<ChatSpaceResource> {
-    const id = spaceName.startsWith('spaces/') ? spaceName.slice('spaces/'.length) : spaceName
-    return this.request('GET', `spaces/${encodeURIComponent(id)}`, undefined, opts)
+    return this.request('GET', encodedSpacePath(spaceName), undefined, opts)
   }
 
   async listSpaces(opts: ChatPageOptions = {}): Promise<ChatSpacePage> {
@@ -843,8 +702,7 @@ export class ChatEdgeClient {
     spaceName: string,
     opts: ChatPageOptions = {}
   ): Promise<ChatMembershipPage> {
-    const id = spaceName.startsWith('spaces/') ? spaceName.slice('spaces/'.length) : spaceName
-    return this.listNamedResource(`spaces/${id}`, 'members', opts)
+    return this.listNamedResource(spaceName, 'members', opts)
   }
 
   /**
@@ -875,38 +733,14 @@ export class ChatEdgeClient {
     messageName: string,
     opts: ChatPageOptions = {}
   ): Promise<ChatReactionPage> {
-    const read = () => this.listNamedResource<ChatReactionPage>(messageName, 'reactions', {
+    const spaceName = spaceFromApiPath(messageName)
+    if (spaceName) {
+      await this.reserveSpaceQuota('reaction-read', spaceName, SPACE_READ_INTERVAL_MS)
+    }
+    return this.listNamedResource(messageName, 'reactions', {
       ...opts,
       ...(opts.pageSize ? { pageSize: Math.min(opts.pageSize, 200) } : {})
     })
-    const spaceName = spaceFromMessageName(messageName)
-    return spaceName ? this.scheduleReactionRead(spaceName, read) : read()
-  }
-
-  private scheduleReactionRead<T>(spaceName: string, read: () => Promise<T>): Promise<T> {
-    if (this.quotaState) {
-      return this.reserveDistributedQuota(
-        'reaction-read',
-        spaceName,
-        SPACE_READ_INTERVAL_MS
-      ).then(read)
-    }
-    const previous = this.reactionReadTails.get(spaceName) ?? Promise.resolve()
-    const scheduled = previous.catch(() => undefined).then(async () => {
-      const delay = Math.max(
-        0,
-        (this.nextReactionReadStart.get(spaceName) ?? 0) - this.now()
-      )
-      if (delay) await this.sleep(delay)
-      this.nextReactionReadStart.set(spaceName, this.now() + SPACE_READ_INTERVAL_MS)
-      return read()
-    })
-    const tail = scheduled.then(() => undefined, () => undefined)
-    this.reactionReadTails.set(spaceName, tail)
-    void tail.finally(() => {
-      if (this.reactionReadTails.get(spaceName) === tail) this.reactionReadTails.delete(spaceName)
-    })
-    return scheduled
   }
 
   async getAttachment(
@@ -999,7 +833,6 @@ export class ChatEdgeClient {
   async downloadAttachment(
     resourceName: string,
     expectedMimeType?: string,
-    expectedSize?: number,
     credential: AttachmentReadCredential = 'app'
   ): Promise<ArrayBuffer> {
     if (!validAttachmentDataResource(resourceName)) {
@@ -1027,21 +860,9 @@ export class ChatEdgeClient {
     ) {
       throw new ChatConfigurationError('Google Chat attachment MIME type mismatch')
     }
-    const declared = contentLength(response)
-    if (declared !== undefined && declared > MAX_DOWNLOAD_BYTES) {
-      await response.body?.cancel().catch(() => undefined)
-      throw new ChatConfigurationError('Google Chat attachment exceeds 100 MiB')
-    }
-    if (declared !== undefined && expectedSize !== undefined && declared !== expectedSize) {
-      await response.body?.cancel().catch(() => undefined)
-      throw new ChatConfigurationError('Google Chat attachment size mismatch')
-    }
     const body = await boundedResponseBytes(response, MAX_DOWNLOAD_BYTES)
     if (!body.data) {
       throw new ChatConfigurationError('Google Chat attachment exceeds 100 MiB')
-    }
-    if (expectedSize !== undefined && body.size !== expectedSize) {
-      throw new ChatConfigurationError('Google Chat attachment size mismatch')
     }
     return body.data
   }
@@ -1049,7 +870,6 @@ export class ChatEdgeClient {
   async downloadDriveAttachment(input: {
     driveFileId: string
     expectedMimeType: string
-    declaredSize?: number
   }): Promise<{
     data?: ArrayBuffer
     mimeType?: string
@@ -1063,14 +883,7 @@ export class ChatEdgeClient {
     if (!this.canDownloadDriveAttachments()) {
       return { unavailableReason: 'download_not_configured' }
     }
-    if (
-      input.declaredSize !== undefined
-      && (!Number.isSafeInteger(input.declaredSize) || input.declaredSize < 0)
-    ) return { unavailableReason: 'metadata_mismatch' }
     if (!validDriveFileId(input.driveFileId)) return { unavailableReason: 'invalid_resource' }
-    if (input.declaredSize !== undefined && input.declaredSize > MAX_DOWNLOAD_BYTES) {
-      return { unavailableReason: 'declared_too_large' }
-    }
     const token = await this.getDriveReadToken()
     if (!token) return { unavailableReason: 'download_not_configured' }
 
@@ -1103,12 +916,10 @@ export class ChatEdgeClient {
       metadata.id !== input.driveFileId
       || typeof metadata.name !== 'string'
       || !metadata.name
-      || !metadata.mimeType
       || metadata.mimeType !== input.expectedMimeType
       || metadata.capabilities?.canDownload !== true
       || (!googleNative && metadataSize === undefined)
       || (metadataSize !== undefined && metadataSize > MAX_DOWNLOAD_BYTES)
-      || (input.declaredSize !== undefined && metadataSize !== input.declaredSize)
     ) {
       return { mimeType: metadata.mimeType, size: metadataSize, unavailableReason: 'metadata_mismatch' }
     }
@@ -1133,23 +944,13 @@ export class ChatEdgeClient {
       throw await driveApiError('download', response)
     }
     const mimeType = response.headers.get('content-type')?.split(';', 1)[0]?.trim()
-    const length = contentLength(response)
-    const maxBytes = exportFormat ? MAX_DRIVE_EXPORT_BYTES : MAX_DOWNLOAD_BYTES
     if (
       mimeType !== (exportFormat?.mimeType ?? metadata.mimeType)
       || isHtmlContentType(mimeType)
-      || (length !== undefined && (
-        (!exportFormat && length !== metadataSize) || length > maxBytes
-      ))
     ) {
-      return {
-        mimeType,
-        size: length,
-        unavailableReason: exportFormat && length !== undefined && length > maxBytes
-          ? 'export_too_large'
-          : 'metadata_mismatch'
-      }
+      return { mimeType, size: contentLength(response), unavailableReason: 'metadata_mismatch' }
     }
+    const maxBytes = exportFormat ? MAX_DRIVE_EXPORT_BYTES : MAX_DOWNLOAD_BYTES
     const body = await boundedResponseBytes(response, maxBytes)
     if (!body.data || (!exportFormat && body.size !== metadataSize)) {
       return {
@@ -1195,7 +996,7 @@ export class ChatEdgeClient {
     }
     const resourceName = attachment.attachmentDataRef?.resourceName
     if (!resourceName) throw new ChatConfigurationError('invalid Google Chat attachment resource')
-    const data = await this.downloadAttachment(resourceName, mimeType, undefined, credential)
+    const data = await this.downloadAttachment(resourceName, mimeType, credential)
     return { data, mimeType, name, size: data.byteLength }
   }
 
@@ -1244,10 +1045,7 @@ export class ChatEdgeClient {
       )
     }
 
-    const id = encodeURIComponent(
-      spaceName.startsWith('spaces/') ? spaceName.slice('spaces/'.length) : spaceName
-    )
-    const url = `${CHAT_UPLOAD_BASE}/spaces/${id}/attachments:upload?uploadType=multipart`
+    const url = `${CHAT_UPLOAD_BASE}/${encodedSpacePath(spaceName)}/attachments:upload?uploadType=multipart`
     const boundary = `centaur-upload-${crypto.randomUUID()}`
     const encoder = new TextEncoder()
     const head = encoder.encode(
@@ -1265,16 +1063,15 @@ export class ChatEdgeClient {
     body.set(data, head.byteLength)
     body.set(tail, head.byteLength + data.byteLength)
 
-    const response = await this.scheduleSpaceWrite(spaceName, () => fetchWithRetry(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': `multipart/related; boundary=${boundary}`,
-          Authorization: `Bearer ${token}`
-        },
-        // Coerce to BufferSource — tsgo's BodyInit overload set rejects the bare
-        // Uint8Array<ArrayBufferLike> shape Bun infers here.
-        body: body as BodyInit
-      }, this.apiTimeoutMs, 'rate-limit-only'))
+    await this.reserveSpaceQuota('write', spaceName, SPACE_WRITE_INTERVAL_MS)
+    const response = await fetchWithRetry(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+        Authorization: `Bearer ${token}`
+      },
+      body
+    }, this.apiTimeoutMs, 'rate-limit-only')
 
     if (!response.ok) {
       const errorText = await boundedResponseText(response)
@@ -1302,22 +1099,11 @@ export class ChatEdgeClient {
       throw new Error('attachment uploads are not configured: set GOOGLECHATBOT_UPLOAD_USER')
     }
 
-    const id = spaceName.startsWith('spaces/') ? spaceName.slice('spaces/'.length) : spaceName
-    const body: Partial<GoogleChatMessage> = {
-      attachment: [attachment],
-      ...(opts.text ? { text: opts.text } : {})
-    }
-    if (opts.threadName) body.thread = { name: opts.threadName }
-    const query = new URLSearchParams({
-      messageId: generatedMessageId(),
-      requestId: crypto.randomUUID()
-    })
-    if (opts.threadName) {
-      query.set('messageReplyOption', 'REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD')
-    }
-    const path = `spaces/${id}/messages?${query}`
-
-    return this.request('POST', path, body, { token })
+    return this.createMessage(
+      spaceName,
+      { attachment: [attachment], ...(opts.text ? { text: opts.text } : {}) },
+      { threadName: opts.threadName, token }
+    )
   }
 }
 
@@ -1365,8 +1151,6 @@ export class DriveApiError extends Error {
 }
 
 export class ChatApiError extends Error {
-  readonly category: 'unauthenticated' | 'forbidden' | 'rate_limited' | 'upstream' | 'request'
-
   constructor(
     readonly method: string,
     readonly path: string,
@@ -1374,15 +1158,6 @@ export class ChatApiError extends Error {
     detail: string
   ) {
     super(`Chat API ${method} ${path} failed: ${status}${detail ? ` ${detail}` : ''}`)
-    this.category = status === 401
-      ? 'unauthenticated'
-      : status === 403
-        ? 'forbidden'
-        : status === 429
-          ? 'rate_limited'
-          : status >= 500
-            ? 'upstream'
-            : 'request'
   }
 }
 
@@ -1409,9 +1184,9 @@ function spaceFromApiPath(path: string): string | undefined {
   return id ? `spaces/${id}` : undefined
 }
 
-function spaceFromMessageName(name: string): string | undefined {
-  const id = /^spaces\/([^/]+)\/messages\/[^/]+$/.exec(name)?.[1]
-  return id ? `spaces/${id}` : undefined
+/** Path of a space resource, with its id escaped. */
+function encodedSpacePath(spaceName: string): string {
+  return `spaces/${encodeURIComponent(spaceName.replace(/^spaces\//, ''))}`
 }
 
 function generatedMessageId(): string {
@@ -1420,6 +1195,10 @@ function generatedMessageId(): string {
 
 function centaurGeneratedMessage(clientAssignedMessageId: string | undefined): boolean {
   return Boolean(clientAssignedMessageId?.match(/^client-centaur-[A-Za-z0-9._-]+$/))
+}
+
+function isCardOnly(message: ChatListMessage): boolean {
+  return !message.text?.trim() && Boolean(message.cardsV2?.length)
 }
 
 function canonicalBotName(membership: ChatMembership | null): string | undefined {

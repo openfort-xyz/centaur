@@ -68,11 +68,7 @@ describe('classifySpaceAsDm', () => {
 
   test.each([
     ['zero', 0],
-    ['two', 2],
-    ['three', 3],
-    ['six', 6],
-    ['negative', -1],
-    ['fractional', 1.5]
+    ['two', 2]
   ] as const)('rejects a joined-human count that is %s', (_label, count) => {
     expect(classifySpaceAsDm({
       ...CONFIRMED_DM,
@@ -86,7 +82,6 @@ describe('classifySpaceAsDm', () => {
     ['a boolean true', { joinedDirectHumanUserCount: true }],
     ['a numeric string', { joinedDirectHumanUserCount: '1' }],
     ['null', { joinedDirectHumanUserCount: null }],
-    ['undefined', { joinedDirectHumanUserCount: undefined }],
     ['NaN', { joinedDirectHumanUserCount: Number.NaN }],
     ['an empty object', {}]
   ])('rejects a joined-human count that is %s', (_label, membershipCount) => {

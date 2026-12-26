@@ -262,7 +262,8 @@ SQLx: upstream adds no numbered migration, so the fork stays at `0064`.
 | Progress updates for long-running tasks (#2091) | **Follow-up.** Off by default (`apiRs.activitySummary.progressUpdates.enabled`). The Chat renderer ignores `session.progress_update`. |
 | Render index append retried on Postgres deadlock (#2040) | **Follow-up.** `acceptWork` makes the same `appendToList` call. Postgres recovery does not read that list, so a failed append could be logged instead of failing the accept. |
 | Plain-text `@centaur` is not a mention (#2121) | **Already equivalent.** Chat takes mentions only from `USER_MENTION` annotations, slash commands, and 1:1 DMs. |
-| Slack unfurls (#2152), `&amp;` decoding (#2055), agent-view status (#2101), Slack proxy user email (#2156), Slack button channel IDs (#2118), `SLACK_SEARCH_TOKEN` removal (#2110), Slack file downloads to disk (#2165) | **Platform-specific.** |
+| `&amp;` decoded after the other entities (#2055) | **Ported.** `normalizeChatText` uses the same order. |
+| Slack unfurls (#2152), agent-view status (#2101), Slack proxy user email (#2156), Slack button channel IDs (#2118), `SLACK_SEARCH_TOKEN` removal (#2110), Slack file downloads to disk (#2165) | **Platform-specific.** |
 | CI and toolchain pins (#2062, #2078, #2080, #2151), new `evals.yml` and `chart-version.yml` | **Fork infrastructure.** The googlechatbot job uses the other Node jobs' pins (Node 24.24.0 and pnpm/action-setup v6.1.1 since the 2026-12-11 sync) and pnpm 10.34.9. Its Dockerfile pnpm, `hono`, and `@types/bun` follow slackbotv2. The two new workflows need Depot runners and are left as upstream has them. |
 
 ### 2026-10-29 — focused functional ports, upstream `8f404382..5e94d92e`
@@ -271,7 +272,7 @@ A selective port on top of the 2026-10-26 sync, not an upstream merge.
 
 | Upstream change | Google Chat disposition |
 | --- | --- |
-| Native Stop including the startup race (#1973) | **Ported.** Stop card on the acknowledgement plus the mentioned stop command; stop intent persisted before any lock; card bound to its acknowledgement and checked under the thread handoff lock; status edits keep the card, the final removes it. The cards-only PATCH carries placeholder text under `updateMask=cardsV2` because Google rejects an otherwise empty body (verified live). |
+| Native Stop including the startup race (#1973) | **Ported.** Stop card on the acknowledgement plus the mentioned stop command; stop intent persisted before any lock; card bound to its acknowledgement and checked under the thread handoff lock; status edits keep the card, the final removes it. |
 | Proactive replies (#2081) | **Ported with a Google event source.** Upstream's classifier and eligibility rules; unmentioned messages are collected by a bounded exact-space poller over `spaces.messages.list` using `createTime > <cursor minus one nanosecond>` (`>=` is rejected by the API, verified live) with durable cursor and seen names. |
 | Eyes acknowledgement (#2083) | **Ported as a delegated reaction.** Requires `GOOGLECHATBOT_REACTION_ACTOR_USER` with `chat.messages.reactions`; authored by that user. Off by default. |
 | Decisions-API override classifier and evals (#2082, #2087) | **Ported.** Same instructions and questions with Google naming; `maxOutputTokens` removed; default model `gpt-6-luna`; `evals/googlechat-message-overrides` and `evals/googlechat-proactive-response` run both classifiers against the shipped Google code (`cd evals && pnpm run eval -c <dir>/promptfooconfig.yaml`). |

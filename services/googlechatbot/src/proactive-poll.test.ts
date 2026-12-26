@@ -50,7 +50,7 @@ function harness(opts: { state?: StateAdapter; pages?: ChatListMessage[][]; now?
     GOOGLECHATBOT_PROACTIVITY_SPACES: SPACE,
     OPENAI_API_KEY: 'k'
   })
-  const client = new ChatEdgeClient(config)
+  const client = new ChatEdgeClient(config, { quotaState: state })
   const listCalls: Array<{ filter?: string; pageToken?: string }> = []
   const pages = opts.pages ?? [[]]
   client.getSpace = async () => ({ name: SPACE, spaceType: 'SPACE' })
