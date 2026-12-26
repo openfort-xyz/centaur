@@ -133,6 +133,8 @@ jobs:
           set_output workflow_python_tests \
             '^services/workflow-python/' \
             '^workflows/' \
+            '^crates/centaur-session-sqlx/migrations/' \
+            '^\.github/scripts/start-test-postgres\.sh$' \
             '^\.github/workflows/ci\.yml$'
           set_output tool_tests \
             '^tools/' \
@@ -581,6 +583,9 @@ jobs:
           prune-cache: true
           cache-dependency-glob: services/workflow-python/pyproject.toml
 
+      - name: Start Test Postgres
+        run: .github/scripts/start-test-postgres.sh workflow-test-postgres 5432 postgres pgvector
+
       - name: Workflow host tests
         run: >-
           uv run --project services/workflow-python
@@ -588,10 +593,17 @@ jobs:
           -s services/workflow-python/tests
           -p 'test_*.py'
 
+      # The Google Chat ETL tests skip without a database.
       - name: Workflow definition tests
+        env:
+          SESSION_SQLX_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
         run: >-
           uv run --project services/workflow-python --with pytest
           python -m pytest workflows/tests
+
+      - name: Cleanup Test Postgres
+        if: ${{ always() }}
+        run: docker rm -f workflow-test-postgres || true
 
   tool-tests:
     name: Tool tests

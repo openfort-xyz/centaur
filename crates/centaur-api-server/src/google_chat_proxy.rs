@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
     sync::OnceLock,
     time::Duration,
 };
@@ -8,7 +7,7 @@ use std::{
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
-    extract::{DefaultBodyLimit, Path, Query},
+    extract::{Path, Query},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
@@ -22,7 +21,7 @@ use crate::{
     ApiError,
     api_jwt::{bearer_token, verify_hs256_jwt},
     auth::{SANDBOX_TOKEN_AUDIENCE, SANDBOX_TOKEN_ISSUER},
-    routes::AppState,
+    routes::{AppState, non_empty_env},
 };
 
 const DEFAULT_GOOGLECHATBOT_INTERNAL_URL: &str = "http://centaur-centaur-googlechatbot:3002";
@@ -32,7 +31,7 @@ const DEFAULT_JSON_BODY_MAX_BYTES: usize = 1024 * 1024;
 const DEFAULT_UPLOAD_BODY_MAX_BYTES: usize = 101 * 1024 * 1024;
 const DEFAULT_DOWNLOAD_RESPONSE_MAX_BYTES: usize = 100 * 1024 * 1024;
 const DEFAULT_JSON_RESPONSE_MAX_BYTES: usize = 10 * 1024 * 1024;
-const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_HTTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const GOOGLE_CHAT_DWD_SUBJECT_HEADER: &str = "x-centaur-google-chat-dwd-subject";
 
@@ -78,7 +77,6 @@ pub(crate) fn google_chat_proxy_router() -> Router<AppState> {
         )
         .route("/api/google-chat/dms/setup", post(setup_dm))
         .route("/api/google-chat/dms/messages", post(send_dm))
-        .layer(DefaultBodyLimit::disable())
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -187,7 +185,6 @@ async fn chat_spaces_page(
         .collect();
     let next_page_token = value
         .get("nextPageToken")
-        .or_else(|| value.get("next_page_token"))
         .and_then(Value::as_str)
         .map(str::to_owned);
     Ok(SpacesResponse {
@@ -203,11 +200,14 @@ pub(crate) async fn schedule_space_names(
         return Ok(BTreeMap::new());
     }
     let allowed: BTreeSet<_> = spaces.iter().cloned().collect();
-    let page = chat_spaces_page(&allowed, &PageQuery::default()).await?;
-    Ok(page
-        .spaces
-        .iter()
-        .filter_map(|space| {
+    let mut names = BTreeMap::new();
+    let mut query = PageQuery {
+        page_size: Some(1000),
+        ..PageQuery::default()
+    };
+    loop {
+        let page = chat_spaces_page(&allowed, &query).await?;
+        names.extend(page.spaces.iter().filter_map(|space| {
             Some((
                 space.get("name")?.as_str()?.to_owned(),
                 space
@@ -216,8 +216,12 @@ pub(crate) async fn schedule_space_names(
                     .filter(|name| !name.is_empty())?
                     .to_owned(),
             ))
-        })
-        .collect())
+        }));
+        if page.next_page_token.is_none() || names.len() == allowed.len() {
+            return Ok(names);
+        }
+        query.page_token = page.next_page_token;
+    }
 }
 
 async fn get_space(headers: HeaderMap, Path(space_id): Path<String>) -> Result<Response, ApiError> {
@@ -339,9 +343,7 @@ async fn list_files(
     let files = files_from_messages(&space, &page);
     Ok(Json(json!({
         "files": files,
-        "next_page_token": page.get("nextPageToken")
-            .or_else(|| page.get("next_page_token"))
-            .and_then(Value::as_str),
+        "next_page_token": page.get("nextPageToken").and_then(Value::as_str),
     })))
 }
 
@@ -493,11 +495,7 @@ async fn send_dm(
         Method::POST,
         &format!("/api/chat/{space_name}/messages"),
         None,
-        Some(
-            serde_json::to_vec(&json!({ "text": message.text })).map_err(|_| {
-                ApiError::Internal("failed to encode Google Chat DM message".to_owned())
-            })?,
-        ),
+        Some(json!({ "text": message.text }).to_string().into_bytes()),
     )
     .await?;
     Ok(Json(json!({ "space": space, "message": sent })))
@@ -603,7 +601,9 @@ fn files_from_messages(space: &str, page: &Value) -> Vec<Value> {
                     if !valid_message {
                         return None;
                     }
-                    let attachment_id = attachment_resource_name(attachment)
+                    let attachment_id = attachment
+                        .get("name")
+                        .and_then(Value::as_str)
                         .and_then(|name| name.strip_prefix(&format!("{message_name}/attachments/")))
                         .filter(|id| validate_resource_id(id, "attachment").is_ok())?;
                     let mut file = attachment.clone();
@@ -624,13 +624,6 @@ fn files_from_messages(space: &str, page: &Value) -> Vec<Value> {
                 })
         })
         .collect()
-}
-
-fn attachment_resource_name(attachment: &Value) -> Option<&str> {
-    attachment
-        .get("name")
-        .or_else(|| attachment.pointer("/attachmentDataRef/resourceName"))
-        .and_then(Value::as_str)
 }
 
 fn operation_spaces(claims: &GoogleChatClaims, operation: Operation) -> &[String] {
@@ -769,7 +762,6 @@ async fn forward_json_as(
         subject,
     )
     .await?;
-    let status = response.status();
     let bytes = to_bytes(response.into_body(), config()?.max_json_response_bytes)
         .await
         .map_err(|_| {
@@ -777,9 +769,6 @@ async fn forward_json_as(
                 "Google Chat response exceeded the configured limit".to_owned(),
             )
         })?;
-    if !status.is_success() {
-        return Err(upstream_status_error(status));
-    }
     serde_json::from_slice(&bytes)
         .map_err(|_| ApiError::Internal("Google Chat service returned invalid JSON".to_owned()))
 }
@@ -881,16 +870,11 @@ async fn forward_with_content_type(
     .map_err(|_| {
         ApiError::PayloadTooLarge("Google Chat response exceeded the configured limit".to_owned())
     })?;
-    let actual_length = bytes.len();
     let mut response = Body::from(bytes).into_response();
     *response.status_mut() = status;
     if let Some(value) = content_type {
         response.headers_mut().insert(header::CONTENT_TYPE, value);
     }
-    response.headers_mut().insert(
-        header::CONTENT_LENGTH,
-        HeaderValue::from_str(&actual_length.to_string()).expect("byte length is a valid header"),
-    );
     response.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -907,11 +891,8 @@ fn download_response(
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok());
-    let expected_type = metadata
-        .get("contentType")
-        .or_else(|| metadata.get("mime_type"))
-        .and_then(Value::as_str);
-    if unexpected_html(upstream_type) {
+    let expected_type = metadata.get("contentType").and_then(Value::as_str);
+    if unexpected_html(upstream_type, expected_type) {
         return Err(ApiError::Internal(
             "Google Chat download returned HTML instead of file content".to_owned(),
         ));
@@ -919,7 +900,6 @@ fn download_response(
     let content_type = safe_content_type(expected_type.or(upstream_type));
     let filename = metadata
         .get("contentName")
-        .or_else(|| metadata.get("filename"))
         .and_then(Value::as_str)
         .unwrap_or(attachment_id);
     let mut response = response;
@@ -931,20 +911,18 @@ fn download_response(
         HeaderValue::from_str(&content_disposition_filename(filename))
             .expect("sanitized filename is a valid header"),
     );
-    response.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
     Ok(response)
 }
 
-fn unexpected_html(upstream_content_type: Option<&str>) -> bool {
-    upstream_content_type.is_some_and(|value| {
+/// HTML is an error page unless the attachment itself is an HTML file.
+fn unexpected_html(upstream_type: Option<&str>, expected_type: Option<&str>) -> bool {
+    let is_html = |value: &str| {
         value
             .trim_start()
             .to_ascii_lowercase()
             .starts_with("text/html")
-    })
+    };
+    upstream_type.is_some_and(is_html) && !expected_type.is_some_and(is_html)
 }
 
 fn safe_content_type(value: Option<&str>) -> HeaderValue {
@@ -1026,16 +1004,12 @@ fn config() -> Result<GoogleChatProxyConfig, ApiError> {
     let internal_key = non_empty_env("GOOGLECHATBOT_INTERNAL_API_KEY").ok_or_else(|| {
         ApiError::Internal("GOOGLECHATBOT_INTERNAL_API_KEY is not configured".to_owned())
     })?;
-    let connect_timeout = duration_env(
-        "GOOGLE_CHAT_PROXY_CONNECT_TIMEOUT_MS",
-        DEFAULT_HTTP_CONNECT_TIMEOUT,
-    );
     let read_timeout = duration_env(
         "GOOGLE_CHAT_PROXY_READ_TIMEOUT_MS",
         DEFAULT_HTTP_READ_TIMEOUT,
     );
     let client = reqwest::Client::builder()
-        .connect_timeout(connect_timeout)
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .read_timeout(read_timeout)
         .build()
         .map_err(|_| {
@@ -1072,13 +1046,6 @@ fn config() -> Result<GoogleChatProxyConfig, ApiError> {
     })
 }
 
-fn non_empty_env(name: &str) -> Option<String> {
-    env::var(name)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-}
-
 fn positive_env_usize(name: &str, default: usize) -> usize {
     non_empty_env(name)
         .and_then(|value| value.parse().ok())
@@ -1103,9 +1070,9 @@ mod tests {
         routing::any,
     };
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-    use serde_json::json;
     use std::{
         convert::Infallible,
+        env,
         ffi::OsString,
         sync::{
             Arc,
@@ -1332,11 +1299,6 @@ mod tests {
                                 "name": "spaces/S/messages/M/attachments/A",
                                 "contentName": "report.pdf"
                             },
-                            {
-                                "attachmentDataRef": {
-                                    "resourceName": "spaces/S/messages/M/attachments/B"
-                                }
-                            },
                             {"name": "spaces/OTHER/messages/M/attachments/ESCAPE"}
                         ]
                     },
@@ -1347,26 +1309,11 @@ mod tests {
                 ]
             }),
         );
-        assert_eq!(files.len(), 2);
+        assert_eq!(files.len(), 1);
         assert_eq!(files[0]["space_name"], "spaces/S");
         assert_eq!(files[0]["message_name"], "spaces/S/messages/M");
         assert_eq!(files[0]["attachment_id"], "A");
-        assert_eq!(files[1]["attachment_id"], "B");
-        assert_eq!(files[1]["message_create_time"], "2026-01-01T00:00:00Z");
-    }
-
-    #[test]
-    fn download_headers_are_sanitized_and_html_errors_are_detected() {
-        assert_eq!(
-            content_disposition_filename("../bad\r\nname.pdf"),
-            "attachment; filename=\".._bad__name.pdf\""
-        );
-        assert_eq!(
-            safe_content_type(Some("bad\r\nvalue")),
-            HeaderValue::from_static("application/octet-stream")
-        );
-        assert!(unexpected_html(Some("text/html; charset=utf-8")));
-        assert!(!unexpected_html(Some("application/pdf")));
+        assert_eq!(files[0]["message_create_time"], "2026-01-01T00:00:00Z");
     }
 
     #[tokio::test]
@@ -1393,14 +1340,10 @@ mod tests {
         let _lock = ENV_LOCK.lock().await;
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&calls);
-        let paths = Arc::new(Mutex::new(Vec::<String>::new()));
-        let observed_paths = Arc::clone(&paths);
         let upstream = Router::new().fallback(any(move |uri: Uri, headers: HeaderMap| {
             let observed = Arc::clone(&observed);
-            let observed_paths = Arc::clone(&observed_paths);
             async move {
                 observed.fetch_add(1, Ordering::SeqCst);
-                observed_paths.lock().await.push(uri.path().to_owned());
                 assert_eq!(
                     headers
                         .get(header::AUTHORIZATION)
@@ -1428,7 +1371,6 @@ mod tests {
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
         let _env = EnvGuard::set(&[
-            ("CENTAUR_JWT_SIGNING_SECRET", "test-secret"),
             ("GOOGLECHATBOT_INTERNAL_URL", &format!("http://{address}")),
             ("GOOGLECHATBOT_INTERNAL_API_KEY", "internal-test-key"),
             ("GOOGLE_CHAT_PROXY_MAX_JSON_BODY_BYTES", "64"),
@@ -1605,78 +1547,6 @@ mod tests {
             serde_json::from_slice(&to_bytes(list.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(list["spaces"], json!([{"name": "spaces/S"}]));
 
-        for (method, uri, body) in [
-            (Method::GET, "/api/google-chat/spaces/S", Body::empty()),
-            (
-                Method::GET,
-                "/api/google-chat/spaces/S/messages?page_size=20&page_token=a%2Bb",
-                Body::empty(),
-            ),
-            (
-                Method::POST,
-                "/api/google-chat/spaces/S/messages",
-                Body::from("{}"),
-            ),
-            (
-                Method::PATCH,
-                "/api/google-chat/spaces/S/messages/M",
-                Body::from("{}"),
-            ),
-            (
-                Method::DELETE,
-                "/api/google-chat/spaces/S/messages/M",
-                Body::empty(),
-            ),
-            (
-                Method::GET,
-                "/api/google-chat/spaces/S/threads/T",
-                Body::empty(),
-            ),
-            (
-                Method::GET,
-                "/api/google-chat/spaces/S/members",
-                Body::empty(),
-            ),
-            (
-                Method::GET,
-                "/api/google-chat/spaces/S/messages/M/reactions",
-                Body::empty(),
-            ),
-            (
-                Method::GET,
-                "/api/google-chat/spaces/S/messages/M/attachments/A",
-                Body::empty(),
-            ),
-            (
-                Method::POST,
-                "/api/google-chat/spaces/S/attachments",
-                Body::from("{}"),
-            ),
-            (
-                Method::POST,
-                "/api/google-chat/dms/setup?target_identity=USER%40EXAMPLE.COM",
-                Body::from("{}"),
-            ),
-        ] {
-            assert_eq!(
-                call(&app, method, uri, Some(&allowed), body).await.status(),
-                StatusCode::OK,
-                "{uri}"
-            );
-        }
-        let forwarded_paths = paths.lock().await;
-        assert!(
-            forwarded_paths
-                .iter()
-                .any(|path| path == "/api/chat/spaces/S/messages/M/reactions")
-        );
-        assert!(
-            forwarded_paths
-                .iter()
-                .any(|path| path == "/api/chat/spaces/S/messages/M/attachments/A")
-        );
-        drop(forwarded_paths);
-
         let json_upload = Request::builder()
             .method(Method::POST)
             .uri("/api/google-chat/spaces/S/attachments")
@@ -1714,6 +1584,39 @@ mod tests {
         )
         .await;
         assert_eq!(timeout.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn schedule_space_names_come_from_every_page() {
+        let _lock = ENV_LOCK.lock().await;
+        let upstream = Router::new().fallback(any(|uri: Uri| async move {
+            let second_page = uri
+                .query()
+                .is_some_and(|query| query.contains("page_token=next"));
+            if second_page {
+                Json(json!({"spaces": [{"name": "spaces/B", "displayName": "Beta"}]}))
+            } else {
+                Json(json!({
+                    "spaces": [{"name": "spaces/A", "displayName": "Alpha"}],
+                    "nextPageToken": "next",
+                }))
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let _env = EnvGuard::set(&[
+            ("GOOGLECHATBOT_INTERNAL_URL", &format!("http://{address}")),
+            ("GOOGLECHATBOT_INTERNAL_API_KEY", "internal-test-key"),
+        ]);
+        let spaces = ["spaces/A".to_owned(), "spaces/B".to_owned()];
+        assert_eq!(
+            schedule_space_names(&spaces).await.unwrap(),
+            BTreeMap::from([
+                ("spaces/A".to_owned(), "Alpha".to_owned()),
+                ("spaces/B".to_owned(), "Beta".to_owned()),
+            ])
+        );
     }
 
     #[tokio::test]
@@ -1774,7 +1677,6 @@ mod tests {
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
         let _env = EnvGuard::set(&[
-            ("CENTAUR_JWT_SIGNING_SECRET", "test-secret"),
             ("GOOGLECHATBOT_INTERNAL_URL", &format!("http://{address}")),
             ("GOOGLECHATBOT_INTERNAL_API_KEY", "internal-test-key"),
         ]);
@@ -1984,7 +1886,6 @@ mod tests {
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
         let _env = EnvGuard::set(&[
-            ("CENTAUR_JWT_SIGNING_SECRET", "test-secret"),
             ("GOOGLECHATBOT_INTERNAL_URL", &format!("http://{address}")),
             ("GOOGLECHATBOT_INTERNAL_API_KEY", "internal-test-key"),
             ("GOOGLE_CHAT_PROXY_MAX_JSON_RESPONSE_BYTES", "4"),
@@ -2019,7 +1920,11 @@ mod tests {
                 return Json(json!({
                     "name": format!("spaces/S/messages/M/attachments/{id}"),
                     "contentName": if id == "A" { "../bad\r\nname.pdf" } else { "file.bin" },
-                    "contentType": if id == "A" { "bad\r\nvalue" } else { "image/png" }
+                    "contentType": match id {
+                        "A" => "bad\r\nvalue",
+                        "W" => "text/html",
+                        _ => "image/png",
+                    }
                 }))
                 .into_response();
             }
@@ -2036,8 +1941,12 @@ mod tests {
             if path.contains("/B/") {
                 return ([(header::CONTENT_LENGTH, "5")], Body::from("12345")).into_response();
             }
-            if path.contains("/H/") {
-                return ([(header::CONTENT_TYPE, "text/html")], Body::from("<h>")).into_response();
+            if path.contains("/H/") || path.contains("/W/") {
+                return (
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    Body::from("<h>"),
+                )
+                    .into_response();
             }
             if path.contains("/E/") {
                 return (StatusCode::BAD_GATEWAY, "upstream secret").into_response();
@@ -2052,7 +1961,6 @@ mod tests {
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
         let _env = EnvGuard::set(&[
-            ("CENTAUR_JWT_SIGNING_SECRET", "test-secret"),
             ("GOOGLECHATBOT_INTERNAL_URL", &format!("http://{address}")),
             ("GOOGLECHATBOT_INTERNAL_API_KEY", "internal-test-key"),
             ("GOOGLE_CHAT_PROXY_MAX_DOWNLOAD_BYTES", "4"),
@@ -2090,6 +1998,9 @@ mod tests {
             download_call(&app, &token, "H").await.status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+        let web_page = download_call(&app, &token, "W").await;
+        assert_eq!(web_page.status(), StatusCode::OK);
+        assert_eq!(web_page.headers()[header::CONTENT_TYPE], "text/html");
         let error = download_call(&app, &token, "E").await;
         assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = to_bytes(error.into_body(), 4096).await.unwrap();

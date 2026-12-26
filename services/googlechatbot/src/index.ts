@@ -986,7 +986,13 @@ function internalFailure(c: Context, event: string, error: unknown): Response {
       : 'app',
     ...(error instanceof ChatApiError ? { status: error.status } : {})
   })
-  return c.json({ error: 'Google Chat request failed' }, 502)
+  // The caller acts differently on a rejected request, a denied read and a
+  // spent quota than on an outage.
+  const status = error instanceof ChatApiError ? error.status : 502
+  return c.json(
+    { error: 'Google Chat request failed' },
+    status === 400 || status === 403 || status === 429 ? status : 502
+  )
 }
 
 /** What an accepted obligation is, decided before any thread lease is taken so

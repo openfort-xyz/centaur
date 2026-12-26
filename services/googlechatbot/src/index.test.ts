@@ -123,7 +123,7 @@ describe('api-rs-only /api/chat routes', () => {
           }
         }
       )
-      expect(res.status).toBe(502)
+      expect(res.status).toBe(400)
       expect(await res.json()).toEqual({ error: 'Google Chat request failed' })
     } finally {
       console.error = realError

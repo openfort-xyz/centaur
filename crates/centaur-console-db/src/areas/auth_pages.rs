@@ -207,8 +207,12 @@ pub async fn link_or_provision_user(
         let linkable = if identity.email_verified {
             match email.as_deref() {
                 Some(email) => {
-                    crate::google_chat_permissions::sso_linkable_user_id(&mut tx, provider, email)
-                        .await?
+                    crate::google_chat_permissions::user_id_for_verified_email(
+                        &mut tx,
+                        email,
+                        provider == "google",
+                    )
+                    .await?
                 }
                 None => None,
             }

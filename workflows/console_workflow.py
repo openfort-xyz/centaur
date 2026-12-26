@@ -57,7 +57,7 @@ class AgentTurnFailedError(RuntimeError):
         super().__init__(f"agent execution {execution_id} failed: {message}")
 
 
-def _turn_failure(lines: list[Any]) -> str | None:
+def _turn_failure(lines: list[str]) -> str | None:
     """Return the harness error of the last turn if it failed, else None."""
     turn: Any = None
     for line in lines:
@@ -288,10 +288,8 @@ async def handler(params: Any, ctx: Any) -> dict[str, Any]:
             **agent_overrides,
         )
         execution_id = str(result.get("execution_id") or "")
-        output_lines = result.get("output_lines")
-        if google_chat and isinstance(output_lines, list):
-            if failure := _turn_failure(output_lines):
-                raise AgentTurnFailedError(execution_id, failure)
+        if google_chat and (failure := _turn_failure(result["output_lines"])):
+            raise AgentTurnFailedError(execution_id, failure)
         return {
             "execution_id": execution_id,
             "result_text": str(result.get("result_text") or "").strip()[

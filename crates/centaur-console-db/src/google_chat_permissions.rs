@@ -1,5 +1,4 @@
 //! Google Chat permission records shared by Console documents and scoped APIs.
-//! All writes and their sync-config invalidation use the caller's transaction.
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -33,8 +32,8 @@ macro_rules! permission {
         pub struct $row { pub $key: String, $(pub $flag: bool),+ }
         #[derive(Clone, Debug, Default, Deserialize)]
         pub struct $write {
-            #[serde(default)] pub $key: Option<String>,
-            $(#[serde(default)] pub $flag: Option<bool>),+
+            pub $key: Option<String>,
+            $(pub $flag: Option<bool>),+
         }
         impl Permission for $row {
             type Write = $write;
@@ -104,7 +103,7 @@ pub fn normalize_email(value: &str) -> String {
 }
 
 pub fn valid_email(value: &str) -> bool {
-    // Same address grammar as URI::MailTo::EMAIL_REGEXP in the fork.
+    // The address grammar of Ruby's URI::MailTo::EMAIL_REGEXP.
     crate::validation::rules::matches(
         r"\A[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\z",
         value,
@@ -169,9 +168,11 @@ pub fn normalized<P: Permission>(writes: &[P::Write]) -> Result<Vec<P>> {
     Ok(rows)
 }
 
+/// Sorted by key in byte order, as `merged` sorts, so `replace_in_tx` can
+/// compare the stored rows with the requested ones.
 pub async fn load<P: Permission>(conn: &mut PgConnection, owner: Grantee) -> crate::Result<Vec<P>> {
     let rows: Vec<Json<P>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT to_jsonb(p) FROM {} p WHERE {} = $1 ORDER BY {}, id",
+        "SELECT to_jsonb(p) FROM {} p WHERE {} = $1 ORDER BY {} COLLATE \"C\", id",
         P::TABLE,
         owner.column(),
         P::KEY
@@ -432,19 +433,21 @@ pub async fn google_dm_admin_user_id(
     Ok(user_id.filter(|id| Some(*id) == principal.console_user_id))
 }
 
-/// SSO may link only the single person known by this verified address, and
-/// never attach a second Google account to that person's existing identity.
-pub async fn sso_linkable_user_id(
+/// The single Console user known by this verified address (their stored email
+/// or a verified Google sign-in email). A Google account must pass
+/// `refuse_google_linked`, so it never takes over a person who already signs in
+/// with another one.
+pub async fn user_id_for_verified_email(
     conn: &mut PgConnection,
-    provider: &str,
     email: &str,
+    refuse_google_linked: bool,
 ) -> crate::Result<Option<i64>> {
     let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM users WHERE email = $1 UNION SELECT user_id FROM user_identities WHERE provider = 'google' AND email_verified AND email = $1")
         .bind(email).fetch_all(&mut *conn).await?;
     let [id] = ids[..] else {
         return Ok(None);
     };
-    if provider == "google" {
+    if refuse_google_linked {
         let linked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM user_identities WHERE provider = 'google' AND user_id = $1)")
             .bind(id).fetch_one(conn).await?;
         if linked {

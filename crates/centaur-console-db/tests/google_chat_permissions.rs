@@ -170,11 +170,6 @@ async fn google_chat_permissions_documents_routes_and_cache_invariants() {
     )
     .await
     .unwrap();
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(user)
-        .execute(&pool)
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -258,37 +253,48 @@ async fn verified_google_dm_rechecks_current_requester_and_stable_google_account
     );
     let mut conn = pool.acquire().await.unwrap();
     assert_eq!(
-        perms::sso_linkable_user_id(&mut conn, "slack", &email)
+        perms::user_id_for_verified_email(&mut conn, &email, false)
             .await
             .unwrap(),
         Some(admin)
     );
     assert_eq!(
-        perms::sso_linkable_user_id(&mut conn, "google", &email)
+        perms::user_id_for_verified_email(&mut conn, &email, true)
             .await
             .unwrap(),
         None
     );
-    drop(conn);
-    sqlx::query("DELETE FROM proxies WHERE id = $1")
-        .bind(proxy)
-        .execute(&pool)
+}
+
+#[tokio::test]
+async fn resending_the_same_permissions_keeps_their_rows() {
+    let Some(pool) = common::database().await else {
+        return;
+    };
+    let unique = format!("{:016x}", rand::random::<u64>());
+    let user = user(&pool, &format!("gchat-order-{unique}@example.test")).await;
+    // Byte order and a linguistic collation sort these two names differently.
+    let permissions = json!([
+        {"space_name":"spaces/AAAb","send_enabled":true},
+        {"space_name":"spaces/AAaa","send_enabled":true}
+    ]);
+    let principal = principals::create_principal(
+        &pool,
+        &serde_json::from_value(json!({
+            "kind":"gchat_dm", "name":"Order", "google_chat_space_permissions":permissions
+        }))
+        .unwrap(),
+        user,
+    )
+    .await
+    .unwrap();
+    let id = principal.row.id;
+    let before = cache(&pool, id).await;
+    let rows: Vec<SpaceWrite> = serde_json::from_value(permissions).unwrap();
+    perms::replace::<SpacePermission>(&pool, Grantee::Principal(id), &rows)
         .await
         .unwrap();
-    principals::delete_principal(&pool, &dm).await.unwrap();
-    principals::delete_principal(&pool, &requester)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM user_identities WHERE user_id = $1")
-        .bind(admin)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(admin)
-        .execute(&pool)
-        .await
-        .unwrap();
+    assert_eq!(cache(&pool, id).await, before);
 }
 
 #[tokio::test]

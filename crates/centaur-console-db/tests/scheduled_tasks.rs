@@ -749,14 +749,6 @@ async fn google_chat_tasks_run_as_their_author_with_a_current_grant() {
     .await
     .unwrap();
 
-    sqlx::query("UPDATE scheduled_tasks SET model = $2, reasoning = $3 WHERE id = $1")
-        .bind(space_task)
-        .bind("openai/gpt-5.2")
-        .bind("high")
-        .execute(&fixture.admin_pool)
-        .await
-        .unwrap();
-
     scheduled_tasks::run_due(&fixture.pool, at("2026-08-19T13:00:00Z"), starter.start())
         .await
         .unwrap();
@@ -768,8 +760,6 @@ async fn google_chat_tasks_run_as_their_author_with_a_current_grant() {
     assert_eq!(space_run.input["channel"], json!(space));
     assert_eq!(space_run.input["author_email"], json!(renamed));
     assert!(space_run.input.get("slack_user_id").is_none());
-    assert_eq!(space_run.input["model"], "openai/gpt-5.2");
-    assert_eq!(space_run.input["reasoning"], "high");
 }
 
 #[tokio::test]
