@@ -41,7 +41,7 @@ export interface ScannedMessage {
 export interface Scan<T> {
   messages: T[];
   pages_scanned: number;
-  /** More pages exist; continue with `next_page_token` or a higher `max_pages`. */
+  /** More pages exist: raise `max_pages`, or pass `next_page_token` to `list_messages` with `order_by: "createTime DESC"`. */
   truncated: boolean;
   next_page_token: string | null;
 }

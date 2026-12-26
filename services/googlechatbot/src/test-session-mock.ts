@@ -40,6 +40,8 @@ export type SessionMock = {
   echoHarness?: boolean
   /** Steering outcome reported for appended messages. */
   steeringStatus?: string
+  /** Reject an execute while the thread has a run, as api-rs does. */
+  oneRunPerThread?: boolean
   /** When set, any card button whose action does not call back to exactly
    * this endpoint is rejected (400), as Google would never deliver its click
    * to a Workspace Add-on. */
@@ -180,6 +182,7 @@ export function installSessionMock(): SessionMock {
         })
       }
       if (action === 'execute') {
+        if (mock.oneRunPerThread && mock.active.has(threadKey)) return json({ error: 'internal error' }, 500)
         executionSequence += 1
         const executionId = `exec-${executionSequence}`
         mock.executions.push({

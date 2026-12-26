@@ -99,6 +99,7 @@ import { chatReplyLimits, STOP_CARD_FUNCTION } from './constants'
 import { canFoldIntoActiveRun } from './fold-guard'
 import {
   BUSY_STATUS,
+  NOT_ACCEPTED_STATUS,
   INITIAL_STATUS,
   STEERING_STATUS,
   consumeRenderStream,
@@ -1909,6 +1910,13 @@ async function handoffTurn(
         )
     })
     if (folded === 'refused') return noRun()
+    if (folded === 'not_accepted') {
+      // No run has the message, so a DM keeps it as context for the next turn.
+      await updateThreadState(
+        durableState, threadKey, dmTranscriptUpdate(event, execute), config.GOOGLECHATBOT_THREAD_HISTORY_LIMIT
+      )
+      return noRun()
+    }
     if (folded) {
       await updateThreadState(durableState, threadKey, {
         forwardedMessageIds: [execute.id],
@@ -2661,7 +2669,7 @@ async function foldIntoActiveRun(
   ackMessageName: string,
   error: unknown,
   session: { conversationName?: string; harnessType?: string; canFold: () => Promise<boolean> }
-): Promise<{ steeringAckHeld: boolean } | 'refused' | false> {
+): Promise<{ steeringAckHeld: boolean } | 'refused' | 'not_accepted' | false> {
   const conflictClass = classifyExecuteConflict(error)
   if (conflictClass === 'unrelated') return false
   let active = conflictClass === 'conflict'
@@ -2684,9 +2692,16 @@ async function foldIntoActiveRun(
     await refuseFoldForOtherRequester(client, ackMessageName, threadKey, execute.id)
     return 'refused'
   }
+  const { needsOwnRun, notAccepted } = await appendSessionMessages(config, threadKey, [execute])
+  if (notAccepted) {
+    incr('googlechatbot_runs_total', { outcome: 'not_accepted' })
+    logWarn('googlechatbot_fold_not_accepted', { thread_key: threadKey, message_id: execute.id })
+    await replaceAck(client, ackMessageName, NOT_ACCEPTED_STATUS)
+    return 'not_accepted'
+  }
   // The other run ended first: report the refused execute rather than claim the
   // message was added to it.
-  if ((await appendSessionMessages(config, threadKey, [execute])).needsOwnRun) return false
+  if (needsOwnRun) return false
   const steeringAckHeld = await holdSteeringAck(client, ackMessageName)
   incr('googlechatbot_runs_total', { outcome: 'folded' })
   logWarn('googlechatbot_folded_into_active_run', {
@@ -2709,10 +2724,15 @@ async function refuseFoldForOtherRequester(
 ): Promise<void> {
   incr('googlechatbot_runs_total', { outcome: 'refused_other_requester' })
   logWarn('googlechatbot_fold_refused_other_requester', { thread_key: threadKey, message_id: messageId })
+  await replaceAck(client, ackMessageName, BUSY_STATUS)
+}
+
+/** Turns the ack into a notice that stays, or removes it when the edit fails. */
+async function replaceAck(client: ChatEdgeClient, ackMessageName: string, text: string): Promise<void> {
   try {
-    await client.updateMessage(ackMessageName, { text: BUSY_STATUS, cardsV2: [] })
+    await client.updateMessage(ackMessageName, { text, cardsV2: [] })
   } catch (error) {
-    logWarn('googlechatbot_busy_ack_update_failed', error)
+    logWarn('googlechatbot_ack_notice_failed', error)
     await removeAck(client, ackMessageName)
   }
 }

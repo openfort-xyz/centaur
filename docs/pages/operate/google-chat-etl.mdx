@@ -242,9 +242,10 @@ The workflow exports bounded-label metrics for:
 - last failure time;
 - retention items by mode and type.
 
-Alert on a growing `google_chat_etl_continuation_age_seconds`, stale
-`google_chat_etl_watermark_lag_seconds`, a non-zero failed-space gauge, or a
-recent failure timestamp. Correlate those metrics with
+Alert on a growing `google_chat_etl_continuation_age_seconds`, a non-zero
+failed-space gauge, or a recent failure timestamp. Do not alert on
+`google_chat_etl_watermark_lag_seconds`: a space without new messages keeps it
+high. Correlate those metrics with
 `google_chat_sync_runs` and checkpoint errors without logging OAuth tokens or
 message bodies.
 

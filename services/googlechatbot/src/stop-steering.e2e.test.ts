@@ -159,6 +159,21 @@ describe('stop reaches api-rs while the response stream is open', () => {
     expect(mock.executions).toHaveLength(1)
   }, 20_000)
 
+  test('a follow-up the active run cannot take yet says so and stays in the DM context', async () => {
+    const { app, state } = bot()
+    mock.active.add(DM_THREAD)
+    mock.steeringStatus = 'not_delivered'
+    mock.oneRunPerThread = true
+    await app.request('/api/chat/events', dmEvent('M1', 'and also this'))
+    await waitFor(() => [...mock.messages.values()].some(message =>
+      String(message.text).includes('not taking messages yet')))
+    expect(mock.executions).toHaveLength(0)
+    await waitFor(async () => {
+      const thread = await state.get<GoogleChatThreadState>(threadStateKey(DM_THREAD))
+      return JSON.stringify(thread?.transcript ?? []).includes('and also this')
+    })
+  }, 30_000)
+
   test('status PATCHes keep the Stop control; the final replaces it', async () => {
     const { app } = bot()
     await app.request('/api/chat/events', dmEvent('M1', 'status please'))

@@ -407,16 +407,17 @@ type AppendMessagesResponse = {
   steering?: { status: 'delivered' | 'no_active_execution' | 'not_delivered' | 'delivery_unknown' }
 }
 
-/** Returns whether the messages were stored without reaching any harness, so
+/** `needsOwnRun`: the messages were stored without reaching any harness, so
  * they still need a run. `delivery_unknown` is not that: the harness may have
- * them, and a run of their own could answer them twice. */
+ * them, and a run of their own could answer them twice. `notAccepted`: a run
+ * is active but took no input, as while its sandbox starts. */
 export async function appendSessionMessages(
   config: AppConfig,
   threadKey: string,
   messages: GoogleChatTurnMessage[],
   opts: { forwardToActiveExecution?: boolean } = {}
-): Promise<{ needsOwnRun: boolean }> {
-  if (messages.length === 0) return { needsOwnRun: false }
+): Promise<{ needsOwnRun: boolean; notAccepted: boolean }> {
+  if (messages.length === 0) return { needsOwnRun: false, notAccepted: false }
   const body: AppendMessagesRequest = {
     ...(opts.forwardToActiveExecution === undefined
       ? {} : { forward_to_active_execution: opts.forwardToActiveExecution }),
@@ -436,7 +437,8 @@ export async function appendSessionMessages(
     }), config.GOOGLECHATBOT_SESSION_API_TIMEOUT_MS
   )
   const status = ((await response.json()) as AppendMessagesResponse).steering?.status
-  return { needsOwnRun: status === 'no_active_execution' || status === 'not_delivered' }
+  const notAccepted = status === 'not_delivered'
+  return { needsOwnRun: notAccepted || status === 'no_active_execution', notAccepted }
 }
 
 export type TurnOverrides = {

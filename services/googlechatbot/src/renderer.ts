@@ -22,6 +22,8 @@ import type {
 
 export const INITIAL_STATUS = '_Centaur is thinking…_'
 export const STEERING_STATUS = '_Centaur · added to the running turn…_'
+export const NOT_ACCEPTED_STATUS =
+  '_Centaur · the running turn is not taking messages yet. Send this again once it answers._'
 export const BUSY_STATUS =
   "_Centaur · someone else's turn is still running in this thread. Ask again once it finishes._"
 
