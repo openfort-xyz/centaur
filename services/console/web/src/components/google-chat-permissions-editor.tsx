@@ -43,7 +43,6 @@ interface PermissionKind<K extends string, F extends string> {
   flags: { attribute: F; label: string }[];
 }
 
-/** GoogleChatSpacePermission::PERMISSION_FLAGS */
 export const GOOGLE_CHAT_SPACE_KIND: PermissionKind<"space_name", SpaceFlag> = {
   key: "google_chat_space_permissions",
   title: "Google Chat Space Permissions",

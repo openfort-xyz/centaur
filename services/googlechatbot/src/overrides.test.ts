@@ -70,8 +70,6 @@ describe('extractMessageOverrides', () => {
   })
 })
 
-// Upstream #1595/#1599 parity: --persona pins the thread's persona at session
-// creation; gpt-6-astra adds the ultra effort level.
 describe('persona and astra flags', () => {
   test('extracts --persona in both spellings and strips it from the prompt', () => {
     expect(extractMessageOverrides('--persona eng fix the bug')).toMatchObject({
@@ -105,6 +103,18 @@ test('Pi flags and strategy preserve the selected harness and effort', () => {
   expect(validateStrategyOverrides({ harness: 'pi', model: 'gpt-6-sol', reasoning: 'high' })).toMatchObject({
     harnessType: 'pi', model: 'gpt-6-sol', reasoning: 'high'
   })
+})
+
+test('a multi-provider harness keeps a named OpenAI or Claude model but not an Amp mode', () => {
+  for (const harness of ['nanocode', 'pi', 'omp']) {
+    for (const model of ['gpt-6.1-sol', 'claude-opus-5-6']) {
+      expect(validateStrategyOverrides({ harness, model, reasoning: 'high' })).toMatchObject({
+        harnessType: harness, model, reasoning: 'high'
+      })
+    }
+    expect(validateStrategyOverrides({ harness, model: 'deep' })).toEqual({})
+  }
+  expect(validateStrategyOverrides({ harness: 'codex', model: 'claude-opus-5-6' })).toEqual({})
 })
 
 test('inferred Claude effort is dropped while explicit flags retain it', () => {

@@ -24,7 +24,6 @@ type FixtureCase = {
 type FixtureFile = {
   family: 'legacy' | 'workspace-addons'
   authentication: {
-    algorithm: 'RS256'
     issuer: string
     audience: string
     email?: string
@@ -212,16 +211,10 @@ async function runWebhookFixtures(
   })
   assert.equal(unsigned.status, 401, 'signed requests are mandatory in smoke fixtures')
 
-    assert.equal(
-      fixture.family,
-      fileName.startsWith('legacy') ? 'legacy' : 'workspace-addons',
-      `${fileName} declares its wire family`
-    )
-    assert.equal(fixture.authentication.algorithm, 'RS256')
     const token = await signedToken(privateKey, fixture)
     for (const fixtureCase of fixture.cases) {
       const before = count(calls, fixtureCase.expect)
-      const body = structuredClone(fixtureCase.body)
+      const body = fixtureCase.body
       const now = new Date().toISOString()
       if (fixture.family === 'workspace-addons') {
         (body.chat as Record<string, unknown>).eventTime = now

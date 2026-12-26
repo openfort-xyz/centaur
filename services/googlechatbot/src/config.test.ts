@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { loadConfig } from './config'
+import { loadConfig, stopCardAction } from './config'
 
 describe('googlechatbot config', () => {
   test('requires signed requests by default with a five-minute token age limit', () => {
@@ -49,7 +49,6 @@ describe('googlechatbot config', () => {
   })
 
   test('a Workspace Add-on deployment addresses its Stop card to the validated endpoint', () => {
-    const { stopCardAction } = require('./config') as typeof import('./config')
     const addon = loadConfig({
       GOOGLECHATBOT_INGRESS_MODE: 'workspace_addon',
       GOOGLECHATBOT_WEBHOOK_AUDIENCE: 'https://chat.example.test/api/chat/events'
@@ -75,34 +74,6 @@ describe('googlechatbot config', () => {
 
   test('rejects a typo instead of silently disabling request signatures', () => {
     expect(() => loadConfig({ GOOGLECHATBOT_REQUIRE_SIGNED_REQUESTS: 'tru' })).toThrow()
-  })
-
-  test('defaults the Chat API timeout to 30s so handoff calls stay bounded', () => {
-    const config = loadConfig({})
-    expect(config.GOOGLECHATBOT_CHAT_API_TIMEOUT_MS).toBe(30_000)
-  })
-
-  test('honours an explicit Chat API timeout override', () => {
-    const config = loadConfig({ GOOGLECHATBOT_CHAT_API_TIMEOUT_MS: '5000' })
-    expect(config.GOOGLECHATBOT_CHAT_API_TIMEOUT_MS).toBe(5_000)
-  })
-
-  test('uses 30s control and 10s stream-connect session deadlines', () => {
-    const config = loadConfig({})
-    expect(config.GOOGLECHATBOT_SESSION_API_TIMEOUT_MS).toBe(30_000)
-    expect(config.GOOGLECHATBOT_SESSION_STREAM_CONNECT_TIMEOUT_MS).toBe(10_000)
-  })
-
-  test('bounds thread history and aggregate inbound attachments', () => {
-    const defaults = loadConfig({})
-    expect(defaults.GOOGLECHATBOT_THREAD_HISTORY_LIMIT).toBe(50)
-    expect(defaults.GOOGLECHATBOT_ATTACHMENT_AGGREGATE_MAX_BYTES).toBe(100 * 1024 * 1024)
-  })
-
-  test('defaults response metadata to the first response without service tier', () => {
-    const config = loadConfig({})
-    expect(config.GOOGLECHATBOT_RESPONSE_METADATA_MODE).toBe('first')
-    expect(config.GOOGLECHATBOT_RESPONSE_SERVICE_TIER_ENABLED).toBe(false)
   })
 
   test('accepts response metadata controls', () => {

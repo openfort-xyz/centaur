@@ -13,15 +13,15 @@
  * applies at session creation — an explicit harness flag on a thread pinned to
  * another harness restarts the thread on the requested one. The persona chosen
  * when the session is created is pinned for the lifetime of the thread; later
- * persona flags are stripped but do not change it. The model and
- * reasoning effort apply per turn via the blocks-protocol `model` / `reasoning`
- * fields; `--model` accepts either a full model id (claude-sonnet-4-6, gpt-5.2,
+ * persona flags are stripped but do not change it. Harness, model, and provider
+ * stay selected for the thread's later turns; reasoning effort applies to one
+ * turn. `--model` accepts either a full model id (claude-sonnet-4-6, gpt-5.2,
  * ...), an amp mode (deep/fast), or a Claude alias (fable/opus/sonnet/haiku)
- * which expands to the full id. Reasoning effort applies to Codex, Nanocodex, Claude Code, and Pi. The
- * provider rides the blocks-protocol `provider` field and is fixed when the
- * codex thread starts; `--bedrock` selects codex's built-in `amazon-bedrock`
- * provider (and implies the codex harness). Pair it with `--model <bedrock-id>`
- * to choose the Bedrock model.
+ * which expands to the full id. Reasoning effort applies to Codex, Nanocode,
+ * Claude Code, Pi, and OMP. The provider rides the blocks-protocol `provider`
+ * field and is fixed when the codex thread starts; `--bedrock` selects codex's
+ * built-in `amazon-bedrock` provider (and implies the codex harness). Pair it
+ * with `--model <bedrock-id>` to choose the Bedrock model.
  */
 
 /**
@@ -66,19 +66,11 @@ const PROVIDER_FLAGS: Record<string, { provider: string; harnessType: string }> 
 // Claude model aliases, usable both as bare flags (--opus) and as --model
 // values (--model opus). Bare-flag form also implies the claude-code harness.
 const CLAUDE_MODEL_ALIASES: Record<string, string> = {
-  fable: 'claude-fable-5-1',
+  fable: 'claude-fable-5-2',
   haiku: 'claude-haiku-5-5',
   opus: 'claude-opus-5-6',
   sonnet: 'claude-sonnet-5-5'
 }
-
-const MODEL_SHORTCUTS: Record<string, { harnessType: string; model: string }> =
-  Object.fromEntries(
-    Object.entries(CLAUDE_MODEL_ALIASES).map(([alias, model]) => [
-      alias,
-      { harnessType: 'claudecode', model }
-    ])
-  )
 
 // Values are one horizontal-whitespace-delimited token; a newline after the
 // value starts the user's prompt, not part of the model/reasoning value.
@@ -158,11 +150,11 @@ export function extractMessageOverrides(text: string): MessageOverrides {
     cleaned = stripMatch(cleaned, match)
   }
 
-  for (const [flag, shortcut] of Object.entries(MODEL_SHORTCUTS)) {
+  for (const [flag, aliasModel] of Object.entries(CLAUDE_MODEL_ALIASES)) {
     const match = flagPattern(flag).exec(cleaned)
     if (!match) continue
-    model ??= shortcut.model
-    harnessType ??= shortcut.harnessType
+    model ??= aliasModel
+    harnessType ??= 'claudecode'
     cleaned = stripMatch(cleaned, match)
   }
 
@@ -185,7 +177,7 @@ export function extractMessageOverrides(text: string): MessageOverrides {
 }
 
 function flagPattern(flag: string): RegExp {
-  return new RegExp(`(?:^|\\s)--${flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=\\s|$)`, 'i')
+  return new RegExp(`(?:^|\\s)--${flag}(?=\\s|$)`, 'i')
 }
 
 /**
@@ -243,26 +235,19 @@ function stripMatch(text: string, match: RegExpExecArray): string {
   return `${before}${separator}${after}`
 }
 
-// The canonical vocabulary the LLM strategy is allowed to return. Also the
-// source of the strategy's JSON-schema enums (see message-overrides-strategy),
-// so the schema the model is handed and the validation it is checked against
-// can never drift apart.
+// The canonical vocabulary the LLM strategy is allowed to return. The harness
+// and provider sets are also the choices message-overrides-strategy offers the
+// model; its model and reasoning choices are separate lists with descriptions.
 export const STRATEGY_HARNESSES = new Set(['amp', 'claudecode', 'codex', 'hermes', 'nanocode', 'pi', 'omp'])
+// Harnesses that run both OpenAI and Claude model ids.
+const MULTI_PROVIDER_HARNESSES = new Set(['nanocode', 'pi', 'omp'])
 export const STRATEGY_PROVIDERS = new Set(['amazon-bedrock', 'openrouter', 'responses'])
-export const STRATEGY_REASONING_EFFORTS = new Set([
-  'none',
-  'minimal',
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-  'ultra'
-])
+const STRATEGY_REASONING_EFFORTS = new Set(Object.values(REASONING_EFFORTS))
 
 export const STRATEGY_MODEL_HARNESSES: Record<string, string> = {
   'claude-fable-5': 'claudecode',
   'claude-fable-5-1': 'claudecode',
+  'claude-fable-5-2': 'claudecode',
   'claude-haiku-4-5': 'claudecode',
   'claude-haiku-5-5': 'claudecode',
   'claude-opus-4-7': 'claudecode',
@@ -311,9 +296,8 @@ export function validateStrategyOverrides(
     model?: unknown
     provider?: unknown
     reasoning?: unknown
-  } | null | undefined
+  }
 ): HarnessOverrides {
-  if (!raw || typeof raw !== 'object') return {}
   let harnessType: string | undefined
   let model: string | undefined
   let provider: string | undefined
@@ -339,7 +323,10 @@ export function validateStrategyOverrides(
   if (modelRaw) {
     const modelHarness = STRATEGY_MODEL_HARNESSES[modelRaw.toLowerCase()]
     if (!modelHarness) return {}
-    if (harnessType && harnessType !== modelHarness && harnessType !== 'pi' && harnessType !== 'omp') return {}
+    const runsModel = !harnessType
+      || harnessType === modelHarness
+      || (MULTI_PROVIDER_HARNESSES.has(harnessType) && modelHarness !== 'amp')
+    if (!runsModel) return {}
     model = modelRaw.toLowerCase()
     harnessType ??= modelHarness
   }

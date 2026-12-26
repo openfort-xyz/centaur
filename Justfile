@@ -130,7 +130,7 @@ _build-teamsbot:
     {{docker_build}} -t centaur-teamsbot:latest -f services/teamsbot/Dockerfile .
 
 _build-googlechatbot:
-    docker build -t centaur-googlechatbot:latest -f services/googlechatbot/Dockerfile .
+    {{docker_build}} -t centaur-googlechatbot:latest -f services/googlechatbot/Dockerfile .
 
 _build-agent:
     {{docker_build}} --target "{{agent_build_target}}" -t "{{agent_image}}" -f "{{agent_dockerfile}}" .
@@ -194,6 +194,8 @@ deploy:
     case "{{source}}" in
       local) ;;
       ghcr)
+        # No googlechatbot image is published: to enable it, set
+        # googlechatbot.image.repository in the CENTAUR_EXTRA_VALUES file.
         extra_args+=(
           --set apiRs.image.repository=ghcr.io/paradigmxyz/centaur/centaur-api-rs
           --set companyContext.image.repository=ghcr.io/paradigmxyz/centaur/centaur-company-context
@@ -208,7 +210,6 @@ deploy:
           --set discordbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-discordbot
           --set githubbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-githubbot
           --set teamsbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-teamsbot
-          --set googlechatbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-googlechatbot
           --set sandbox.image.repository=ghcr.io/paradigmxyz/centaur/centaur-agent
         )
         ;;

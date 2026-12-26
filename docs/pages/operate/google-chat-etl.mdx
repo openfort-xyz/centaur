@@ -25,11 +25,11 @@ Shared-space sync uses the Chat app credential with:
 - `chat.bot`;
 - administrator-approved `chat.app.messages.readonly`.
 
-The app can enumerate spaces where it is a formal member. Use explicit
-`spaceIds` for readable spaces that `spaces.list` does not return.
+The app can enumerate spaces where it is a formal member. Use
+`GOOGLE_CHAT_SPACE_IDS` for readable spaces that `spaces.list` does not return.
 
 Private DM sync is a separate opt-in path. It impersonates only the Workspace
-users listed in `dmSync.subjects` and requests these read-only DWD scopes:
+users listed in `GOOGLE_CHAT_DWD_DM_SUBJECTS` and requests these read-only DWD scopes:
 
 - `chat.messages.readonly`;
 - `chat.spaces.readonly`;
@@ -38,20 +38,19 @@ users listed in `dmSync.subjects` and requests these read-only DWD scopes:
 
 The sandbox sends only the requested subject, operation, resource name, and
 bounded pagination through `WorkflowContext` to api-rs. api-rs accepts an exact
-lowercase subject from `dmSync.subjects`, validates the resource and operation,
-and forwards the read to googlechatbot. googlechatbot alone holds the service
-account and mints delegated tokens for this path. Shared-space app reads use
-iron-proxy's separate service-account grant. Never add the service-account JSON to
-`SESSION_SANDBOX_PASSTHROUGH_ENV`; subjects remain explicit and are never
-discovered from a global Workspace directory.
+lowercase subject from `GOOGLE_CHAT_DWD_DM_SUBJECTS`, validates the resource
+and operation, and forwards the read to googlechatbot. googlechatbot alone
+holds the service account and mints delegated tokens for this path.
+Shared-space app reads use iron-proxy's separate service-account grant. Never
+add the service-account JSON to `SESSION_SANDBOX_PASSTHROUGH_ENV`; subjects
+remain explicit and are never discovered from a global Workspace directory.
 
 ## Configure
 
 Both workflows are always scheduled: `google_chat_sync` every 4 hours and
-`google_chat_retention` every hour. Workflow discovery runs without deployment
-environment, so the schedules cannot depend on it. Each run reads its settings
-when it starts and returns `skipped` when it is disabled. To keep the workflows
-from running at all, leave them out of the workflow allowlist
+`google_chat_retention` every hour. Each run reads its settings when it starts
+and returns `skipped` when it is disabled. To keep the workflows from running
+at all, leave them out of the workflow allowlist
 (`WORKFLOW_ENABLE_MODE=allowlist`).
 
 | Environment variable | Default | Effect |
@@ -260,11 +259,6 @@ Before calling the ETL production-ready, verify in a non-production Workspace:
    credential-free errors;
 5. retention `count` and `delete` remove only expired Centaur rows and never
    mutate Workspace messages.
-
-Save redacted workflow IDs, checkpoint output, metrics, and reader checks in
-the parity verification ledger. It records successful shared/DM ingestion on
-older releases; deletion convergence, reader scoping, retention, and a same-release rerun
-remain separate gates.
 
 ## Disable or roll back
 
